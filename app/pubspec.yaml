@@ -1,9 +1,9 @@
 name: smileyon_app
 description: SmileyON photo picker (on-device faces, quality, years)
 publish_to: "none"
-version: 0.5.0+5
+version: 0.6.0+6
 environment:
-  sdk: ">=3.3.0 <4.0.0"
+  sdk: ">=3.5.0 <4.0.0"
 dependencies:
   flutter:
     sdk: flutter
@@ -15,5 +15,7 @@ dependencies:
   shared_preferences: ^2.2.0
   image: ^4.2.0
   path_provider: ^2.1.0
+  pdf: ^3.10.8
+  share_plus: ^10.1.4
 flutter:
   uses-material-design: true

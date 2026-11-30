@@ -9,5 +9,5 @@ artifacts:
   objects:
     location: gs://smy-photos-702159901876/apk/
     paths: ['/workspace/out/smileyon.apk', '/workspace/out/smileyon-flutter-project.tgz', '/workspace/out/debug.keystore']
-timeout: 1500s
+timeout: 2700s
 options: { logging: CLOUD_LOGGING_ONLY }

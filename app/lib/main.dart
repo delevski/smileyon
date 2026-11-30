@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'analyzer.dart';
 import 'api.dart';
+import 'book.dart';
 import 'prompt.dart';
 
 void main() => runApp(const SmileyApp());
@@ -22,7 +23,7 @@ class AppState extends ChangeNotifier {
   final Map<int, List<Pick>> results = {}; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; bool usePerson = true; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool albumBusy = false; String albumMsg = '';
 
   Future<void> init() async {
-    final sp = await SharedPreferences.getInstance(); token = sp.getString('token');
+    final sp = await SharedPreferences.getInstance(); token = sp.getString('token'); await book.load();
     final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first);
     links.uriLinkStream.listen(_onLink);
     if (token != null) { stage = Stage.years; await loadYears(); }
@@ -44,6 +45,13 @@ class AppState extends ChangeNotifier {
   }
 
   bool pendingScan = false;
+  final BookCfg book = BookCfg(); bool pdfBusy = false; String pdfMsg = '';
+  Future<void> exportPdf(List<String> objs) async {
+    if (pdfBusy) return; pdfBusy = true; pdfMsg = 'מכין PDF, זה יכול לקחת דקה...'; notifyListeners();
+    try { final ph = <Uint8List>[for (final o in objs) if (imgs[o] != null) imgs[o]!]; pdfMsg = await exportBookPdf(book, ph); }
+    catch (e) { pdfMsg = 'הייצוא נכשל. נסו שוב עם פחות תמונות.'; }
+    pdfBusy = false; notifyListeners();
+  }
   List<Shot> _sampleOf(int per) {
     final sample = <Shot>[];
     for (final y in chosenYears) {
@@ -157,7 +165,7 @@ class _HomeState extends State<Home> {
         final scanBody = Padding(padding: const EdgeInsets.all(16), child: body);
         final pages = <Widget>[scanBody, _album(), _book(), _cart()];
         return Scaffold(
-          appBar: AppBar(title: const Text('SmileyON 😊 v0.5.0 (5)'), actions: [if (st.token != null) TextButton(onPressed: st.logout, child: const Text('יציאה'))]),
+          appBar: AppBar(title: const Text('SmileyON 😊 v0.6.0 (6)'), actions: [if (st.token != null) TextButton(onPressed: st.logout, child: const Text('יציאה'))]),
           body: SafeArea(child: pages[st.tab]),
           bottomNavigationBar: st.stage == Stage.login ? null : NavigationBar(selectedIndex: st.tab, onDestinationSelected: st.setTab, destinations: [
             const NavigationDestination(icon: Icon(Icons.auto_awesome), label: 'סריקה'),
@@ -182,12 +190,53 @@ class _HomeState extends State<Home> {
         OutlinedButton.icon(onPressed: st.albumBusy ? null : st.loadAlbum, icon: const Icon(Icons.refresh), label: const Text('רענון')),
       ]));
 
+  Widget _coverPreview() {
+    final b = st.book;
+    return Padding(padding: const EdgeInsets.all(16), child: Center(child: AspectRatio(aspectRatio: b.aspect * 1.05,
+        child: DecoratedBox(decoration: BoxDecoration(boxShadow: const [BoxShadow(blurRadius: 10, color: Colors.black38)]),
+            child: Row(children: [
+              Expanded(flex: 1, child: SizedBox.expand(child: CustomPaint(painter: SpinePainter(b)))),
+              Expanded(flex: 20, child: SizedBox.expand(child: CustomPaint(painter: FrontPainter(b)))),
+            ])))));
+  }
+
+  void _editCover() {
+    final b = st.book;
+    showModalBottomSheet(context: context, isScrollControlled: true, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: StatefulBuilder(builder: (ctx, set) {
+      void upd(VoidCallback f) { f(); b.save(); st.notifyListeners(); set(() {}); }
+      return Padding(padding: EdgeInsets.fromLTRB(16, 16, 16, MediaQuery.of(ctx).viewInsets.bottom + 16), child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        const Text('עיצוב כריכה', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+        TextFormField(initialValue: b.title, decoration: const InputDecoration(labelText: 'כותרת'), onChanged: (v) => upd(() => b.title = v)),
+        TextFormField(initialValue: b.subtitle, decoration: const InputDecoration(labelText: 'כותרת משנה'), onChanged: (v) => upd(() => b.subtitle = v)),
+        TextFormField(initialValue: b.spine, decoration: const InputDecoration(labelText: 'כיתוב לשדרה (ריק = הכותרת)'), onChanged: (v) => upd(() => b.spine = v)),
+        const SizedBox(height: 12),
+        const Text('צבעים'),
+        const SizedBox(height: 6),
+        Wrap(spacing: 10, runSpacing: 10, children: [for (int i = 0; i < kCoverColors.length; i++) GestureDetector(onTap: () => upd(() => b.color = i), child: Container(width: 44, height: 44, decoration: BoxDecoration(color: kCoverColors[i].bg, shape: BoxShape.circle, border: Border.all(color: b.color == i ? Colors.pink : Colors.black26, width: b.color == i ? 3 : 1)), child: Center(child: Text('א', style: TextStyle(color: kCoverColors[i].fg, fontWeight: FontWeight.bold)))))]),
+        const SizedBox(height: 12),
+        SegmentedButton<int>(segments: const [ButtonSegment(value: 0, label: Text('A4 לאורך')), ButtonSegment(value: 1, label: Text('ריבוע 21x21'))], selected: {b.fmt}, onSelectionChanged: (s) => upd(() => b.fmt = s.first)),
+        SwitchListTile(value: b.spineOn, onChanged: (v) => upd(() => b.spineOn = v), title: const Text('כיתוב על השדרה')),
+        FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('סיום')),
+      ])));
+    })));
+  }
+
   Widget _book() {
     final pages = (st.cart.isNotEmpty ? st.cart.toList() : st.album).where((o) => st.imgs[o] != null).toList();
-    if (pages.isEmpty) return const Center(child: Padding(padding: EdgeInsets.all(24), child: Text('הספר ריק. הוסיפו תמונות מהאלבום (או העלו נבחרות) ואז דפדפו כאן.', textAlign: TextAlign.center)));
     return Column(children: [
-      Padding(padding: const EdgeInsets.all(8), child: Text('ספר התמונות: ${pages.length} עמודים. החליקו לדפדוף', style: const TextStyle(fontWeight: FontWeight.bold))),
-      Expanded(child: PageView.builder(itemCount: pages.length, itemBuilder: (c, i) => Padding(padding: const EdgeInsets.all(16), child: Card(elevation: 6, clipBehavior: Clip.antiAlias, child: Column(children: [Expanded(child: Image.memory(st.imgs[pages[i]]!, fit: BoxFit.cover, width: double.infinity)), Padding(padding: const EdgeInsets.all(8), child: Text('עמוד ${i + 1} מתוך ${pages.length}'))]))))),
+      Padding(padding: const EdgeInsets.fromLTRB(12, 8, 12, 0), child: Row(children: [
+        Expanded(child: OutlinedButton.icon(onPressed: _editCover, icon: const Icon(Icons.palette), label: const Text('עיצוב כריכה'))),
+        const SizedBox(width: 8),
+        Expanded(child: FilledButton.icon(onPressed: (pages.isEmpty || st.pdfBusy) ? null : () => st.exportPdf(pages), icon: const Icon(Icons.picture_as_pdf), label: const Text('ייצוא PDF'))),
+      ])),
+      if (st.pdfBusy) const Padding(padding: EdgeInsets.only(top: 6), child: LinearProgressIndicator()),
+      if (st.pdfMsg.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(12, 6, 12, 0), child: Text(st.pdfMsg, style: const TextStyle(fontSize: 12))),
+      Padding(padding: const EdgeInsets.all(8), child: Text(pages.isEmpty ? 'הספר ריק. הוסיפו תמונות מהאלבום כדי לדפדף ולייצא.' : 'ספר: כריכה + ${pages.length} עמודים. החליקו לדפדוף', style: const TextStyle(fontWeight: FontWeight.bold))),
+      Expanded(child: PageView.builder(itemCount: pages.length + 1, itemBuilder: (c, i) {
+        if (i == 0) return _coverPreview();
+        final k = i - 1;
+        return Padding(padding: const EdgeInsets.all(16), child: Card(elevation: 6, clipBehavior: Clip.antiAlias, child: Column(children: [Expanded(child: Image.memory(st.imgs[pages[k]]!, fit: BoxFit.cover, width: double.infinity)), Padding(padding: const EdgeInsets.all(8), child: Text('עמוד ${k + 1} מתוך ${pages.length}'))])));
+      })),
     ]);
   }
 
@@ -222,7 +271,9 @@ class _HomeState extends State<Home> {
         Padding(padding: const EdgeInsetsDirectional.only(end: 6), child: ActionChip(label: const Text('3 שנים אחרונות'), onPressed: () { st.chosenYears..clear()..addAll(ys.take(3)); st.notifyListeners(); })),
         Padding(padding: const EdgeInsetsDirectional.only(end: 6), child: ActionChip(label: const Text('נקה'), onPressed: () { st.chosenYears.clear(); st.notifyListeners(); })),
       ])),
-      SwitchListTile(value: st.usePerson, onChanged: (v) { st.usePerson = v; st.notifyListeners(); }, title: const Text('סינון לפי אדם'), subtitle: const Text('אחרי הסריקה תסמנו פנים אחת, והסוכן יבחר רק תמונות שלו')),
+      SwitchListTile(value: st.usePerson, onChanged: (v) { st.usePerson = v; if (!v) st.target = null; st.notifyListeners(); if (v && st.target == null && st.chosenYears.isNotEmpty && !st.busy) st.discover(); }, title: const Text('סינון לפי אדם'), subtitle: Text(st.usePerson ? (st.target != null ? 'האדם סומן. הסוכן יבחר רק תמונות שלו' : 'קודם בוחרים את הפנים מגלריה של השנים שנבחרו, ואז הסריקה בודקת רק תמונות שלו') : 'כבוי: הסוכן בוחר את התמונות הכי טובות מכולם')),
+      if (st.usePerson && st.target == null) OutlinedButton.icon(onPressed: st.chosenYears.isEmpty || st.busy ? null : st.discover, icon: const Icon(Icons.face), label: const Padding(padding: EdgeInsets.all(10), child: Text('בחרו את הפנים'))),
+      if (st.usePerson && st.target != null) Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: Row(children: [ClipOval(child: Image.memory(st.target!, width: 40, height: 40, fit: BoxFit.cover)), const SizedBox(width: 8), const Expanded(child: Text('האדם שסימנתם')), TextButton(onPressed: st.busy ? null : st.discover, child: const Text('החליפו'))])),
       FilledButton(onPressed: st.chosenYears.isEmpty || st.busy ? null : st.scan, child: const Padding(padding: EdgeInsets.all(12), child: Text('התחל ניתוח'))),
       if (st.all.isEmpty && !st.busy) TextButton(onPressed: st.loadYears, child: const Text('טען שוב / בקשת הרשאה')),
     ]);
