@@ -1,0 +1,92 @@
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+import 'package:image/image.dart' as img;
+import 'package:path_provider/path_provider.dart';
+import 'package:photo_manager/photo_manager.dart';
+
+class Shot {
+  final AssetEntity a; final int year; final DateTime date;
+  int sharp = 0, expo = 0, faces = 0; int hash = 0; double smile = 0, eyes = 0, tech = 0, faceArea = 0;
+  bool dup = false; Uint8List? faceCrop; Uint8List? thumb;
+  Shot(this.a, this.date) : year = date.year;
+}
+
+class Analyzer {
+  static final FaceDetector _det = FaceDetector(options: FaceDetectorOptions(enableClassification: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08));
+  static Directory? _tmp;
+
+  /// Metadata only: all gallery photos newest first (screenshots and tiny images skipped).
+  static Future<List<Shot>> list() async {
+    final paths = await PhotoManager.getAssetPathList(type: RequestType.image, onlyAll: true);
+    if (paths.isEmpty) return [];
+    final all = paths.first; final n = await all.assetCountAsync; final out = <Shot>[];
+    for (int s = 0; s < n; s += 500) {
+      final page = await all.getAssetListRange(start: s, end: math.min(n, s + 500));
+      for (final a in page) {
+        if (a.width * a.height < 300000) continue;
+        final rp = a.relativePath ?? ''; if (rp.toLowerCase().contains('screenshot')) continue;
+        out.add(Shot(a, a.createDateTime));
+      }
+    }
+    out.sort((x, y) => y.date.compareTo(x.date));
+    return out;
+  }
+
+  static Future<Uint8List?> thumb(AssetEntity a, int px, {int q = 80}) => a.thumbnailDataWithSize(ThumbnailSize(px, px), quality: q);
+
+  static Uint8List jpeg(img.Image im, {int maxB64 = 86000}) {
+    var cur = im; int q = 78;
+    while (true) {
+      final b = Uint8List.fromList(img.encodeJpg(cur, quality: q));
+      if (b.length * 4 ~/ 3 + 8 < maxB64) return b;
+      if (q > 45) { q -= 12; } else { cur = img.copyResize(cur, width: (cur.width * 0.8).round()); }
+    }
+  }
+
+  static Future<bool> analyze(Shot s) async {
+    final data = await thumb(s.a, 640); if (data == null) return false;
+    final im = img.decodeJpg(data) ?? img.decodeImage(data); if (im == null) return false;
+    // sharpness (Laplacian variance) and exposure on a 160px gray copy
+    final sm = img.copyResize(im, width: im.width >= im.height ? 160 : (160 * im.width / im.height).round());
+    final w = sm.width, h = sm.height; final g = List<double>.filled(w * h, 0);
+    double sum = 0; int hi = 0, lo = 0;
+    for (int y = 0; y < h; y++) { for (int x = 0; x < w; x++) { final v = sm.getPixel(x, y).luminance.toDouble(); g[y * w + x] = v; sum += v; if (v > 245) hi++; if (v < 10) lo++; } }
+    final mean = sum / g.length; double lv = 0; int cnt = 0;
+    for (int y = 1; y < h - 1; y++) { for (int x = 1; x < w - 1; x++) { final i = y * w + x; final l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w]; lv += l * l; cnt++; } }
+    s.sharp = (math.log(1 + lv / math.max(1, cnt)) / math.ln10 * 28).round().clamp(0, 100);
+    final clip = (hi + lo) / g.length; s.expo = (100 - (mean - 120).abs() * 0.9 - clip * 150).round().clamp(0, 100);
+    // dHash 9x8
+    final hs = img.copyResize(im, width: 9, height: 8, interpolation: img.Interpolation.average); int bits = 0;
+    for (int y = 0; y < 8; y++) { for (int x = 0; x < 8; x++) { bits = (bits << 1) | (hs.getPixel(x, y).luminance > hs.getPixel(x + 1, y).luminance ? 1 : 0); } }
+    s.hash = bits;
+    // on-device faces (ML Kit): count, smile and open-eye probabilities, biggest face crop
+    try {
+      _tmp ??= await getTemporaryDirectory(); final f = File('${_tmp!.path}/a.jpg'); await f.writeAsBytes(data, flush: true);
+      final faces = await _det.processImage(InputImage.fromFilePath(f.path)); s.faces = faces.length;
+      if (faces.isNotEmpty) {
+        s.smile = faces.map((e) => e.smilingProbability ?? 0.0).reduce((a, b) => a + b) / faces.length;
+        s.eyes = faces.map((e) => math.min(e.leftEyeOpenProbability ?? 0.5, e.rightEyeOpenProbability ?? 0.5)).reduce((a, b) => a + b) / faces.length;
+        final big = faces.reduce((a, b) => a.boundingBox.width * a.boundingBox.height >= b.boundingBox.width * b.boundingBox.height ? a : b);
+        final r = big.boundingBox; s.faceArea = r.width * r.height / (im.width * im.height);
+        final pad = (math.max(r.width, r.height) * 0.35).round();
+        final l = math.max(0, r.left.round() - pad), t = math.max(0, r.top.round() - pad);
+        final rr = math.min(im.width, r.right.round() + pad), bb = math.min(im.height, r.bottom.round() + pad);
+        if (rr - l > 8 && bb - t > 8) { final c = img.copyCrop(im, x: l, y: t, width: rr - l, height: bb - t); s.faceCrop = Uint8List.fromList(img.encodeJpg(img.copyResize(c, width: 192), quality: 80)); }
+      }
+    } catch (_) {}
+    final bonus = s.faces > 0 ? math.min(25.0, 10.0 + 5.0 * s.faces) + s.smile * 8 + s.eyes * 7 : 0.0;
+    s.tech = (s.sharp * 0.35 + s.expo * 0.2 + bonus + (s.a.width * s.a.height > 3000000 ? 5 : 0)).clamp(0.0, 100.0);
+    return true;
+  }
+
+  static int _pop(int x) { int c = 0; while (x != 0) { c += x & 1; x = x >>> 1; } return c; }
+  static int hd(int a, int b) => _pop(a ^ b);
+  static void markDuplicates(List<Shot> ps) {
+    final s = [...ps]..sort((a, b) => b.tech.compareTo(a.tech)); final kept = <Shot>[];
+    for (final p in s) {
+      if (kept.any((k) => _pop(k.hash ^ p.hash) <= 5 && k.date.difference(p.date).inHours.abs() < 3)) { p.dup = true; } else { kept.add(p); }
+    }
+  }
+}

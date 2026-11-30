@@ -1,0 +1,13 @@
+steps:
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args: ['-c', 'mkdir -p /workspace/ks && gcloud storage cp gs://smy-photos-702159901876/apk/debug.keystore /workspace/ks/debug.keystore || true']
+  - name: ghcr.io/cirruslabs/flutter:stable
+    entrypoint: bash
+    args: ['-c', 'cd /workspace && bash build.sh']
+artifacts:
+  objects:
+    location: gs://smy-photos-702159901876/apk/
+    paths: ['/workspace/out/smileyon.apk', '/workspace/out/smileyon-flutter-project.tgz', '/workspace/out/debug.keystore']
+timeout: 1500s
+options: { logging: CLOUD_LOGGING_ONLY }

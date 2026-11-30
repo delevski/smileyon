@@ -1,0 +1,68 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:http/http.dart' as http;
+
+const String kBase = 'https://smileyon-702159901876.us-central1.run.app';
+
+class RankRow {
+  final int i, score, match, faces, smile, eyes;
+  final String scene, caption, reason;
+  RankRow(this.i, this.score, this.match, this.faces, this.smile, this.eyes, this.scene, this.caption, this.reason);
+}
+
+class Api {
+  /// Same guarded Gemini selection agent as the web app. Returns (httpStatus, rows).
+  static Future<(int, List<RankRow>)> rank(List<Uint8List> images, Uint8List? ref, String prompt) async {
+    final body = <String, dynamic>{
+      'images': images.map(base64Encode).toList(),
+      'prompt': prompt,
+      'lang': 'he',
+      'person': false,
+      if (ref != null) 'ref': base64Encode(ref),
+    };
+    final r = await http.post(Uri.parse('$kBase/api/rank'), headers: {'content-type': 'application/json'}, body: jsonEncode(body)).timeout(const Duration(seconds: 90));
+    if (r.statusCode != 200) return (r.statusCode, <RankRow>[]);
+    final arr = (jsonDecode(r.body)['results'] as List);
+    int n(dynamic v) => (v is num) ? v.toInt() : 0;
+    return (200, arr.map((o) => RankRow(n(o['i']), n(o['score']), n(o['match']), n(o['faces']), n(o['smile']), n(o['eyes']), '${o['scene'] ?? ''}', '${o['caption'] ?? ''}', '${o['reason'] ?? ''}')).toList());
+  }
+
+  static Future<List<String>> list(String token) async {
+    try { final r = await http.get(Uri.parse('$kBase/api/up/list'), headers: {'authorization': 'Bearer $token'}).timeout(const Duration(seconds: 25)); if (r.statusCode != 200) return []; return ((jsonDecode(r.body)['items'] as List).map((e) => '${e['o']}')).toList(); } catch (_) { return []; }
+  }
+  static Future<Uint8List?> get(String token, String obj) async {
+    try { final r = await http.get(Uri.parse('$kBase/api/up/get?img=1&o=${Uri.encodeQueryComponent(obj)}'), headers: {'authorization': 'Bearer $token'}).timeout(const Duration(seconds: 60)); return r.statusCode == 200 ? r.bodyBytes : null; } catch (_) { return null; }
+  }
+  static Future<String?> handoff(String token) async {
+    try { final r = await http.post(Uri.parse('$kBase/api/handoff'), headers: {'authorization': 'Bearer $token'}).timeout(const Duration(seconds: 20)); if (r.statusCode != 200) return null; return jsonDecode(r.body)['url'] as String?; } catch (_) { return null; }
+  }
+
+  /// Resumable chunked upload of the original to the private bucket (server opens the session). Returns object name or null.
+  static Future<String?> upload(File f, String name, String token, void Function(double) onProg) async {
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    try {
+      final size = await f.length();
+      final s = await http.post(Uri.parse('$kBase/api/up/start'), headers: {'content-type': 'application/json', 'authorization': 'Bearer $token'}, body: jsonEncode({'name': name, 'size': size}));
+      if (s.statusCode != 200) return null;
+      final j = jsonDecode(s.body); final session = j['uri'] as String; final obj = j['obj'] as String;
+      const ch = 4 * 1024 * 1024; final raf = await f.open(); int off = 0;
+      try {
+        while (off < size) {
+          final n = (size - off) < ch ? (size - off) : ch; await raf.setPosition(off); final bytes = await raf.read(n); bool ok = false;
+          for (int a = 0; a < 4 && !ok; a++) {
+            try {
+              final rq = await hc.putUrl(Uri.parse(session)); rq.followRedirects = false;
+              rq.headers.set('Content-Range', 'bytes $off-${off + n - 1}/$size'); rq.contentLength = n; rq.add(bytes);
+              final rs = await rq.close(); await rs.drain(); final c = rs.statusCode;
+              if (c == 308 || c == 200 || c == 201) ok = true;
+            } catch (_) {}
+            if (!ok) await Future.delayed(Duration(milliseconds: 600 * (a + 1)));
+          }
+          if (!ok) return null; off += n; onProg(off / size);
+        }
+      } finally { await raf.close(); }
+      return obj;
+    } catch (_) { return null; } finally { hc.close(); }
+  }
+}

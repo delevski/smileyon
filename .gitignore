@@ -1,3 +1,7 @@
-node_modules
-.next
-out
+node_modules/
+.next/
+*.keystore
+*.jks
+.env*
+out/
+build/

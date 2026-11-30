@@ -1,6 +1,9 @@
-# SmileyON demo
+# SmileyON
 
-Hebrew RTL, mobile-first demo of a photo-to-print flow: Google sign-in (mock), upload (18 labelled fictional photos), automatic best-photo selection with scores, two layout templates (grid, story), approval.
+Private project. Hebrew (RTL) photo-album app that picks the best photos from a user's Google Photos using on-device analysis plus a Gemini ranker.
 
-- `lib/rank.ts`: mock ranking. Replace `rankPhotos` with an AWS Bedrock vision-model call (same return shape).
-- All data is fictional. Run: `npm install && npm run dev`.
+- `app/` Flutter app (Android and iOS). Customer features live only here.
+- `server/` Next.js + Node server on Cloud Run: auth, per-user storage, Gemini ranking proxy, admin panel (web, admins only).
+
+Secrets (Gemini key, OAuth client secret) live in Secret Manager and are never committed. The APK signing keystore is stored outside the repo.
+Free tier only. Cost guards: 40 Gemini calls/day, 6/min.
