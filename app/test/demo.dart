@@ -27,6 +27,8 @@ class DemoState extends AppState {
   @override Future<void> loadAlbum() async => calls.add('loadAlbum');
   @override Future<void> exportPdf(List<String> objs) async => calls.add('exportPdf');
   @override Future<void> setPicks(int n) async { calls.add('setPicks'); picksPerYear = n; notifyListeners(); }
+  @override Future<bool> restore() async { calls.add('restore'); return false; }
+  @override Future<void> resetCache() async => calls.add('resetCache');
   @override Future<void> pickTarget(Uint8List? t, {String? id}) async { calls.add('pickTarget'); target = t; targetId = t == null ? null : id; notifyListeners(); }
 }
 

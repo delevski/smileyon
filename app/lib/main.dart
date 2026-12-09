@@ -48,11 +48,31 @@ List<Pick> buildPicks(List<Shot> cands, List<Uint8List> thumbs, ScanCache c, Str
   return dropAgentBlinks(out, (p) => (p.s.faces > 0 || p.r.faces > 0) && p.r.eyes != null && p.r.eyes! < 30, keep).take(keep).toList();
 }
 
+/// "New since the last scan" for one year: the newest created time among its analysed photos, 0 when none is analysed (then nothing counts as new).
+int yearSince(List<PhotoRef> year, Set<String> analyzed) { var m = 0; for (final p in year) { if (p.created > m && analyzed.contains(p.id)) m = p.created; } return m; }
+
+/// Picks of [last] rebuilt from the cache, in their saved order and with their saved obj. Picks whose Shot or rank is missing are skipped, and so are years left empty.
+Future<Map<int, List<Pick>>> restorePicks(LastRun last, Map<String, Shot> byId, ScanCache c, String promptKey, Future<Uint8List> Function(Shot) thumb) async {
+  final out = <int, List<Pick>>{};
+  for (final y in last.years) {
+    final l = <Pick>[]; final lp = last.picks[y] ?? const <LastPick>[];
+    for (int i = 0; i < lp.length; i++) {
+      final s = byId[lp[i].id], r = c.rank(lp[i].id, promptKey); if (s == null || r == null) continue;
+      final m = last.person == null ? null : r.match[last.person];
+      final sc = finalScore(agentScore: r.score, agentSmile: r.smile, agentEyes: r.eyes, devSmile: s.smile, devEyes: s.eyes, hasFaces: s.faces > 0 || r.faces > 0, match: m);
+      l.add(Pick(s, RankRow(i, r.score, m ?? 0, r.faces, r.smile, r.eyes, r.scene, r.caption, r.reason), await thumb(s), sc)..obj = lp[i].obj);
+    }
+    if (l.isNotEmpty) out[y] = l;
+  }
+  return out;
+}
+
 class AppState extends ChangeNotifier {
   Stage stage = Stage.login; String? token; String msg = ''; double prog = 0;
   List<Shot> all = []; Map<int, int> yearCounts = {}; final Set<int> chosenYears = {};
   List<Shot> analyzed = []; List<Shot> faceOptions = []; Uint8List? target; String? targetId; // targetId = asset id of the photo the marked face came from (the person key)
   ScanCache? cache; final Set<String> _done = {}; // cache is null in widget tests; _done = ids with analysis data (from the cache or this session)
+  int newCount = 0; // photos added to the chosen years since the last scan
   final Map<int, List<Pick>> results = {}; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; bool usePerson = true; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool albumBusy = false; String albumMsg = '';
 
   Future<void> init() async {
@@ -75,10 +95,36 @@ class AppState extends ChangeNotifier {
     if (!ps.hasAccess) { msg = 'אין הרשאה לגלריה. אפשרו גישה לתמונות בהגדרות.'; notifyListeners(); return; }
     busy = true; notifyListeners(); all = await Analyzer.list(); _applyCache(); yearCounts = {};
     for (final s in all) { yearCounts[s.year] = (yearCounts[s.year] ?? 0) + 1; }
-    chosenYears..clear()..addAll((yearCounts.keys.toList()..sort((a, b) => b.compareTo(a))).take(6)); busy = false; notifyListeners();
+    chosenYears..clear()..addAll((yearCounts.keys.toList()..sort((a, b) => b.compareTo(a))).take(6));
+    bool back = false; if (results.isEmpty) { try { back = await restore(); } catch (_) { back = false; } } // the last picks first: when they come back, no auto run
+    busy = false; notifyListeners(); if (back) return;
     final sp = await SharedPreferences.getInstance();
     if (all.isNotEmpty && results.isEmpty && !(sp.getBool('autoDone') ?? false)) { autoRun(); }
   }
+
+  /// Brings back the last picks (years, picks with their uploaded obj, the marked person) from the cache. True when something came back; the stage is then results.
+  Future<bool> restore() async {
+    final c = cache, l = c?.last?.filter({for (final s in all) s.a.id}); if (c == null || l == null) return false;
+    final byId = {for (final s in all) s.a.id: s};
+    final r = await restorePicks(l, byId, c, shortKey(kPromptHe), (s) => _rankThumb(s.a)); if (r.isEmpty) return false;
+    Uint8List? t; final ps = l.person == null ? null : byId[l.person];
+    if (ps != null && ps.fb != null) { try { t = await Analyzer.cropFace(ps.a, ps.fb!); } catch (_) { t = null; } }
+    target = t; targetId = t == null ? null : l.person; usePerson = t != null; pendingScan = false; // "עדכנו" then rescans with the same person, or with none
+    chosenYears..clear()..addAll(r.keys); results..clear()..addAll(r); fYear = null; msg = '';
+    for (final p in r.values.expand((e) => e)) { final o = p.obj; if (o != null) { cart.add(o); imgs[o] = p.thumb; } }
+    _recount(); newCount = _countNew(); stage = Stage.results; prog = 1; notifyListeners();
+    return true;
+  }
+
+  /// Deletes the scan cache (after the user confirms) and starts over from the years screen; the next scan analyses from scratch.
+  Future<void> resetCache() async {
+    await cache?.clear(); _done.clear(); analyzed = []; facesSeen = 0; faceOptions = []; newCount = 0;
+    stage = Stage.years; target = null; targetId = null; pendingScan = false; results.clear(); fYear = null; msg = ''; upMsg = ''; notifyListeners();
+  }
+
+  List<PhotoRef> _refs(int y) => [for (final s in all) if (s.year == y) (id: s.a.id, created: s.a.createDateSecond ?? 0)];
+  /// Photos of the chosen years that are newer than the newest analysed photo of their year (see [yearSince]).
+  int _countNew() { var n = 0; for (final y in chosenYears) { final ps = _refs(y); n += countNew(photos: ps, analyzed: _done, since: yearSince(ps, _done)); } return n; }
 
   /// Drops records of photos no longer in the gallery and fills every Shot that has a valid record.
   void _applyCache() {
@@ -143,8 +189,8 @@ class AppState extends ChangeNotifier {
     stage = Stage.scanning; fYear = null; prog = 0; _recount(); notifyListeners();
     final c = cache, todo = <Shot>[];
     for (final y in chosenYears) {
-      final ys = {for (final s in all) if (s.year == y) s.a.id: s};
-      for (final id in planScan(year: [for (final s in ys.values) (id: s.a.id, created: s.a.createDateSecond ?? 0)], analyzed: _done, since: c?.since ?? 0, perYear: perYear)) { todo.add(ys[id]!); }
+      final ys = {for (final s in all) if (s.year == y) s.a.id: s}, refs = _refs(y);
+      for (final id in planScan(year: refs, analyzed: _done, since: yearSince(refs, _done), perYear: perYear)) { todo.add(ys[id]!); }
     }
     for (int i = 0; i < todo.length; i++) {
       msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
@@ -152,6 +198,7 @@ class AppState extends ChangeNotifier {
       if (c != null && (i + 1) % 50 == 0) await c.save();
     }
     if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
+    newCount = _countNew();
     for (final s in analyzed) { s.dup = false; }
     for (final y in chosenYears) { Analyzer.markDuplicates(analyzed.where((s) => s.year == y).toList()); }
     stage = Stage.ranking; msg = ''; notifyListeners();
@@ -210,6 +257,8 @@ class AppState extends ChangeNotifier {
 
   /// Per year: only candidates without a valid cached rank (or match for the marked person) go to the agent; picks come from the cache. No call when nothing is missing.
   Future<void> rank() async {
+    // obj of picks already uploaded (this session or a restored/earlier run), so a rerun never uploads a photo twice
+    final up = <String, String>{for (final l in cache?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) if (l.obj != null) l.id: l.obj!, for (final p in results.values.expand((e) => e)) if (p.obj != null) p.s.a.id: p.obj!};
     stage = Stage.ranking; results.clear(); fYear = null; notifyListeners(); int done = 0;
     final c = cache ?? ScanCache(''), pk = shortKey(kPromptHe), person = target != null ? targetId : null; // null cache: an in-memory one for this run, never saved
     final years = chosenYears.toList()..sort((a, b) => b.compareTo(a));
@@ -224,11 +273,12 @@ class AppState extends ChangeNotifier {
         for (final r in res.$2) { if (r.i < 0 || r.i >= miss.length) continue; c.putRank(ids[miss[r.i]], RankRec(p: pk, score: r.score, faces: r.faces, smile: r.smile, eyes: r.eyes, scene: r.scene, caption: r.caption, reason: r.reason, match: person != null ? {person: r.match} : null)); }
         code = res.$1; if (code != 429 && code != 502) break; await Future.delayed(const Duration(seconds: 15)); miss = missingRanks(ids, c, pk, person);
       }
-      if (code != 200) { msg = code == 429 ? 'מגבלת הסוכן הושגה, נסו שוב בעוד דקה או מחר' : 'שגיאת שרת ($code)'; if (!ids.any((id) => c.rank(id, pk) != null)) continue; }
-      results[y] = buildPicks(cands, thumbs, c, pk, person: person, keep: picksPerYear);
+      if (code != 200) msg = code == 429 ? 'מגבלת הסוכן הושגה, נסו שוב בעוד דקה או מחר' : 'שגיאת שרת ($code)';
+      if (!ids.any((id) { final r = c.rank(id, pk); return r != null && (person == null || r.match.containsKey(person)); })) continue; // nothing usable for this year (or this person): skip it
+      results[y] = [for (final p in buildPicks(cands, thumbs, c, pk, person: person, keep: picksPerYear)) p..obj = up[p.s.a.id]];
     }
     final cc = cache;
-    if (cc != null) { cc.last = LastRun(years, person, {for (final e in results.entries) e.key: [for (final p in e.value) LastPick(p.s.a.id, p.obj)]}); await cc.save(); }
+    if (cc != null && results.values.any((l) => l.isNotEmpty)) { cc.last = LastRun(years, person, {for (final e in results.entries) e.key: [for (final p in e.value) LastPick(p.s.a.id, p.obj)]}); await cc.save(); }
     stage = Stage.results; prog = 1; notifyListeners();
   }
 
@@ -562,8 +612,8 @@ class _HomeState extends State<Home> {
       const SizedBox(height: 18),
       for (int i = 0; i < ys.length; i++) _yearRow(ys[i], i),
       const SizedBox(height: 14),
-      Row(children: [
-        Text('תמונות לשנה:', style: tx(14, w: 700)), const SizedBox(width: 12),
+      Wrap(crossAxisAlignment: WrapCrossAlignment.center, runSpacing: 8, children: [ // wraps on narrow phones and large text instead of overflowing
+        Padding(padding: const EdgeInsetsDirectional.only(end: 12), child: Text('תמונות לשנה:', style: tx(14, w: 700))),
         for (final n in const [3, 6, 10, 15]) Padding(padding: const EdgeInsetsDirectional.only(end: 8), child: Pill('$n', selected: st.picksPerYear == n, onTap: () => st.setPicks(n))),
       ]),
       const SizedBox(height: 16),
@@ -579,6 +629,8 @@ class _HomeState extends State<Home> {
       ]),
         if (st.usePerson && st.target == null) Padding(padding: const EdgeInsetsDirectional.fromSTEB(0, 10, 10, 6), child: BrandButton('בחרו את הפנים', icon: Icons.face_rounded, ghost: true, onTap: st.chosenYears.isEmpty || st.busy ? null : st.discover)),
       ])),
+      const SizedBox(height: 8),
+      Center(child: TextButton(onPressed: st.busy ? null : _confirmReset, style: TextButton.styleFrom(foregroundColor: kPaper.withValues(alpha: 0.62)), child: Text('סריקה מלאה מחדש', style: tx(13.5, w: 600)))),
       ])),
         Positioned(left: 0, right: 0, bottom: 0, height: 28, child: _pinFade('years-fade')),
       ])),
@@ -588,6 +640,11 @@ class _HomeState extends State<Home> {
       if (st.all.isEmpty && !st.busy) TextButton(onPressed: st.loadYears, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('טען שוב / בקשת הרשאה', style: tx(14, w: 600))),
     ]);
   }
+
+  /// Escape hatch for a misleading cache: asks first, then deletes every saved scan result and returns to the years screen.
+  void _confirmReset() => showDialog(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('לסרוק הכול מחדש?', style: dx(24, color: kInk, h: 1.2)),
+      content: Text('כל תוצאות הסריקה שנשמרו במכשיר יימחקו, והסריקה הבאה תתחיל מההתחלה.', style: tx(14.5, color: kInk, h: 1.55)),
+      actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('ביטול', style: dx(16, color: kInk))), TextButton(onPressed: () { Navigator.pop(c); st.resetCache(); }, child: Text('מחקו וסרקו מחדש', style: dx(16, color: kBad)))])));
 
   /// Short ink fade (transparent to solid ink) that sits right above a pinned block, so scrolling content fades out instead of being cut.
   static Widget _pinFade(String k) => IgnorePointer(child: DecoratedBox(key: ValueKey(k), decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [kInk.withValues(alpha: 0), kInk]))));
@@ -768,6 +825,9 @@ class _HomeState extends State<Home> {
       final hs = [for (int i = 0; i < ys.length; i++) (i == 0 ? top : 0.0) + (st.results[ys[i]]!.isEmpty ? 190.0 : heroH - _kOver + _kRail + _kGap)];
       final head = Padding(padding: EdgeInsets.fromLTRB(16, top, 16, 0), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _personRow(),
+        if (st.newCount > 0 && !st.busy) Padding(padding: const EdgeInsets.only(top: 8), child: Container(key: const ValueKey('new-row'), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), constraints: const BoxConstraints(minHeight: 46), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
+            child: Row(children: [const Icon(Icons.add_photo_alternate_rounded, size: 18, color: kSun), const SizedBox(width: 8), Expanded(child: Text('נוספו ${st.newCount} תמונות חדשות', maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13.5, w: 600, color: kPaper))),
+              TextButton(onPressed: st.scan, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('עדכנו', style: tx(13, w: 700)))]))),
         if (st.msg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Container(padding: const EdgeInsets.fromLTRB(14, 10, 14, 10), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
             child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [const Icon(Icons.error_outline_rounded, size: 18, color: kBad), const SizedBox(width: 8), Expanded(child: Text(st.msg, style: tx(13.5, w: 600, color: kPaper)))]))),
       ]));

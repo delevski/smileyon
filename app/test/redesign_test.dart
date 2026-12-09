@@ -7,9 +7,11 @@ import 'package:image/image.dart' as img;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:smileyon_app/api.dart';
 import 'package:smileyon_app/book.dart';
+import 'package:smileyon_app/cache.dart';
 import 'package:smileyon_app/layouts_data.dart';
 import 'package:smileyon_app/main.dart';
 import 'package:smileyon_app/pages.dart';
+import 'package:smileyon_app/score.dart';
 import 'package:smileyon_app/ui.dart';
 import 'demo.dart';
 
@@ -333,6 +335,48 @@ void main() {
     await t.pumpAndSettle(); expect(t.hasRunningAnimations, isFalse);
   });
 
+  // ---- Reopen on the last picks, new-photos row, full rescan.
+  // The years list is lazy: scroll it until the full-rescan action is built and on screen.
+  Future<void> toReset(WidgetTester t) async { await t.scrollUntilVisible(find.text('סריקה מלאה מחדש'), 200, scrollable: find.descendant(of: find.byType(ListView).first, matching: find.byType(Scrollable)).first); await t.pumpAndSettle(); }
+  testWidgets('results: the new-photos row shows the count and its update button scans', (t) async {
+    phoneView(t); final st = demo(Stage.results)..newCount = 7; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('נוספו 7 תמונות חדשות'), findsOneWidget);
+    await t.tap(find.text('עדכנו')); expect(st.calls, contains('scan'));
+    st..busy = true..notifyListeners(); await t.pumpAndSettle(); expect(find.textContaining('תמונות חדשות'), findsNothing);
+  });
+
+  testWidgets('results: no new-photos row when nothing is new', (t) async {
+    phoneView(t); final st = demo(Stage.results)..newCount = 0; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.textContaining('תמונות חדשות'), findsNothing); expect(find.text('עדכנו'), findsNothing);
+  });
+
+  testWidgets('years: full rescan asks first; cancel does nothing, confirm resets the cache', (t) async {
+    phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await toReset(t); await t.tap(find.text('סריקה מלאה מחדש')); await t.pumpAndSettle();
+    expect(find.text('לסרוק הכול מחדש?'), findsOneWidget); expect(find.text('כל תוצאות הסריקה שנשמרו במכשיר יימחקו, והסריקה הבאה תתחיל מההתחלה.'), findsOneWidget);
+    await t.tap(find.text('ביטול')); await t.pumpAndSettle(); expect(find.text('לסרוק הכול מחדש?'), findsNothing); expect(st.calls, isEmpty);
+    await t.tap(find.text('סריקה מלאה מחדש')); await t.pumpAndSettle(); await t.tap(find.text('מחקו וסרקו מחדש')); await t.pumpAndSettle();
+    expect(st.calls, ['resetCache']); expect(find.text('לסרוק הכול מחדש?'), findsNothing);
+  });
+
+  test('yearSince: newest created among the analysed photos of the year, 0 when none', () {
+    final y = <PhotoRef>[(id: 'demo-a', created: 100), (id: 'demo-b', created: 300), (id: 'demo-c', created: 200)];
+    expect(yearSince(y, {}), 0); expect(yearSince(y, {'demo-a', 'demo-c'}), 200); expect(yearSince(y, {'demo-a', 'demo-b', 'demo-x'}), 300);
+    expect(countNew(photos: y, analyzed: {'demo-a'}, since: yearSince(y, {'demo-a'})), 2);
+  });
+
+  test('restorePicks: keeps order and obj, recomputes the score, skips picks without a rank and empty years', () async {
+    final c = ScanCache(''), pk = shortKey('demo-prompt'), s = [for (int i = 0; i < 4; i++) demoShot(i, 2024)], byId = {for (final x in s) x.a.id: x};
+    c.putRank('demo-0', RankRec(p: pk, score: 80, faces: 1, smile: 90, eyes: 70, caption: 'כיתוב לדוגמה', match: {'demo-3': 77}));
+    c.putRank('demo-1', RankRec(p: pk, score: 60, faces: 0));
+    final last = LastRun([2024, 2023], 'demo-3', {2024: [LastPick('demo-1', 'u/demo/1.jpg'), LastPick('demo-0'), LastPick('demo-2')], 2023: [LastPick('demo-2')]});
+    final r = await restorePicks(last, byId, c, pk, (x) async => demoPng(1));
+    expect(r.keys, [2024]); expect([for (final p in r[2024]!) p.s.a.id], ['demo-1', 'demo-0']);
+    expect(r[2024]![0].obj, 'u/demo/1.jpg'); expect(r[2024]![1].obj, isNull); expect(r[2024]![1].r.caption, 'כיתוב לדוגמה'); expect(r[2024]![1].r.match, 77);
+    expect(r[2024]![1].score, finalScore(agentScore: 80, agentSmile: 90, agentEyes: 70, devSmile: s[0].smile, devEyes: s[0].eyes, hasFaces: true, match: 77));
+    expect(r[2024]![0].score, finalScore(agentScore: 60, agentSmile: null, agentEyes: null, devSmile: s[1].smile, devEyes: s[1].eyes, hasFaces: true, match: null));
+  });
+
   // Whole-app checks: every stage x tab at the smallest and a common phone, at text scale 1 and 1.3.
   for (final size in const [Size(320, 568), Size(390, 844)]) for (final scale in const [1.0, 1.3]) {
     testWidgets('no overflow at $size x$scale', (t) async {
@@ -341,6 +385,9 @@ void main() {
         if (s == Stage.login && tab != 0) continue;
         await t.pumpWidget(host(demo(s, tab: tab), size: size, textScale: scale, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: '$s tab $tab');
       }
+      await t.pumpWidget(host(demo(Stage.results)..newCount = 1234, size: size, textScale: scale, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: 'new-photos row');
+      await t.pumpWidget(host(demo(Stage.years), size: size, textScale: scale, reduce: true)); await t.pumpAndSettle();
+      await toReset(t); expect(t.takeException(), isNull, reason: 'years scrolled to the end'); await t.tap(find.text('סריקה מלאה מחדש')); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: 'rescan dialog');
     });
   }
 
