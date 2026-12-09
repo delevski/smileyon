@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:app_links/app_links.dart';
 import 'package:flutter/material.dart';
+import 'package:image/image.dart' as img;
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -117,6 +120,39 @@ class AppState extends ChangeNotifier {
 
   Future<void> pickTarget(Uint8List? t) async { target = t; if (pendingScan) { pendingScan = false; await scanAll(); } else { await rank(); } }
 
+
+  /// Small JPEG for ranking: about 38KB at most, so a whole call stays far below the server body limit.
+  Future<Uint8List> _rankThumb(AssetEntity a) async {
+    final t = await Analyzer.thumb(a, 448, q: 70); if (t == null) return Uint8List(0);
+    if (t.length * 4 ~/ 3 < 52000) return t;
+    final im = img.decodeJpg(t) ?? img.decodeImage(t); if (im == null) return t;
+    return Analyzer.jpeg(im, maxB64: 50000);
+  }
+
+  /// Sends the candidates in groups whose total payload stays under about 1MB; splits further on 413.
+  Future<(int, List<RankRow>)> _rankBatched(List<Uint8List> thumbs, {int budget = 1000000}) async {
+    final groups = <List<int>>[]; var cur = <int>[]; int sum = 0;
+    for (int i = 0; i < thumbs.length; i++) {
+      final sz = thumbs[i].length * 4 ~/ 3 + 8;
+      if (cur.isNotEmpty && (sum + sz > budget || cur.length >= 23)) { groups.add(cur); cur = <int>[]; sum = 0; }
+      cur.add(i); sum += sz;
+    }
+    if (cur.isNotEmpty) groups.add(cur);
+    final all = <RankRow>[];
+    for (final g in groups) {
+      final (code, rows) = await Api.rank([for (final i in g) thumbs[i]], target, kPromptHe);
+      if (code == 413 && budget > 150000 && g.length > 1) {
+        final (c2, r2) = await _rankBatched([for (final i in g) thumbs[i]], budget: budget ~/ 2);
+        if (c2 != 200) return (c2, all);
+        for (final r in r2) { all.add(RankRow(g[r.i], r.score, r.match, r.faces, r.smile, r.eyes, r.scene, r.caption, r.reason)); }
+        continue;
+      }
+      if (code != 200) return (code, all);
+      for (final r in rows) { if (r.i < 0 || r.i >= g.length) continue; all.add(RankRow(g[r.i], r.score, r.match, r.faces, r.smile, r.eyes, r.scene, r.caption, r.reason)); }
+    }
+    return (200, all);
+  }
+
   Future<void> rank() async {
     stage = Stage.ranking; results.clear(); fYear = null; notifyListeners(); int done = 0;
     for (final y in chosenYears.toList()..sort((a, b) => b.compareTo(a))) {
@@ -125,9 +161,9 @@ class AppState extends ChangeNotifier {
       if (target != null) { final wf = cands.where((s) => s.faces > 0).toList(); if (wf.length >= 3) cands = wf; }
       cands = cands.take(23).toList(); if (cands.isEmpty) continue;
       final thumbs = <Uint8List>[];
-      for (final c in cands) { final t = await Analyzer.thumb(c.a, 512, q: 75); thumbs.add(t ?? Uint8List(0)); }
+      for (final c in cands) { thumbs.add(await _rankThumb(c.a)); }
       (int, List<RankRow>) res = (0, <RankRow>[]);
-      for (int a = 0; a < 4; a++) { try { res = await Api.rank(thumbs, target, kPromptHe); } catch (_) { res = (0, <RankRow>[]); } if (res.$1 != 429 && res.$1 != 502) break; await Future.delayed(const Duration(seconds: 15)); }
+      for (int a = 0; a < 4; a++) { try { res = await _rankBatched(thumbs); } catch (_) { res = (0, <RankRow>[]); } if (res.$1 != 429 && res.$1 != 502) break; await Future.delayed(const Duration(seconds: 15)); }
       if (res.$1 != 200) { msg = res.$1 == 429 ? 'מגבלת הסוכן הושגה, נסו שוב בעוד דקה או מחר' : 'שגיאת שרת (${res.$1})'; continue; }
       final picks = <Pick>[];
       for (final r in res.$2) { if (r.i < 0 || r.i >= cands.length) continue; if (target != null && r.match < 40) continue; final sc = target != null ? 0.5 * r.score + 0.5 * r.match : r.score.toDouble(); picks.add(Pick(cands[r.i], r, thumbs[r.i], sc)); }
@@ -138,14 +174,28 @@ class AppState extends ChangeNotifier {
 
   Future<void> uploadPicks() async {
     if (token == null) { upMsg = 'להעלאה צריך להתחבר עם Google'; notifyListeners(); return; }
-    final list = results.values.expand((e) => e).toList(); int ok = 0, fail = 0; busy = true;
+    final list = results.values.expand((e) => e).toList(); int ok = list.where((p) => p.obj != null).length, fail = 0; busy = true;
+    final okExt = RegExp(r'\.(jpe?g|png|webp|heic|heif)$', caseSensitive: false);
     for (int i = 0; i < list.length; i++) {
+      if (list[i].obj != null) continue;
       upMsg = 'מעלה ${i + 1} מתוך ${list.length}'; notifyListeners();
-      final f = await list[i].s.a.originFile; if (f == null) { fail++; continue; }
-      final name = (await list[i].s.a.titleAsync); final o = await Api.upload(f, name.isEmpty ? 'photo.jpg' : name, token!, (_) {});
+      String? o; final a = list[i].s.a;
+      try {
+        final f = await a.originFile; var name = (await a.titleAsync).trim(); if (name.isEmpty) name = 'photo.jpg';
+        if (f != null && okExt.hasMatch(name) && await f.length() <= 24 * 1024 * 1024) { o = await Api.upload(f, name, token!, (_) {}); }
+        if (o == null) {
+          // fallback: re-encode on device (large, odd-format or extension-less originals) and retry once
+          final b = await a.thumbnailDataWithSize(const ThumbnailSize(3000, 3000), quality: 90);
+          if (b != null) {
+            final base = name.replaceAll(RegExp(r'\.[A-Za-z0-9]{1,5}$'), '');
+            final tmp = File('${Directory.systemTemp.path}/up_${DateTime.now().microsecondsSinceEpoch}.jpg'); await tmp.writeAsBytes(b);
+            try { o = await Api.upload(tmp, '${base.isEmpty ? 'photo' : base}.jpg', token!, (_) {}); } finally { try { await tmp.delete(); } catch (_) {} }
+          }
+        }
+      } catch (_) {}
       if (o != null) { list[i].obj = o; cart.add(o); imgs[o] = list[i].thumb; if (!album.contains(o)) album.insert(0, o); ok++; } else { fail++; }
     }
-    upOk = ok; busy = false; upMsg = 'הועלו $ok תמונות' + (fail > 0 ? ', $fail נכשלו' : '') + '. הן ממתינות בענן הפרטי שלכם.'; notifyListeners();
+    upOk = ok; busy = false; upMsg = 'הועלו $ok תמונות' + (fail > 0 ? ', $fail נכשלו. לחצו "העלו שוב" לנסות את אלה שנכשלו' : '') + '. הן ממתינות בענן הפרטי שלכם.'; notifyListeners();
   }
   Future<void> loadAlbum() async {
     if (token == null) { albumMsg = 'כדי לראות את האלבום צריך להתחבר עם Google'; notifyListeners(); return; }
@@ -221,7 +271,7 @@ class _HomeState extends State<Home> {
         const SizedBox(width: 10),
         Text('SmileyON', style: tx(20, w: 800)),
         const SizedBox(width: 8),
-        Text('v0.8.2 (10)', style: tx(11.5, color: kMuted)),
+        Text('v0.8.3 (11)', style: tx(11.5, color: kMuted)),
         const Spacer(),
         if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.all(8), child: Text('יציאה', style: tx(14, w: 600, color: kMuted)))),
       ]));
