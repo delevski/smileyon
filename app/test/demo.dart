@@ -1,0 +1,82 @@
+// DEMO DATA for widget tests and screenshots. Every name, caption and image here is fictional; images are solid colour PNGs generated in code.
+// Nothing here touches a plugin or the network. This file lives under test/ and never ships in the APK.
+import 'package:flutter/services.dart';
+import 'package:flutter/material.dart';
+import 'package:image/image.dart' as img;
+import 'package:photo_manager/photo_manager.dart';
+import 'package:smileyon_app/analyzer.dart';
+import 'package:smileyon_app/api.dart';
+import 'package:smileyon_app/main.dart';
+import 'package:smileyon_app/ui.dart';
+
+/// AppState whose every side-effecting method only records its name in [calls].
+class DemoState extends AppState {
+  final List<String> calls = [];
+  @override Future<void> init() async => calls.add('init');
+  @override Future<void> login() async => calls.add('login');
+  @override Future<void> skipLogin() async => calls.add('skipLogin');
+  @override Future<void> logout() async => calls.add('logout');
+  @override Future<void> loadYears() async => calls.add('loadYears');
+  @override Future<void> scan() async => calls.add('scan');
+  @override Future<void> discover() async => calls.add('discover');
+  @override Future<void> scanAll() async => calls.add('scanAll');
+  @override Future<void> autoRun() async => calls.add('autoRun');
+  @override Future<void> rank() async => calls.add('rank');
+  @override Future<void> uploadPicks() async => calls.add('uploadPicks');
+  @override Future<void> loadAlbum() async => calls.add('loadAlbum');
+  @override Future<void> exportPdf(List<String> objs) async => calls.add('exportPdf');
+  @override Future<void> setPicks(int n) async { calls.add('setPicks'); picksPerYear = n; notifyListeners(); }
+  @override Future<void> pickTarget(Uint8List? t) async { calls.add('pickTarget'); target = t; notifyListeners(); }
+}
+
+const _palette = [Color(0xFFE9A23B), Color(0xFF3E7CB1), Color(0xFF7FB069), Color(0xFFD9724B), Color(0xFF8E6C8A), Color(0xFF4F9D9A), Color(0xFFC9B37E), Color(0xFF6B7FD7), Color(0xFFB5555B), Color(0xFF5C8A5A)];
+
+/// Solid colour PNG (demo image).
+Uint8List demoPng(int n, {int w = 60, int h = 80}) {
+  final c = _palette[n % _palette.length]; final im = img.Image(width: w, height: h);
+  img.fill(im, color: img.ColorRgb8((c.r * 255).round(), (c.g * 255).round(), (c.b * 255).round()));
+  return Uint8List.fromList(img.encodePng(im));
+}
+
+Shot demoShot(int n, int year) {
+  final s = Shot(AssetEntity(id: 'demo-$n', typeInt: 1, width: 4000, height: 3000), DateTime(year, 1 + n % 12, 1 + n % 27));
+  s..sharp = 70 + n % 25..expo = 65 + n % 30..faces = 1 + n % 3..smile = 0.6 + (n % 4) / 10..eyes = 0.8..tech = 70.0 + n % 20..hash = n * 7919..thumb = demoPng(n)..faceCrop = demoPng(n + 3, w: 40, h: 40);
+  return s;
+}
+
+// Fictional captions (demo).
+const _caps = {2024: ['צחוק של בוקר', 'יום בים', 'רגע מתוק'], 2023: ['פיקניק בפארק', 'עוגת יום הולדת', 'שקיעה על החוף'], 2022: ['טיול ביער', 'ארוחת שישי', 'קפיצה לבריכה']};
+
+/// Demo state at stage [s]: years 2024/2023/2022 (847/612/430 photos), 2024 and 2023 chosen, album of 9 (one image still missing), cart of 2.
+DemoState demo(Stage s, {int tab = 0}) {
+  final st = DemoState()..stage = s..tab = tab..prog = 0.42..msg = 'מנתח 2024';
+  if (s != Stage.login) st.token = 'demo-token';
+  st.yearCounts = {2024: 847, 2023: 612, 2022: 430};
+  st.chosenYears..clear()..addAll([2024, 2023]);
+  int n = 0;
+  st.all = [for (final y in [2024, 2023, 2022]) for (int i = 0; i < 4; i++) demoShot(n++, y)];
+  if (s != Stage.login && s != Stage.years) { st.analyzed = st.all.where((x) => st.chosenYears.contains(x.year)).toList(); st.facesSeen = st.analyzed.where((x) => x.faces > 0).length; }
+  if (s == Stage.faces || s == Stage.results) st.faceOptions = st.all.take(6).toList();
+  if (s == Stage.results) {
+    const scores = [96, 91, 89];
+    for (final y in [2024, 2023]) {
+      st.results[y] = [for (int i = 0; i < 3; i++) Pick(demoShot(100 + y % 10 * 3 + i, y), RankRow(i, scores[i], 0, 2, 80, 90, 'חוץ', _caps[y]![i], 'נימוק לדוגמה: חיוך פתוח, עיניים פקוחות ותאורה טובה (נתוני הדגמה).'), demoPng(y + i), scores[i].toDouble())];
+    }
+  }
+  st.album = [for (int i = 0; i < 9; i++) 'demo/photo_$i.jpg'];
+  for (int i = 0; i < 9; i++) { if (i != 4) st.imgs[st.album[i]] = demoPng(20 + i); }
+  st.cart.addAll(st.album.take(2));
+  return st;
+}
+
+/// Loads the real Heebo and Fredoka (flutter_test otherwise draws every glyph as a square), so text widths and overflows match the app. Call from setUpAll.
+Future<void> loadFonts() async {
+  for (final f in const ['Heebo', 'Fredoka']) { await (FontLoader(f)..addFont(rootBundle.load('assets/fonts/$f.ttf'))).load(); }
+}
+
+/// MaterialApp around [Home] with the real theme, RTL and MediaQuery overrides (phone [size], reduced motion, text scale).
+Widget host(AppState st, {Size size = const Size(390, 844), bool reduce = false, double textScale = 1}) => Directionality(textDirection: TextDirection.rtl, child: OverflowBox(
+    alignment: Alignment.topCenter, minWidth: size.width, maxWidth: size.width, minHeight: size.height, maxHeight: size.height,
+    child: MaterialApp(debugShowCheckedModeBanner: false, locale: const Locale('he'), theme: buildTheme(),
+        builder: (c, w) => MediaQuery(data: MediaQuery.of(c).copyWith(size: size, disableAnimations: reduce, textScaler: TextScaler.linear(textScale)), child: Directionality(textDirection: TextDirection.rtl, child: w!)),
+        home: Home(state: st))));
