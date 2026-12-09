@@ -7,15 +7,18 @@ import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
+import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'analyzer.dart';
 import 'api.dart';
 import 'book.dart';
+import 'cache.dart';
 import 'pages.dart';
 import 'layouts_data.dart';
 import 'prompt.dart';
+import 'score.dart';
 import 'ui.dart';
 import 'layout_fit.dart';
 
@@ -25,14 +28,36 @@ enum Stage { login, years, scanning, faces, ranking, results }
 
 class Pick { final Shot s; final RankRow r; final Uint8List thumb; final double score; Pick(this.s, this.r, this.thumb, this.score); String? obj; }
 
+/// Ranking candidates of one year: analysed, not duplicate, by tech; with a person only photos with faces (when at least 3 exist); blinks last; at most 23.
+List<Shot> rankCandidates(List<Shot> analyzedOfYear, {required bool person}) {
+  var c = analyzedOfYear.where((s) => !s.dup).toList()..sort((a, b) => b.tech.compareTo(a.tech));
+  if (person) { final wf = c.where((s) => s.faces > 0).toList(); if (wf.length >= 3) c = wf; }
+  return orderCandidates(c, (s) => isBlink(s.faces, s.eyes), 23);
+}
+
+/// Picks of one year from the cached agent rows of [cands] ([thumbs] parallel to them). No record (or, with a person, no match for them or match < 40): skipped. Agent blinks drop while [keep] others remain.
+List<Pick> buildPicks(List<Shot> cands, List<Uint8List> thumbs, ScanCache c, String promptKey, {String? person, required int keep}) {
+  final out = <Pick>[];
+  for (int i = 0; i < cands.length; i++) {
+    final s = cands[i], r = c.rank(s.a.id, promptKey); if (r == null) continue;
+    final m = person == null ? null : r.match[person]; if (person != null && (m == null || m < 40)) continue;
+    final sc = finalScore(agentScore: r.score, agentSmile: r.smile, agentEyes: r.eyes, devSmile: s.smile, devEyes: s.eyes, hasFaces: s.faces > 0 || r.faces > 0, match: m);
+    out.add(Pick(s, RankRow(i, r.score, m ?? 0, r.faces, r.smile, r.eyes, r.scene, r.caption, r.reason), thumbs[i], sc));
+  }
+  out.sort((a, b) => b.score.compareTo(a.score));
+  return dropAgentBlinks(out, (p) => (p.s.faces > 0 || p.r.faces > 0) && p.r.eyes != null && p.r.eyes! < 30, keep).take(keep).toList();
+}
+
 class AppState extends ChangeNotifier {
   Stage stage = Stage.login; String? token; String msg = ''; double prog = 0;
   List<Shot> all = []; Map<int, int> yearCounts = {}; final Set<int> chosenYears = {};
-  List<Shot> analyzed = []; List<Shot> faceOptions = []; Uint8List? target;
+  List<Shot> analyzed = []; List<Shot> faceOptions = []; Uint8List? target; String? targetId; // targetId = asset id of the photo the marked face came from (the person key)
+  ScanCache? cache; final Set<String> _done = {}; // cache is null in widget tests; _done = ids with analysis data (from the cache or this session)
   final Map<int, List<Pick>> results = {}; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; bool usePerson = true; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool albumBusy = false; String albumMsg = '';
 
   Future<void> init() async {
     final sp = await SharedPreferences.getInstance(); token = sp.getString('token'); picksPerYear = sp.getInt('picksPerYear') ?? 10; await book.load();
+    try { cache = ScanCache('${(await getApplicationDocumentsDirectory()).path}/scan_cache.json'); await cache!.load(); } catch (_) { cache = null; }
     final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first);
     links.uriLinkStream.listen(_onLink);
     if (token != null) { stage = Stage.years; await loadYears(); }
@@ -48,12 +73,28 @@ class AppState extends ChangeNotifier {
   Future<void> loadYears() async {
     msg = ''; final ps = await PhotoManager.requestPermissionExtend();
     if (!ps.hasAccess) { msg = 'אין הרשאה לגלריה. אפשרו גישה לתמונות בהגדרות.'; notifyListeners(); return; }
-    busy = true; notifyListeners(); all = await Analyzer.list(); yearCounts = {};
+    busy = true; notifyListeners(); all = await Analyzer.list(); _applyCache(); yearCounts = {};
     for (final s in all) { yearCounts[s.year] = (yearCounts[s.year] ?? 0) + 1; }
     chosenYears..clear()..addAll((yearCounts.keys.toList()..sort((a, b) => b.compareTo(a))).take(6)); busy = false; notifyListeners();
     final sp = await SharedPreferences.getInstance();
     if (all.isNotEmpty && results.isEmpty && !(sp.getBool('autoDone') ?? false)) { autoRun(); }
   }
+
+  /// Drops records of photos no longer in the gallery and fills every Shot that has a valid record.
+  void _applyCache() {
+    _done.clear(); final c = cache; if (c == null) return;
+    c.prune({for (final s in all) s.a.id});
+    for (final s in all) { final r = c.shot(s.a.id, s.a.modifiedDateSecond ?? 0); if (r != null) { s.apply(r); _done.add(s.a.id); } }
+  }
+  /// After a successful analysis: no NaN/Infinity into the record, then mark it analysed and store it.
+  void _store(Shot s) {
+    if (!s.faceArea.isFinite) s.faceArea = 0; if (s.fb != null && s.fb!.any((v) => !v.isFinite)) s.fb = null;
+    if (s.smile != null && !s.smile!.isFinite) s.smile = null; if (s.eyes != null && !s.eyes!.isFinite) s.eyes = null; s.score();
+    _done.add(s.a.id); cache?.putShot(s.a.id, s.toRec());
+  }
+  /// analyzed = every Shot of the chosen years that has analysis data, old or new.
+  void _recount() { analyzed = all.where((s) => chosenYears.contains(s.year) && _done.contains(s.a.id)).toList(); facesSeen = analyzed.where((s) => s.faces > 0).length; }
+  List<Shot> _faceOpts() => (analyzed.where((s) => s.faces > 0 && s.fb != null).toList()..sort((a, b) => (b.faceArea * b.sharp).compareTo(a.faceArea * a.sharp))).take(24).toList();
 
   bool pendingScan = false; int perYear = 120; bool autoMode = false; int picksPerYear = 10;
   final BookCfg book = BookCfg(); bool pdfBusy = false; String pdfMsg = '';
@@ -76,31 +117,42 @@ class AppState extends ChangeNotifier {
   /// Entry point of "start analysis". With person filter on, first find faces in a small sample so the user marks the person BEFORE the full scan.
   Future<void> scan() async {
     if (usePerson && target == null) { await discover(); return; }
-    analyzed = []; facesSeen = 0; await scanAll();
+    await scanAll();
   }
 
   Future<void> discover() async {
-    stage = Stage.scanning; analyzed = []; facesSeen = 0; fYear = null; prog = 0; notifyListeners();
-    final pool = _sampleOf(14); final pre = <Shot>[];
-    for (int i = 0; i < pool.length; i++) {
-      msg = 'מחפש פנים בתמונות מהשנים שבחרתם: ${i + 1} מתוך ${pool.length}'; prog = (i + 1) / pool.length; notifyListeners();
-      try { if (await Analyzer.analyze(pool[i])) { analyzed.add(pool[i]); if (pool[i].faces > 0) facesSeen++; pre.add(pool[i]); } } catch (_) {}
+    stage = Stage.scanning; fYear = null; prog = 0; _recount(); notifyListeners();
+    var opts = _faceOpts();
+    if (opts.length < 24) {
+      final pool = _sampleOf(14).where((s) => !_done.contains(s.a.id)).toList();
+      for (int i = 0; i < pool.length; i++) {
+        msg = 'מחפש פנים בתמונות מהשנים שבחרתם: ${i + 1} מתוך ${pool.length}'; prog = (i + 1) / pool.length; notifyListeners();
+        try { if (await Analyzer.analyze(pool[i])) { _store(pool[i]); analyzed.add(pool[i]); if (pool[i].faces > 0) facesSeen++; } } catch (_) {}
+      }
+      if (pool.isNotEmpty) await cache?.save();
+      opts = _faceOpts();
     }
-    for (final s in pre) { if (s.fb != null) { try { s.faceCrop = await Analyzer.cropFace(s.a, s.fb!); } catch (_) {} } } // bridge until Task 4: crops are no longer built by analyze
-    faceOptions = (pre.where((s) => s.faceCrop != null).toList()..sort((a, b) => (b.faceArea * b.sharp).compareTo(a.faceArea * a.sharp))).take(24).toList();
+    for (final s in opts) { if (s.faceCrop == null) { try { s.faceCrop = await Analyzer.cropFace(s.a, s.fb!); } catch (_) {} } }
+    faceOptions = opts.where((s) => s.faceCrop != null).toList();
     msg = '';
     if (faceOptions.isEmpty) { await scanAll(); return; }
     pendingScan = true; stage = Stage.faces; notifyListeners();
   }
 
   Future<void> scanAll() async {
-    stage = Stage.scanning; final pre = analyzed.toSet(); analyzed = analyzed.toList(); fYear = null; prog = 0; notifyListeners();
-    final sample = _sampleOf(perYear);
-    for (int i = 0; i < sample.length; i++) {
-      msg = 'מנתח תמונה ${i + 1} מתוך ${sample.length}'; prog = (i + 1) / sample.length; notifyListeners();
-      if (pre.contains(sample[i])) continue;
-      try { if (await Analyzer.analyze(sample[i])) { analyzed.add(sample[i]); if (sample[i].faces > 0) facesSeen++; } } catch (_) {}
+    stage = Stage.scanning; fYear = null; prog = 0; _recount(); notifyListeners();
+    final c = cache, todo = <Shot>[];
+    for (final y in chosenYears) {
+      final ys = {for (final s in all) if (s.year == y) s.a.id: s};
+      for (final id in planScan(year: [for (final s in ys.values) (id: s.a.id, created: s.a.createDateSecond ?? 0)], analyzed: _done, since: c?.since ?? 0, perYear: perYear)) { todo.add(ys[id]!); }
     }
+    for (int i = 0; i < todo.length; i++) {
+      msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
+      try { if (await Analyzer.analyze(todo[i])) { _store(todo[i]); analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } catch (_) {}
+      if (c != null && (i + 1) % 50 == 0) await c.save();
+    }
+    if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
+    for (final s in analyzed) { s.dup = false; }
     for (final y in chosenYears) { Analyzer.markDuplicates(analyzed.where((s) => s.year == y).toList()); }
     stage = Stage.ranking; msg = ''; notifyListeners();
     await rank();
@@ -111,9 +163,9 @@ class AppState extends ChangeNotifier {
 
   Future<void> autoRun() async {
     if (busy || all.isEmpty) return;
-    autoMode = true; usePerson = false; target = null; perYear = 300; chosenYears..clear()..addAll(yearCounts.keys);
+    autoMode = true; usePerson = false; target = null; targetId = null; perYear = 300; chosenYears..clear()..addAll(yearCounts.keys);
     (await SharedPreferences.getInstance()).setBool('autoDone', true);
-    analyzed = []; facesSeen = 0; await scanAll();
+    await scanAll();
     if (results.values.any((l) => l.isNotEmpty)) {
       if (token != null) { await uploadPicks(); if (cart.isNotEmpty) { book.pageLayouts = []; tab = 2; } }
       else { upMsg = 'הבחירה הושלמה. להעלאה ולספר צריך להתחבר עם Google.'; }
@@ -121,7 +173,7 @@ class AppState extends ChangeNotifier {
     autoMode = false; perYear = 120; notifyListeners();
   }
 
-  Future<void> pickTarget(Uint8List? t) async { target = t; if (pendingScan) { pendingScan = false; await scanAll(); } else { await rank(); } }
+  Future<void> pickTarget(Uint8List? t, {String? id}) async { target = t; targetId = t == null ? null : id; if (pendingScan) { pendingScan = false; await scanAll(); } else { await rank(); } }
 
 
   /// Small JPEG for ranking: about 38KB at most, so a whole call stays far below the server body limit.
@@ -156,22 +208,27 @@ class AppState extends ChangeNotifier {
     return (200, all);
   }
 
+  /// Per year: only candidates without a valid cached rank (or match for the marked person) go to the agent; picks come from the cache. No call when nothing is missing.
   Future<void> rank() async {
     stage = Stage.ranking; results.clear(); fYear = null; notifyListeners(); int done = 0;
-    for (final y in chosenYears.toList()..sort((a, b) => b.compareTo(a))) {
+    final c = cache ?? ScanCache(''), pk = shortKey(kPromptHe), person = target != null ? targetId : null; // null cache: an in-memory one for this run, never saved
+    final years = chosenYears.toList()..sort((a, b) => b.compareTo(a));
+    for (final y in years) {
       msg = 'הסוכן בוחר את הטובות ביותר ל-$y'; prog = done / chosenYears.length; notifyListeners(); done++;
-      var cands = analyzed.where((s) => s.year == y && !s.dup).toList()..sort((a, b) => b.tech.compareTo(a.tech));
-      if (target != null) { final wf = cands.where((s) => s.faces > 0).toList(); if (wf.length >= 3) cands = wf; }
-      cands = cands.take(23).toList(); if (cands.isEmpty) continue;
+      final cands = rankCandidates(analyzed.where((s) => s.year == y).toList(), person: target != null); if (cands.isEmpty) continue;
       final thumbs = <Uint8List>[];
-      for (final c in cands) { thumbs.add(await _rankThumb(c.a)); }
-      (int, List<RankRow>) res = (0, <RankRow>[]);
-      for (int a = 0; a < 4; a++) { try { res = await _rankBatched(thumbs); } catch (_) { res = (0, <RankRow>[]); } if (res.$1 != 429 && res.$1 != 502) break; await Future.delayed(const Duration(seconds: 15)); }
-      if (res.$1 != 200) { msg = res.$1 == 429 ? 'מגבלת הסוכן הושגה, נסו שוב בעוד דקה או מחר' : 'שגיאת שרת (${res.$1})'; continue; }
-      final picks = <Pick>[];
-      for (final r in res.$2) { if (r.i < 0 || r.i >= cands.length) continue; if (target != null && r.match < 40) continue; final sc = target != null ? 0.5 * r.score + 0.5 * r.match : r.score.toDouble(); picks.add(Pick(cands[r.i], r, thumbs[r.i], sc)); }
-      picks.sort((a, b) => b.score.compareTo(a.score)); results[y] = picks.take(picksPerYear).toList();
+      for (final s in cands) { thumbs.add(await _rankThumb(s.a)); }
+      final ids = [for (final s in cands) s.a.id]; var miss = missingRanks(ids, c, pk, person); int code = 200;
+      for (int a = 0; a < 4 && miss.isNotEmpty; a++) {
+        (int, List<RankRow>) res; try { res = await _rankBatched([for (final i in miss) thumbs[i]]); } catch (_) { res = (0, <RankRow>[]); }
+        for (final r in res.$2) { if (r.i < 0 || r.i >= miss.length) continue; c.putRank(ids[miss[r.i]], RankRec(p: pk, score: r.score, faces: r.faces, smile: r.smile, eyes: r.eyes, scene: r.scene, caption: r.caption, reason: r.reason, match: person != null ? {person: r.match} : null)); }
+        code = res.$1; if (code != 429 && code != 502) break; await Future.delayed(const Duration(seconds: 15)); miss = missingRanks(ids, c, pk, person);
+      }
+      if (code != 200) { msg = code == 429 ? 'מגבלת הסוכן הושגה, נסו שוב בעוד דקה או מחר' : 'שגיאת שרת ($code)'; if (!ids.any((id) => c.rank(id, pk) != null)) continue; }
+      results[y] = buildPicks(cands, thumbs, c, pk, person: person, keep: picksPerYear);
     }
+    final cc = cache;
+    if (cc != null) { cc.last = LastRun(years, person, {for (final e in results.entries) e.key: [for (final p in e.value) LastPick(p.s.a.id, p.obj)]}); await cc.save(); }
     stage = Stage.results; prog = 1; notifyListeners();
   }
 
@@ -198,6 +255,8 @@ class AppState extends ChangeNotifier {
       } catch (_) {}
       if (o != null) { list[i].obj = o; cart.add(o); imgs[o] = list[i].thumb; if (!album.contains(o)) album.insert(0, o); ok++; } else { fail++; }
     }
+    final cc = cache, last = cc?.last;
+    if (cc != null && last != null) { for (final e in results.entries) { for (final p in e.value) { for (final l in last.picks[e.key] ?? const <LastPick>[]) { if (l.id == p.s.a.id && p.obj != null) l.obj = p.obj; } } } await cc.save(); }
     upOk = ok; busy = false; upMsg = 'הועלו $ok תמונות' + (fail > 0 ? ', $fail נכשלו. לחצו "העלו שוב" לנסות את אלה שנכשלו' : '') + '. הן ממתינות בענן הפרטי שלכם.'; notifyListeners();
   }
   Future<void> loadAlbum() async {
@@ -615,7 +674,7 @@ class _HomeState extends State<Home> {
   Widget _faces() => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _title('מי האדם שמחפשים?', sub: 'לחצו על הפנים שלו פעם אחת. הסריקה המלאה תתמקד בו.'),
         const SizedBox(height: 18),
-        Expanded(child: GridView.count(padding: const EdgeInsets.only(bottom: 12), crossAxisCount: 3, mainAxisSpacing: 16, crossAxisSpacing: 12, children: [for (int i = 0; i < st.faceOptions.length; i++) _FaceTile(key: ValueKey('face-$i'), i: i, img: st.faceOptions[i].faceCrop!, onTap: () => st.pickTarget(st.faceOptions[i].faceCrop))])),
+        Expanded(child: GridView.count(padding: const EdgeInsets.only(bottom: 12), crossAxisCount: 3, mainAxisSpacing: 16, crossAxisSpacing: 12, children: [for (int i = 0; i < st.faceOptions.length; i++) _FaceTile(key: ValueKey('face-$i'), i: i, img: st.faceOptions[i].faceCrop!, onTap: () => st.pickTarget(st.faceOptions[i].faceCrop, id: st.faceOptions[i].a.id))])),
         Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: BrandButton('דלגו: בלי סינון לפי אדם', ghost: true, onTap: () => st.pickTarget(null))),
       ]);
 

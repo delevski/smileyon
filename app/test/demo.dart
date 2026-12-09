@@ -27,7 +27,7 @@ class DemoState extends AppState {
   @override Future<void> loadAlbum() async => calls.add('loadAlbum');
   @override Future<void> exportPdf(List<String> objs) async => calls.add('exportPdf');
   @override Future<void> setPicks(int n) async { calls.add('setPicks'); picksPerYear = n; notifyListeners(); }
-  @override Future<void> pickTarget(Uint8List? t) async { calls.add('pickTarget'); target = t; notifyListeners(); }
+  @override Future<void> pickTarget(Uint8List? t, {String? id}) async { calls.add('pickTarget'); target = t; targetId = t == null ? null : id; notifyListeners(); }
 }
 
 const _palette = [Color(0xFFE9A23B), Color(0xFF3E7CB1), Color(0xFF7FB069), Color(0xFFD9724B), Color(0xFF8E6C8A), Color(0xFF4F9D9A), Color(0xFFC9B37E), Color(0xFF6B7FD7), Color(0xFFB5555B), Color(0xFF5C8A5A)];
