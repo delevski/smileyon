@@ -275,20 +275,23 @@ class _HomeState extends State<Home> {
           body: Surface(dark: dark, child: Builder(builder: (c) {
             final pad = MediaQuery.paddingOf(c), ins = EdgeInsets.only(top: pad.top + _kHead, bottom: pad.bottom);
             Widget inset(Widget w, [EdgeInsets more = EdgeInsets.zero]) => Padding(padding: ins + more, child: MediaQuery.removePadding(context: c, removeTop: true, removeBottom: true, child: w));
+            // Each page carries its own SurfaceTone, so while it animates out it keeps its colours and only the shell background cross-fades.
+            // A page on its way out also ignores taps and turns its Heroes off: two results pages can be mounted for a moment, and a tap there would push the reason route with duplicate Hero tags.
+            Widget leaving(Widget w, Animation<double> a) => ListenableBuilder(listenable: a, child: w, builder: (_, ch) { final out = a.status == AnimationStatus.reverse || a.status == AnimationStatus.dismissed; return HeroMode(enabled: !out, child: IgnorePointer(ignoring: out, child: ch)); });
             final scanBody = AnimatedSwitcher(duration: rm ? Duration.zero : const Duration(milliseconds: 400), switchInCurve: kOut, switchOutCurve: kOut,
-                transitionBuilder: (w, a) => FadeTransition(opacity: a, child: SlideTransition(position: Tween(begin: Offset(0, w.key == sk ? 0.06 : -0.03), end: Offset.zero).animate(a), child: w)),
-                child: KeyedSubtree(key: sk, child: edge ? MediaQuery(data: MediaQuery.of(c).copyWith(padding: ins), child: body) : inset(body, const EdgeInsets.fromLTRB(20, 8, 20, 8))));
+                transitionBuilder: (w, a) => FadeTransition(opacity: a, child: SlideTransition(position: Tween(begin: Offset(0, w.key == sk ? 0.06 : -0.03), end: Offset.zero).animate(a), child: leaving(w, a))),
+                child: KeyedSubtree(key: sk, child: SurfaceTone(dark: darkFor(st.stage, 0), child: edge ? MediaQuery(data: MediaQuery.of(c).copyWith(padding: ins), child: body) : inset(body, const EdgeInsets.fromLTRB(20, 8, 20, 8)))));
             // The album grid scrolls under the nav: it keeps the nav height as MediaQuery bottom padding and pads its own scroll end.
             final album = Padding(padding: EdgeInsets.only(top: pad.top + _kHead), child: MediaQuery.removePadding(context: c, removeTop: true, child: _album()));
             final pages = <Widget>[scanBody, album, inset(_book()), inset(_cart())];
             final tabs = AnimatedSwitcher(duration: rm ? Duration.zero : const Duration(milliseconds: 350), switchInCurve: kOut, switchOutCurve: kOut,
-                transitionBuilder: (w, a) => FadeTransition(opacity: a, child: w), child: KeyedSubtree(key: ValueKey(st.tab), child: pages[st.tab]));
+                transitionBuilder: (w, a) => FadeTransition(opacity: a, child: leaving(w, a)), child: KeyedSubtree(key: ValueKey(st.tab), child: SurfaceTone(dark: darkFor(st.stage, st.tab), child: pages[st.tab])));
             return Stack(children: [
               Positioned.fill(child: tabs),
               Positioned(top: pad.top, left: 0, right: 0, height: _kHead, child: _header(c)),
             ]);
           })),
-          bottomNavigationBar: login ? null : SafeArea(child: GlassNav(index: st.tab, onTap: st.setTab, items: [
+          bottomNavigationBar: login ? null : SafeArea(child: GlassNav(index: st.tab, onTap: st.setTab, dark: dark, items: [
             const NavItem(Icons.auto_awesome_rounded, 'סריקה'),
             const NavItem(Icons.photo_library_rounded, 'אלבום'),
             const NavItem(Icons.menu_book_rounded, 'ספר'),
@@ -329,7 +332,7 @@ class _HomeState extends State<Home> {
         final nav = MediaQuery.paddingOf(c).bottom, fg = fgOf(c);
         return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 14), child: _title(st.album.isEmpty ? 'האלבום שלי' : 'האלבום שלי · ${st.album.length}', sub: 'נשמר בענן פרטי של Google, רק אתם רואים. נמחק אוטומטית אחרי 14 יום. לחצו על תמונה כדי להוסיף לעגלה ולספר.')),
-          if (st.albumBusy) Padding(padding: const EdgeInsets.fromLTRB(20, 0, 20, 10), child: ClipRRect(borderRadius: BorderRadius.circular(8), child: LinearProgressIndicator(minHeight: 3, backgroundColor: kPaper.withValues(alpha: 0.12)))),
+          if (st.albumBusy) Padding(padding: const EdgeInsets.fromLTRB(20, 0, 20, 10), child: ClipRRect(borderRadius: BorderRadius.circular(8), child: LinearProgressIndicator(minHeight: 3))),
           if (st.albumMsg.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(20, 0, 20, 10), child: Text(st.albumMsg, style: tx(13, color: fg.withValues(alpha: 0.62)))),
           Expanded(child: Stack(children: [
             Positioned.fill(child: st.album.isEmpty && !st.albumBusy ? Padding(padding: EdgeInsets.only(bottom: nav + 66), child: _empty(Icons.photo_library_outlined, 'עוד אין תמונות', 'העלו תמונות נבחרות מלשונית הסריקה והן יופיעו כאן.'))
@@ -482,8 +485,9 @@ class _HomeState extends State<Home> {
     final ys = st.yearCounts.keys.toList()..sort((a, b) => b.compareTo(a)); final mut = kPaper.withValues(alpha: 0.62);
     if (st.all.isNotEmpty && !_coversBusy && ys.any((y) => !_covers.containsKey(y))) WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) _loadCovers(); });
     // Everything scrolls except the two scan buttons, pinned above the nav. "בחרו את הפנים" sits inside the person-filter card it belongs to; "נקה" is a link beside the title.
+    // A short ink fade above the pinned block lets the list run out softly instead of being cut; the list's end padding clears the fade.
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Expanded(child: ListView(padding: const EdgeInsets.only(top: 4, bottom: 14), children: [
+      Expanded(child: Stack(children: [Positioned.fill(child: ListView(padding: const EdgeInsets.only(top: 4, bottom: 36), children: [
       Stack(children: [_title('בחרו שנים', sub: st.all.isEmpty ? null : 'בגלריה ${Analyzer.total} תמונות, ${st.all.length} מתאימות לניתוח' + (Analyzer.skipSmall + Analyzer.skipShot > 0 ? ' (דולגו ${Analyzer.skipSmall} קטנות מדי ו-${Analyzer.skipShot} צילומי מסך)' : '') + '. סרטונים לא נכללים.'),
         PositionedDirectional(end: 0, top: 2, child: Pressable(onTap: () { st.chosenYears.clear(); st.notifyListeners(); }, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), child: Text('נקה', style: tx(14, w: 700, color: kSun))))),
       ]),
@@ -516,12 +520,17 @@ class _HomeState extends State<Home> {
         if (st.usePerson && st.target == null) Padding(padding: const EdgeInsetsDirectional.fromSTEB(0, 10, 10, 6), child: BrandButton('בחרו את הפנים', icon: Icons.face_rounded, ghost: true, onTap: st.chosenYears.isEmpty || st.busy ? null : st.discover)),
       ])),
       ])),
-      const SizedBox(height: 12),
+        Positioned(left: 0, right: 0, bottom: 0, height: 28, child: _pinFade('years-fade')),
+      ])),
+      const SizedBox(height: 6),
       Padding(padding: const EdgeInsets.only(bottom: 8), child: BrandButton('סריקה אוטומטית של כל הגלריה', icon: Icons.bolt_rounded, onTap: st.busy || st.all.isEmpty ? null : st.autoRun)),
       BrandButton('התחל ניתוח ידני', ghost: true, icon: Icons.tune_rounded, onTap: st.chosenYears.isEmpty || st.busy ? null : st.scan),
       if (st.all.isEmpty && !st.busy) TextButton(onPressed: st.loadYears, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('טען שוב / בקשת הרשאה', style: tx(14, w: 600))),
     ]);
   }
+
+  /// Short ink fade (transparent to solid ink) that sits right above a pinned block, so scrolling content fades out instead of being cut.
+  static Widget _pinFade(String k) => IgnorePointer(child: DecoratedBox(key: ValueKey(k), decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [kInk.withValues(alpha: 0), kInk]))));
 
   /// Year row on ink: big white Fredoka numeral and count on the start side, the year's cover (newest photo) on the end side with a spring tick on its corner.
   /// Selected: 2px sun outline and full strength; unselected rows step back (numeral and cover at reduced opacity).
@@ -564,12 +573,19 @@ class _HomeState extends State<Home> {
       final ins = MediaQuery.paddingOf(c), top = ins.top - _kHead;
       return Stack(children: [
         Positioned.fill(child: _Backdrop(key: const ValueKey('prog-bg'), covers: cov)),
-        // Scrims: a short one under the header and bars, a tall one under the text block.
-        Positioned(top: 0, left: 0, right: 0, height: ins.top + 60, child: IgnorePointer(child: DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [kInk.withValues(alpha: 0.55), kInk.withValues(alpha: 0)]))))),
-        const Positioned.fill(child: Scrim(from: 0.05)), const Positioned.fill(child: Scrim(from: 0.5)),
+        // Scrims, so the text reads on any photo (a white one included): a top one under the header and story bars (0.66 ink, fading out below the bars),
+        // a soft full-height one for depth, and a local one that travels with the text block (see below).
+        Positioned(top: 0, left: 0, right: 0, height: ins.top + 76, child: IgnorePointer(child: DecoratedBox(key: const ValueKey('prog-top'), decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [kInk.withValues(alpha: 0.66), kInk.withValues(alpha: 0.6), kInk.withValues(alpha: 0)], stops: const [0, 0.6, 1]))))),
+        const Positioned.fill(child: Scrim(from: 0.2)),
         Positioned(top: top + 8, left: 14, right: 14, child: StoryBars(count: 2, active: scanning ? 0 : 1, value: st.prog)),
         // The text block sits low; on short screens it tightens and scrolls from the top, so the percent always shows first.
-        Positioned.fill(top: ins.top, child: LayoutBuilder(builder: (c, k) { final pv = EdgeInsets.fromLTRB(20, 8, 20, ins.bottom + 10), sm = k.maxHeight < 560; return SingleChildScrollView(padding: pv, child: ConstrainedBox(constraints: BoxConstraints(minHeight: k.maxHeight - pv.vertical), child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisAlignment: MainAxisAlignment.end, children: [
+        // The text block carries its own scrim: a 96px fade from clear to 0.66 ink above it, then 0.66 to 0.9 ink behind it, edge to edge and down to the screen bottom, so every line sits on at least 0.66 ink whatever the photo.
+        Positioned.fill(top: ins.top, child: LayoutBuilder(builder: (c, k) { final pv = EdgeInsets.fromLTRB(20, 8, 20, ins.bottom + 10), sm = k.maxHeight < 560; return SingleChildScrollView(padding: pv, child: ConstrainedBox(constraints: BoxConstraints(minHeight: k.maxHeight - pv.vertical), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisAlignment: MainAxisAlignment.end, children: [Stack(clipBehavior: Clip.none, children: [
+          Positioned(left: -pv.left, right: -pv.right, top: -96, bottom: -pv.bottom, child: IgnorePointer(child: Column(children: [
+            SizedBox(height: 96, child: DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [kInk.withValues(alpha: 0), kInk.withValues(alpha: 0.66)])), child: const SizedBox.expand())),
+            Expanded(child: DecoratedBox(key: const ValueKey('prog-scrim'), decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [kInk.withValues(alpha: 0.66), kInk.withValues(alpha: 0.9)])), child: const SizedBox.expand())),
+          ]))),
+          Column(key: const ValueKey('prog-text'), mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
           Reveal(child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10), child: Container(padding: const EdgeInsets.fromLTRB(11, 6, 11, 6), color: kPaper.withValues(alpha: 0.16),
               child: Text(scanning ? 'שלב 1 מתוך 2 · ניתוח במכשיר' : 'שלב 2 מתוך 2 · בחירת הסוכן', style: tx(12, w: 600, color: kPaper, h: 1)))))),
           const SizedBox(height: 6),
@@ -587,7 +603,7 @@ class _HomeState extends State<Home> {
           ])),
           const SizedBox(height: 12),
           SizedBox(width: double.infinity, child: BrandButton('הנחיית הסוכן', icon: Icons.psychology_rounded, ghost: true, onTap: _showPrompt)),
-        ]))); })),
+        ])])]))); })),
       ]);
     });
   }
@@ -696,7 +712,8 @@ class _HomeState extends State<Home> {
       ]));
       Widget fade(List<double> a, List<double> at) => IgnorePointer(child: DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [for (final v in a) kInk.withValues(alpha: v)], stops: at))));
       return _Feed(key: ValueKey('feed-${st.fYear}'), heights: hs, builder: (act, px) => Stack(children: [
-        Positioned.fill(child: ListView(padding: EdgeInsets.only(bottom: ins.bottom + (up ? 118 : 84)), children: [
+        // End padding: at full scroll the last rail (pills and captions) clears the pinned fade by 20px, so nothing of it stays under the actions.
+        Positioned.fill(child: ListView(padding: EdgeInsets.only(bottom: ins.bottom + (up ? 130 : 96)), children: [
           Stack(children: [if (ys.isNotEmpty) _section(ys[0], 0, hs[0], heroH, top, act), head]),
           for (int i = 1; i < ys.length; i++) _section(ys[i], i, hs[i], heroH, 0, act),
           if (st.upOk > 0) Padding(padding: const EdgeInsets.fromLTRB(16, 6, 16, 0), child: Reveal(child: Panel(padding: const EdgeInsets.all(18), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -713,7 +730,7 @@ class _HomeState extends State<Home> {
           Padding(padding: const EdgeInsetsDirectional.only(end: 8), child: Pill('כל השנים', glass: true, selected: st.fYear == null, onTap: () { st.fYear = null; st.notifyListeners(); })),
           for (final y in allYs) Padding(padding: const EdgeInsetsDirectional.only(end: 8), child: Pill('$y', glass: true, selected: st.fYear == y, onTap: () { st.fYear = y; st.notifyListeners(); })),
         ])),
-        Positioned(bottom: 0, left: 0, right: 0, height: ins.bottom + (up ? 150 : 112), child: fade(const [0, 0.92, 0.96], const [0, 0.4, 1])),
+        Positioned(bottom: 0, left: 0, right: 0, height: ins.bottom + (up ? 150 : 112), child: KeyedSubtree(key: const ValueKey('res-fade'), child: fade(const [0, 0.92, 0.96], const [0, 0.4, 1]))),
         if (up) Positioned(left: 20, right: 20, bottom: ins.bottom + 70, child: Text(st.upMsg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.82)))),
         Positioned(left: 16, right: 16, bottom: ins.bottom + 8, child: Row(children: [Expanded(child: BrandButton(st.upOk > 0 ? 'העלו שוב' : 'העלו את הנבחרות', icon: Icons.cloud_upload_rounded, onTap: st.busy ? null : st.uploadPicks)), const SizedBox(width: 8), BrandButton('מחדש', ghost: true, onTap: st.restart)])),
       ]));

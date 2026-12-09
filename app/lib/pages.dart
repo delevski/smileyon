@@ -95,15 +95,16 @@ class LayoutThumb extends StatelessWidget {
   final PageLayout layout; final bool selected; final double aspect; final VoidCallback onTap;
   const LayoutThumb({super.key, required this.layout, required this.selected, required this.aspect, required this.onTap});
   @override
-  Widget build(BuildContext context) => InkWell(onTap: onTap, child: Container(
-      padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(border: Border.all(color: selected ? kInk : Colors.black12, width: selected ? 3 : 1), borderRadius: BorderRadius.circular(8)),
+  Widget build(BuildContext context) => Pressable(onTap: onTap, child: Container(
+      padding: const EdgeInsets.fromLTRB(7, 7, 7, 6),
+      decoration: BoxDecoration(color: kPaper, border: Border.all(color: selected ? kInk : kInk.withValues(alpha: 0.12), width: selected ? 2.5 : 1.5), borderRadius: BorderRadius.circular(16)),
       child: Column(children: [
-        Expanded(child: Center(child: AspectRatio(aspectRatio: aspect, child: LayoutBuilder(builder: (c, bc) => Stack(children: [
-          const Positioned.fill(child: ColoredBox(color: Colors.white)),
-          for (final s in layout.slots) Positioned.fromRect(rect: slotRect(s, bc.maxWidth, bc.maxHeight), child: ColoredBox(color: s.photo ? kSun2 : kInk.withValues(alpha: 0.14))),
-        ]))))),
-        Text(layout.name, style: const TextStyle(fontSize: 10), textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis),
+        Expanded(child: Center(child: AspectRatio(aspectRatio: aspect, child: ClipRRect(borderRadius: BorderRadius.circular(3), child: LayoutBuilder(builder: (c, bc) => Stack(children: [
+          const Positioned.fill(child: ColoredBox(color: kCream)),
+          for (final s in layout.slots) Positioned.fromRect(rect: slotRect(s, bc.maxWidth, bc.maxHeight), child: ColoredBox(color: s.photo ? (selected ? kSun : kSun2) : kInk.withValues(alpha: 0.14))),
+        ])))))),
+        const SizedBox(height: 6),
+        Text(layout.name, style: tx(12, w: selected ? 700 : 600, color: selected ? kInk : kMut, h: 1.2), textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis),
       ])));
 }
 

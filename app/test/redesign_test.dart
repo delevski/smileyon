@@ -3,9 +3,11 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:smileyon_app/api.dart';
 import 'package:smileyon_app/book.dart';
+import 'package:smileyon_app/layouts_data.dart';
 import 'package:smileyon_app/main.dart';
 import 'package:smileyon_app/pages.dart';
 import 'package:smileyon_app/ui.dart';
@@ -341,6 +343,95 @@ void main() {
     for (final s in Stage.values) for (final tab in [0, 1, 2, 3]) {
       if (s == Stage.login && tab != 0) continue;
       await t.pumpWidget(host(demo(s, tab: tab), reduce: true)); await t.pumpAndSettle(); expect(t.hasRunningAnimations, isFalse, reason: '$s tab $tab');
+    }
+  });
+
+  // ---- Final-review fix wave.
+  /// Colour a Text actually paints with: its own style merged over the inherited DefaultTextStyle.
+  Color? ink(WidgetTester t, Finder f) { final e = t.element(f); return DefaultTextStyle.of(e).style.merge((e.widget as Text).style).color; }
+
+  testWidgets('fix 1: a page animating out keeps the text colour of its own surface', (t) async {
+    phoneView(t); final st = demo(Stage.results, tab: 1); await t.pumpWidget(host(st)); await t.pump(const Duration(seconds: 1));
+    expect(ink(t, find.text('האלבום שלי · 9')), kPaper);
+    st.setTab(2); await t.pump(); await t.pump(const Duration(milliseconds: 150));
+    expect(find.text('האלבום שלי · 9'), findsOneWidget); expect(ink(t, find.text('האלבום שלי · 9')), kPaper); expect(ink(t, find.textContaining('כריכה +')), kInk);
+    final lg = demo(Stage.login); await t.pumpWidget(host(lg)); await t.pump(const Duration(seconds: 1));
+    lg..stage = Stage.years..token = 'x'..notifyListeners(); await t.pump(); await t.pump(const Duration(milliseconds: 150));
+    expect(find.text('הספר הכי יפה,'), findsOneWidget); expect(ink(t, find.text('הספר הכי יפה,')), kInk); expect(ink(t, find.text('בחרו שנים')), kPaper);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('fix 2: the nav is solid ink on light surfaces and glass on dark ones', (t) async {
+    phoneView(t); final st = demo(Stage.results, tab: 2); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    Color bg() => (t.widget<AnimatedContainer>(find.byKey(const ValueKey('nav-bg'))).decoration as BoxDecoration).color!;
+    expect(bg(), kInk); expect(ink(t, find.text('אלבום')), kPaper.withValues(alpha: 0.7));
+    st.setTab(3); await t.pumpAndSettle(); expect(bg(), kInk);
+    st.setTab(1); await t.pumpAndSettle(); expect(bg().a, lessThan(1)); expect(find.descendant(of: find.byType(GlassNav), matching: find.byType(BackdropFilter)), findsOneWidget);
+  });
+
+  testWidgets('fix 3: over a pure white cover the text block of the scan screen sits on a scrim of at least 0.6', (t) async {
+    final white = Uint8List.fromList(img.encodePng(img.fill(img.Image(width: 120, height: 160), color: img.ColorRgb8(255, 255, 255))));
+    const ch = MethodChannel('com.fluttercandies/photo_manager'); final mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    mm.setMockMethodCallHandler(ch, (c) async => c.method == 'getThumb' ? white : null); addTearDown(() => mm.setMockMethodCallHandler(ch, null));
+    for (final sz in const [Size(390, 844), Size(320, 568)]) for (final s in const [Stage.scanning, Stage.ranking]) {
+      phoneView(t, size: sz); final st = demo(Stage.years); await t.pumpWidget(host(st, size: sz, reduce: true)); await t.pumpAndSettle();
+      st..stage = s..msg = 'מנתח 2024'..notifyListeners(); await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('bg-2024')), findsOneWidget);
+      List<Color> cols(String k) => ((t.widget<DecoratedBox>(find.byKey(ValueKey(k))).decoration as BoxDecoration).gradient as LinearGradient).colors;
+      expect(cols('prog-scrim').every((c) => c.a >= 0.6), isTrue, reason: '$sz $s');
+      final sr = t.getRect(find.byKey(const ValueKey('prog-scrim'))), tr = t.getRect(find.byKey(const ValueKey('prog-text')));
+      expect(sr.top <= tr.top && sr.bottom >= tr.bottom && sr.left <= tr.left && sr.right >= tr.right, isTrue, reason: '$sz $s: $sr vs $tr');
+      // Header and story bars: the top scrim starts at 0.6 or more.
+      expect(cols('prog-top').first.a, greaterThanOrEqualTo(0.6));
+      await t.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('fix 4: years content fades out above the pinned buttons and scrolls clear of the fade', (t) async {
+    phoneView(t); final st = demo(Stage.years)..usePerson = true..target = null; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    final f = find.byKey(const ValueKey('years-fade')); expect(f, findsOneWidget);
+    final g = (t.widget<DecoratedBox>(f).decoration as BoxDecoration).gradient as LinearGradient; expect(g.colors.first.a, 0); expect(g.colors.last, kInk);
+    expect(t.getRect(f).bottom, lessThanOrEqualTo(t.getRect(find.text('סריקה אוטומטית של כל הגלריה')).top));
+    await t.drag(find.text('2023'), const Offset(0, -3000)); await t.pumpAndSettle();
+    expect(t.getRect(find.ancestor(of: find.text('סינון לפי אדם'), matching: find.byType(Panel))).bottom, lessThanOrEqualTo(t.getRect(f).top));
+  });
+
+  testWidgets('fix 5: the progress track follows the surface', (t) async {
+    phoneView(t); final st = demo(Stage.years)..busy = true; await t.pumpWidget(host(st, reduce: true)); await t.pump();
+    Color? track() => ProgressIndicatorTheme.of(t.element(find.byType(LinearProgressIndicator).first)).linearTrackColor;
+    expect(track(), kPaper.withValues(alpha: 0.18));
+    final b = demo(Stage.results, tab: 2)..pdfBusy = true; await t.pumpWidget(host(b, reduce: true)); await t.pump(); expect(track(), kInk.withValues(alpha: 0.12));
+  });
+
+  testWidgets('fix 6: LayoutThumb follows the system (radius, border, label)', (t) async {
+    Widget one(bool sel) => MaterialApp(theme: buildTheme(), home: Material(child: Center(child: SizedBox(width: 100, height: 140, child: LayoutThumb(layout: kLayouts.first, aspect: 0.7, selected: sel, onTap: () {})))));
+    for (final sel in [false, true]) {
+      await t.pumpWidget(one(sel));
+      final d = t.widget<Container>(find.descendant(of: find.byType(LayoutThumb), matching: find.byType(Container)).first).decoration as BoxDecoration;
+      expect((d.borderRadius as BorderRadius).topLeft.x, greaterThanOrEqualTo(14)); final side = (d.border as Border).top;
+      expect(side.width, greaterThanOrEqualTo(1.5)); expect(side.color, sel ? kInk : isNot(Colors.black12));
+      final l = t.widget<Text>(find.text(kLayouts.first.name)).style!; expect(l.fontFamily, 'Heebo'); expect(l.fontSize, greaterThanOrEqualTo(12));
+    }
+  });
+
+  testWidgets('fix 7: tapping a pick while two results pages cross-fade opens the reason screen without a hero clash', (t) async {
+    phoneView(t); final st = demo(Stage.results); await t.pumpWidget(host(st)); await t.pump(const Duration(seconds: 1));
+    st.setTab(1); await t.pump(); await t.pump(const Duration(milliseconds: 100)); st.setTab(0); await t.pump(); await t.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('hero-2024')), findsNWidgets(2));
+    await t.tap(find.descendant(of: find.byType(ScoreBadge), matching: find.byType(Text)).hitTestable().first);
+    for (int i = 0; i < 10; i++) { await t.pump(const Duration(milliseconds: 100)); }
+    expect(t.takeException(), isNull); expect(find.text('למה נבחרה?'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('fix 8: the last rail scrolls fully clear of the pinned block, which fades in above the buttons', (t) async {
+    for (final sz in const [Size(390, 844), Size(320, 568)]) for (final up in [false, true]) {
+      phoneView(t, size: sz); final st = demo(Stage.results); if (up) { st.upMsg = 'ההעלאה נכשלה, נסו שוב'; }
+      await t.pumpWidget(host(st, size: sz, reduce: true)); await t.pumpAndSettle();
+      final f = find.byKey(const ValueKey('res-fade')); expect(f, findsOneWidget);
+      expect(t.getRect(f).top, lessThan(t.getRect(find.text('העלו את הנבחרות')).top - 24));
+      await t.drag(find.byKey(const ValueKey('hero-2024')), const Offset(0, -4000)); await t.pumpAndSettle();
+      expect(t.getRect(find.text('שקיעה על החוף')).bottom, lessThanOrEqualTo(t.getRect(f).top - 16), reason: '$sz up=$up');
     }
   });
 

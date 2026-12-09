@@ -62,10 +62,18 @@ class Surface extends StatelessWidget {
   const Surface({super.key, required this.dark, required this.child});
   static bool darkOf(BuildContext c) => c.dependOnInheritedWidgetOfExactType<_SurfaceScope>()?.dark ?? false;
   @override
+  Widget build(BuildContext context) => AnimatedContainer(duration: reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 300), curve: kOut, color: dark ? kInk : kCream, child: SurfaceTone(dark: dark, child: child));
+}
+
+/// A surface's foreground only (text, icons, progress track), no background. Each page carries its own, so a page animating out keeps the colours it was built for while the shell's background cross-fades.
+class SurfaceTone extends StatelessWidget {
+  final bool dark; final Widget child;
+  const SurfaceTone({super.key, required this.dark, required this.child});
+  @override
   Widget build(BuildContext context) {
     final fg = dark ? kPaper : kInk;
-    return AnimatedContainer(duration: reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 300), curve: kOut, color: dark ? kInk : kCream,
-        child: _SurfaceScope(dark: dark, child: DefaultTextStyle.merge(style: tx(15, color: fg), child: IconTheme.merge(data: IconThemeData(color: fg), child: child))));
+    return _SurfaceScope(dark: dark, child: DefaultTextStyle.merge(style: tx(15, color: fg), child: IconTheme.merge(data: IconThemeData(color: fg),
+        child: ProgressIndicatorTheme(data: ProgressIndicatorTheme.of(context).copyWith(linearTrackColor: dark ? kPaper.withValues(alpha: 0.18) : kInk.withValues(alpha: 0.12)), child: child))));
   }
 }
 
@@ -194,16 +202,17 @@ class ScoreBadge extends StatelessWidget {
 
 class NavItem { final IconData icon; final String label; final int badge; const NavItem(this.icon, this.label, {this.badge = 0}); }
 
-/// Floating frosted pill navigation. Item [primary] is drawn as the yellow button; the selected item turns sun yellow.
+/// Floating pill navigation. Over a [dark] surface it is frosted glass; over a light one it turns solid ink, because glass over cream reads as muddy grey-brown.
+/// Item [primary] is drawn as the yellow button; the selected item turns sun yellow.
 class GlassNav extends StatelessWidget {
-  final int index; final List<NavItem> items; final ValueChanged<int> onTap; final int primary;
-  const GlassNav({super.key, required this.index, required this.items, required this.onTap, this.primary = 2});
+  final int index; final List<NavItem> items; final ValueChanged<int> onTap; final int primary; final bool dark;
+  const GlassNav({super.key, required this.index, required this.items, required this.onTap, this.primary = 2, this.dark = true});
   @override
   Widget build(BuildContext context) => Padding(
         padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-        child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18), child: Container(
-          height: 62, padding: const EdgeInsets.all(6),
-          decoration: BoxDecoration(color: Color.alphaBlend(kPaper.withValues(alpha: 0.14), kInk.withValues(alpha: 0.78)), borderRadius: BorderRadius.circular(99), border: Border.all(color: kPaper.withValues(alpha: 0.2))),
+        child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18), child: AnimatedContainer(
+          key: const ValueKey('nav-bg'), duration: reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 300), curve: kOut, height: 62, padding: const EdgeInsets.all(6),
+          decoration: BoxDecoration(color: dark ? Color.alphaBlend(kPaper.withValues(alpha: 0.14), kInk.withValues(alpha: 0.78)) : kInk, borderRadius: BorderRadius.circular(99), border: Border.all(color: kPaper.withValues(alpha: dark ? 0.2 : 0))),
           child: Row(children: [for (int i = 0; i < items.length; i++) i == primary ? _primary(context, i) : Expanded(child: _cell(context, i))])))));
 
   Widget _badge(NavItem it, Widget icon) => Badge(isLabelVisible: it.badge > 0, label: Text('${it.badge}', style: dx(11, w: 600, color: kInk)), backgroundColor: kSun, textColor: kInk, child: icon);
