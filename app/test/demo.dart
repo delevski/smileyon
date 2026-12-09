@@ -12,6 +12,7 @@ import 'package:smileyon_app/ui.dart';
 
 /// AppState whose every side-effecting method only records its name in [calls].
 class DemoState extends AppState {
+  DemoState() { ready = true; } // demo screens are already decided
   final List<String> calls = [];
   @override Future<void> init() async => calls.add('init');
   @override Future<void> login() async => calls.add('login');

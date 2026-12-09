@@ -158,6 +158,18 @@ void main() {
     await st.login(); expect(sp.getBool('upPending'), isNull, reason: 'a plain sign-in drops a stale pending upload'); expect(st.calls, ['loadYears', 'openSignin', 'openSignin']);
   });
 
+  testWidgets('a double tap on start loads the years once', (t) async {
+    SharedPreferences.setMockInitialValues({});
+    final st = _Signin(); await Future.wait([st.start(), st.start()]);
+    expect(st.stage, Stage.years); expect(st.calls, ['loadYears']);
+  });
+
+  testWidgets('until init has decided the first stage only the wordmark shows, nothing to tap', (t) async {
+    phoneView(t); final st = demo(Stage.login)..ready = false; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.byType(Wordmark), findsOneWidget); expect(find.byType(BrandButton), findsNothing); expect(find.text('בואו נתחיל'), findsNothing);
+    st..ready = true..notifyListeners(); await t.pumpAndSettle(); expect(find.text('בואו נתחיל'), findsOneWidget);
+  });
+
   testWidgets('a stale pending upload (browser closed without signing in) never fires on a later plain sign-in from a tab', (t) async {
     SharedPreferences.setMockInitialValues({});
     final st = _Signin(); final d = demo(Stage.results); st..stage = Stage.results..tab = 1..all = d.all; st.results.addAll(d.results);
@@ -433,9 +445,9 @@ void main() {
   testWidgets('years: full rescan asks first; cancel does nothing, confirm resets the cache', (t) async {
     phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
     await toReset(t); await t.tap(find.text('סריקה מלאה מחדש')); await t.pumpAndSettle();
-    expect(find.text('לסרוק הכול מחדש?'), findsOneWidget); expect(find.text('כל תוצאות הסריקה שנשמרו במכשיר יימחקו, והסריקה הבאה תתחיל מההתחלה.'), findsOneWidget);
+    expect(find.text('לסרוק הכול מחדש?'), findsOneWidget); expect(find.text('כל תוצאות הסריקה שנשמרו במכשיר יימחקו. אחר כך בוחרים שנים וסורקים מחדש.'), findsOneWidget);
     await t.tap(find.text('ביטול')); await t.pumpAndSettle(); expect(find.text('לסרוק הכול מחדש?'), findsNothing); expect(st.calls, isEmpty);
-    await t.tap(find.text('סריקה מלאה מחדש')); await t.pumpAndSettle(); await t.tap(find.text('מחקו וסרקו מחדש')); await t.pumpAndSettle();
+    await t.tap(find.text('סריקה מלאה מחדש')); await t.pumpAndSettle(); await t.tap(find.text('מחקו')); await t.pumpAndSettle();
     expect(st.calls, ['resetCache']); expect(find.text('לסרוק הכול מחדש?'), findsNothing);
   });
 
@@ -449,8 +461,8 @@ void main() {
     final c = ScanCache(''), pk = shortKey('demo-prompt'), s = [for (int i = 0; i < 4; i++) demoShot(i, 2024)], byId = {for (final x in s) x.a.id: x};
     c.putRank('demo-0', RankRec(p: pk, score: 80, faces: 1, smile: 90, eyes: 70, caption: 'כיתוב לדוגמה', match: {'demo-3': 77}));
     c.putRank('demo-1', RankRec(p: pk, score: 60, faces: 0));
-    final last = LastRun([2024, 2023], 'demo-3', {2024: [LastPick('demo-1', 'u/demo/1.jpg'), LastPick('demo-0'), LastPick('demo-2')], 2023: [LastPick('demo-2')]});
-    final r = await restorePicks(last, byId, c, pk, (x) async => demoPng(1));
+    final last = LastRun([2024, 2023], 'demo-3', {2024: [LastPick('demo-1', 'u/demo/1.jpg', 1000), LastPick('demo-0'), LastPick('demo-2')], 2023: [LastPick('demo-2')]});
+    final r = await restorePicks(last, byId, c, pk, (x) async => demoPng(1), now: 2000);
     expect(r.keys, [2024]); expect([for (final p in r[2024]!) p.s.a.id], ['demo-1', 'demo-0']);
     expect(r[2024]![0].obj, 'u/demo/1.jpg'); expect(r[2024]![1].obj, isNull); expect(r[2024]![1].r.caption, 'כיתוב לדוגמה'); expect(r[2024]![1].r.match, 77);
     expect(r[2024]![1].score, finalScore(agentScore: 80, agentSmile: 90, agentEyes: 70, devSmile: s[0].smile, devEyes: s[0].eyes, hasFaces: true, match: 77));

@@ -46,8 +46,15 @@ class RankRec {
 class LastPick {
   final String id;
   String? obj;
-  LastPick(this.id, [this.obj]);
+  int? at; // seconds: when obj was uploaded. Null in files written before it existed (then obj counts as expired).
+  LastPick(this.id, [this.obj, this.at]);
 }
+
+/// Days an uploaded original is trusted to still be in the bucket (the bucket deletes it after 14).
+const int kObjDays = 13;
+
+/// [obj] when it was uploaded at [at] less than [kObjDays] days before [now] (seconds); null when it is missing, has no time, or is older.
+String? liveObj(String? obj, int? at, int now) => (obj != null && at != null && now - at < kObjDays * 86400) ? obj : null;
 
 class LastRun {
   final List<int> years;
@@ -55,7 +62,7 @@ class LastRun {
   final Map<int, List<LastPick>> picks;
   LastRun(this.years, this.person, this.picks);
 
-  /// Drops picks whose id is gone and years left empty; null when nothing is left.
+  /// Drops picks whose id is gone; null when no pick is left. [years] stays whole: a year that got no picks (the agent was out of quota) is still part of the run.
   LastRun? filter(Set<String> liveIds) {
     final np = <int, List<LastPick>>{};
     for (final y in years) {
@@ -63,19 +70,19 @@ class LastRun {
       if (l.isNotEmpty) np[y] = l;
     }
     if (np.isEmpty) return null;
-    return LastRun(years.where(np.containsKey).toList(), person, np);
+    return LastRun([...years], person, np);
   }
 
-  Map<String, dynamic> toJson() => {'years': years, 'person': person, 'picks': {for (final e in picks.entries) '${e.key}': [for (final p in e.value) {'id': p.id, 'obj': p.obj}]}};
+  Map<String, dynamic> toJson() => {'years': years, 'person': person, 'picks': {for (final e in picks.entries) '${e.key}': [for (final p in e.value) {'id': p.id, 'obj': p.obj, if (p.at != null) 'at': p.at}]}};
 
   static LastRun fromJson(Map j) => LastRun((j['years'] as List).map((e) => (e as num).toInt()).toList(), j['person'] as String?,
-      {for (final e in (j['picks'] as Map).entries) int.parse(e.key as String): [for (final p in (e.value as List)) LastPick((p as Map)['id'] as String, p['obj'] as String?)]});
+      {for (final e in (j['picks'] as Map).entries) int.parse(e.key as String): [for (final p in (e.value as List)) LastPick((p as Map)['id'] as String, p['obj'] as String?, (p['at'] as num?)?.toInt())]});
 }
 
 class ScanCache {
   ScanCache(this.path);
   final String path;
-  int since = 0; // seconds: when the last scan finished ("t" in the file)
+  int since = 0; // seconds: when the last scan finished ("t" in the file). Written and kept, but no longer decides what is new (that is yearSince in main.dart).
   LastRun? last;
   final Map<String, ShotRec> _shots = {};
   final Map<String, RankRec> _ranks = {};
@@ -102,7 +109,12 @@ class ScanCache {
     } catch (_) { _reset(); }
   }
 
-  Future<void> save() async {
+  Future<void> _pending = Future.value();
+
+  /// Writes the current data (as it is when this write starts) to a temp file, then renames it over the cache file. Saves run one after the other, never overlapping on the temp file.
+  Future<void> save() => _pending = _pending.then((_) => _write());
+
+  Future<void> _write() async {
     try {
       final data = jsonEncode({'v': 1, 'an': kAnalysisVersion, 't': since, 'shots': {for (final e in _shots.entries) e.key: e.value.toJson()}, 'ranks': {for (final e in _ranks.entries) e.key: e.value.toJson()}, 'last': last?.toJson()});
       final tmp = File('$path.tmp');
@@ -111,13 +123,16 @@ class ScanCache {
     } catch (_) {}
   }
 
-  Future<void> clear() async {
+  /// Empties the cache and deletes the file, after any save already queued.
+  Future<void> clear() {
     _reset();
-    try { final f = File(path); if (await f.exists()) await f.delete(); } catch (_) {}
+    return _pending = _pending.then((_) async { try { final f = File(path); if (await f.exists()) await f.delete(); } catch (_) {} });
   }
 
   ShotRec? shot(String id, int modified) { final r = _shots[id]; return (r != null && r.m == modified) ? r : null; }
-  void putShot(String id, ShotRec r) => _shots[id] = r;
+  /// Stores [r]. When it replaces a record with another modified time (the photo was edited), the photo's cached rank goes too.
+  void putShot(String id, ShotRec r) { final old = _shots[id]; if (old != null && old.m != r.m) dropRank(id); _shots[id] = r; }
+  void dropRank(String id) => _ranks.remove(id);
 
   RankRec? rank(String id, String promptKey) { final r = _ranks[id]; return (r != null && r.p == promptKey) ? r : null; }
   void putRank(String id, RankRec r) {

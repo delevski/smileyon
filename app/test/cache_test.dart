@@ -14,7 +14,7 @@ void main() {
     c.putShot('a', const ShotRec(m: 5, sharp: 70, expo: 60, faces: 2, hash: 123, smile: null, eyes: 0.8, faceArea: 0.1, fb: [0.1, 0.2, 0.5, 0.6]));
     c.putRank('a', RankRec(p: 'k', score: 90, faces: 2, smile: null, eyes: 70, caption: 'כיתוב הדגמה', match: {'p1': 80}));
     c.since = 1000;
-    c.last = LastRun([2024], 'p1', {2024: [LastPick('a', 'u/x/1.jpg')]});
+    c.last = LastRun([2024], 'p1', {2024: [LastPick('a', 'u/x/1.jpg', 5000)]});
     return c;
   }
 
@@ -29,7 +29,7 @@ void main() {
     expect(r.smile, isNull);
     expect(c.since, 1000);
     expect(c.last!.years, [2024]); expect(c.last!.person, 'p1');
-    expect(c.last!.picks[2024]!.single.id, 'a'); expect(c.last!.picks[2024]!.single.obj, 'u/x/1.jpg');
+    expect(c.last!.picks[2024]!.single.id, 'a'); expect(c.last!.picks[2024]!.single.obj, 'u/x/1.jpg'); expect(c.last!.picks[2024]!.single.at, 5000);
   });
   test('shot is null when modified differs', () { final c = filled(); expect(c.shot('a', 6), isNull); expect(c.shot('a', 5), isNotNull); });
   test('rank is keyed by prompt', () { final c = filled(); expect(c.rank('a', 'other'), isNull); expect(c.rank('a', 'k')!.score, 90); });
@@ -46,11 +46,35 @@ void main() {
     expect(c.shotCount, 0); expect(c.rank('a', 'k'), isNotNull); expect(c.last, isNotNull);
   });
   test('prune drops gone ids and last', () { final c = filled(); c.prune({'b'}); expect(c.shot('a', 5), isNull); expect(c.rank('a', 'k'), isNull); expect(c.last, isNull); });
-  test('LastRun.filter', () {
-    LastRun mk() => LastRun([2024, 2023], null, {2024: [LastPick('a'), LastPick('b')], 2023: [LastPick('c')]});
+  test('LastRun.filter drops gone picks but keeps every year of the run', () {
+    LastRun mk() => LastRun([2024, 2023, 2022], null, {2024: [LastPick('a'), LastPick('b')], 2023: [LastPick('c')]});
     final f = mk().filter({'a'})!;
-    expect(f.years, [2024]); expect(f.picks.keys, [2024]); expect(f.picks[2024]!.length, 1);
+    expect(f.years, [2024, 2023, 2022], reason: 'years without picks (agent 429) stay so a later update retries them'); expect(f.picks.keys, [2024]); expect(f.picks[2024]!.length, 1);
     expect(mk().filter({}), isNull);
+  });
+  test('a pick saved without an upload time loads with obj but no time, and counts as expired', () async {
+    await filled().save();
+    final j = jsonDecode(File(path).readAsStringSync()) as Map; ((j['last'] as Map)['picks'] as Map)['2024'] = [{'id': 'a', 'obj': 'u/x/1.jpg'}]; File(path).writeAsStringSync(jsonEncode(j));
+    final c = ScanCache(path); await c.load(); final p = c.last!.picks[2024]!.single;
+    expect(p.obj, 'u/x/1.jpg'); expect(p.at, isNull); expect(liveObj(p.obj, p.at, 5000), isNull);
+  });
+  test('liveObj: an upload is trusted for 13 days, then treated as gone', () {
+    const d = 86400;
+    expect(liveObj('o', 1000, 1000), 'o'); expect(liveObj('o', 1000, 1000 + 13 * d - 1), 'o');
+    expect(liveObj('o', 1000, 1000 + 13 * d), isNull); expect(liveObj('o', null, 1000), isNull); expect(liveObj(null, 1000, 1000), isNull);
+  });
+  test('overlapping saves are written one after the other; the file holds the latest data', () async {
+    final c = ScanCache(path); final fs = <Future<void>>[];
+    for (var i = 0; i < 5000; i++) { c.putShot('bulk$i', ShotRec(m: i, sharp: 1, expo: 1, faces: 0, hash: i)); } // a large file, so writes take long enough to overlap
+    for (var i = 0; i < 20; i++) { c.putShot('s$i', ShotRec(m: i, sharp: 1, expo: 1, faces: 0, hash: i)); fs.add(c.save()); }
+    await Future.wait(fs);
+    final d = ScanCache(path); await d.load(); expect(d.shotCount, 5020); expect(File('$path.tmp').existsSync(), isFalse);
+  });
+  test('a shot record replaced with another modified time drops the cached rank; the same time keeps it', () {
+    final c = filled();
+    c.putShot('a', const ShotRec(m: 5, sharp: 1, expo: 1, faces: 0, hash: 1)); expect(c.rank('a', 'k'), isNotNull);
+    c.putShot('a', const ShotRec(m: 6, sharp: 1, expo: 1, faces: 0, hash: 1)); expect(c.rank('a', 'k'), isNull);
+    c.putRank('b', RankRec(p: 'k', score: 1, faces: 0)); c.dropRank('b'); expect(c.rank('b', 'k'), isNull);
   });
   for (final content in ['{"v":1,"shots":', '[]', '{"v":99}', null]) {
     test('bad file ${content ?? "missing"} loads empty', () async {

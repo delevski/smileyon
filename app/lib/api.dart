@@ -14,6 +14,8 @@ class RankRow {
     int n(dynamic v) => (v is num) ? v.toInt() : 0; int? q(dynamic v) => (v is num) ? v.toInt() : null;
     return RankRow(n(o['i']), n(o['score']), n(o['match']), n(o['faces']), q(o['smile']), q(o['eyes']), '${o['scene'] ?? ''}', '${o['caption'] ?? ''}', '${o['reason'] ?? ''}');
   }
+  /// Agent rows; a row that is not an object or has no numeric "i" is skipped (it cannot be tied to a photo).
+  static List<RankRow> parseRows(List arr) => [for (final o in arr) if (o is Map && o['i'] is num) RankRow.fromJson(o)];
 }
 
 class Api {
@@ -28,8 +30,7 @@ class Api {
     };
     final r = await http.post(Uri.parse('$kBase/api/rank'), headers: {'content-type': 'application/json'}, body: jsonEncode(body)).timeout(const Duration(seconds: 90));
     if (r.statusCode != 200) return (r.statusCode, <RankRow>[]);
-    final arr = (jsonDecode(r.body)['results'] as List);
-    return (200, arr.map((o) => RankRow.fromJson(o as Map)).toList());
+    return (200, RankRow.parseRows(jsonDecode(r.body)['results'] as List));
   }
 
   static Future<List<String>> list(String token) async {
