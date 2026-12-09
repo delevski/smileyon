@@ -89,19 +89,24 @@ class AppState extends ChangeNotifier {
     if (u.scheme != 'smileyon' || u.host != 'auth') return; final t = u.queryParameters['t']; if (t == null || t.isEmpty) return;
     token = t; welcomed = true; final sp = await SharedPreferences.getInstance(); await sp.setString('token', t); await sp.setBool('welcomed', true);
     if (stage == Stage.login) stage = Stage.years; notifyListeners();
-    if (tab >= 1 && album.isEmpty && !albumBusy) loadAlbum(); // signed in from the album, book or cart: that tab now shows the account's photos
     if (all.isEmpty) await loadYears();
-    await _resumeUpload(); notifyListeners();
+    // signed in from the album, book or cart: that tab now shows the account's photos. Not after an upload: it already filled the album, and a load running beside it would iterate the list the upload inserts into.
+    final up = await _resumeUpload(); if (!up && tab >= 1 && album.isEmpty && !albumBusy) loadAlbum();
+    notifyListeners();
   }
   @visibleForTesting Future<void> onLink(Uri u) => _onLink(u);
-  /// With a token and the 'upPending' flag: clears the flag and uploads the picks on screen (if any).
-  Future<void> _resumeUpload() async {
-    final sp = await SharedPreferences.getInstance(); if (token == null || !(sp.getBool('upPending') ?? false)) return;
-    await sp.remove('upPending'); if (results.values.any((l) => l.isNotEmpty)) await uploadPicks();
+  /// With a token and the 'upPending' flag: clears the flag and uploads the picks on screen (if any). True when an upload ran.
+  Future<bool> _resumeUpload() async {
+    final sp = await SharedPreferences.getInstance(); if (token == null || !(sp.getBool('upPending') ?? false)) return false;
+    await sp.remove('upPending'); if (!results.values.any((l) => l.isNotEmpty)) return false;
+    await uploadPicks(); return true;
   }
-  Future<void> login() async { await launchUrl(Uri.parse('$kBase/auth/app'), mode: LaunchMode.externalApplication); }
+  /// A plain sign-in (first screen, album, book, cart): drops a pending upload left by a sign-in that never came back, so it cannot upload picks nobody asked for.
+  Future<void> login() async { await (await SharedPreferences.getInstance()).remove('upPending'); await openSignin(); }
+  /// Opens Google sign-in in the browser.
+  Future<void> openSignin() async { await launchUrl(Uri.parse('$kBase/auth/app'), mode: LaunchMode.externalApplication); }
   /// Upload without an account: remembers the upload before the browser opens (Android may kill the app meanwhile), then signs in.
-  Future<void> loginForUpload() async { await (await SharedPreferences.getInstance()).setBool('upPending', true); await login(); }
+  Future<void> loginForUpload() async { await (await SharedPreferences.getInstance()).setBool('upPending', true); await openSignin(); }
   /// First screen primary action: never show it again, then on without Google.
   Future<void> start() async { welcomed = true; await (await SharedPreferences.getInstance()).setBool('welcomed', true); await skipLogin(); }
   Future<void> skipLogin() async { stage = Stage.years; await loadYears(); notifyListeners(); }
@@ -332,7 +337,7 @@ class AppState extends ChangeNotifier {
     albumBusy = true; albumMsg = ''; notifyListeners(); album = await Api.list(token!);
     if (album.isEmpty) albumMsg = 'עוד אין תמונות באלבום. סרקו והעלו נבחרות.';
     notifyListeners();
-    for (final o in album) { if (imgs.containsKey(o)) continue; final b = await Api.get(token!, o); if (b != null) { imgs[o] = b; notifyListeners(); } }
+    for (final o in List.of(album)) { if (imgs.containsKey(o)) continue; final b = await Api.get(token!, o); if (b != null) { imgs[o] = b; notifyListeners(); } }
     albumBusy = false; notifyListeners();
   }
   void setTab(int t) { tab = t; if (t >= 1 && token != null && album.isEmpty && !albumBusy) loadAlbum(); notifyListeners(); }

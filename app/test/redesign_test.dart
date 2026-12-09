@@ -131,7 +131,7 @@ void main() {
     await st.onLink(Uri.parse('smileyon://auth?t=demo-token'));
     final sp = await SharedPreferences.getInstance();
     expect(st.token, 'demo-token'); expect(st.welcomed, isTrue); expect(sp.getString('token'), 'demo-token'); expect(sp.getBool('welcomed'), isTrue); expect(sp.getBool('upPending'), isNull);
-    expect(st.stage, Stage.results); expect(st.tab, 2); expect(st.results.length, 2); expect(st.calls, ['loadAlbum', 'uploadPicks']);
+    expect(st.stage, Stage.results); expect(st.tab, 2); expect(st.results.length, 2); expect(st.calls, ['uploadPicks'], reason: 'the upload ran: no album load racing it');
   });
 
   testWidgets('returning from sign-in on the first screen goes to the years and loads the gallery once; no upload without a pending flag', (t) async {
@@ -154,7 +154,16 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final st = _Signin(); await st.start(); final sp = await SharedPreferences.getInstance();
     expect(st.welcomed, isTrue); expect(sp.getBool('welcomed'), isTrue); expect(st.stage, Stage.years); expect(st.calls, ['loadYears']);
-    await st.loginForUpload(); expect(sp.getBool('upPending'), isTrue); expect(st.calls, ['loadYears', 'login']);
+    await st.loginForUpload(); expect(sp.getBool('upPending'), isTrue); expect(st.calls, ['loadYears', 'openSignin']);
+    await st.login(); expect(sp.getBool('upPending'), isNull, reason: 'a plain sign-in drops a stale pending upload'); expect(st.calls, ['loadYears', 'openSignin', 'openSignin']);
+  });
+
+  testWidgets('a stale pending upload (browser closed without signing in) never fires on a later plain sign-in from a tab', (t) async {
+    SharedPreferences.setMockInitialValues({});
+    final st = _Signin(); final d = demo(Stage.results); st..stage = Stage.results..tab = 1..all = d.all; st.results.addAll(d.results);
+    await st.loginForUpload(); // the user closes the browser without signing in: no link comes back
+    await st.login(); await st.onLink(Uri.parse('smileyon://auth?t=demo-token')); // later: the sign-in button of the album tab
+    expect(st.calls, ['openSignin', 'openSignin', 'loadAlbum']); expect((await SharedPreferences.getInstance()).getBool('upPending'), isNull);
   });
 
   testWidgets('login collage is painted, drifts, and holds still under reduced motion', (t) async {
@@ -585,11 +594,11 @@ void main() {
   });
 }
 
-/// The real AppState sign-in logic (SharedPreferences mocked); only gallery, upload and browser calls are recorded instead of run.
+/// The real AppState sign-in logic (SharedPreferences mocked); only gallery, album, upload and browser calls are recorded instead of run.
 class _Signin extends AppState {
   final List<String> calls = [];
   @override Future<void> loadYears() async => calls.add('loadYears');
   @override Future<void> uploadPicks() async => calls.add('uploadPicks');
-  @override Future<void> login() async => calls.add('login');
+  @override Future<void> openSignin() async => calls.add('openSignin');
   @override Future<void> loadAlbum() async => calls.add('loadAlbum');
 }
