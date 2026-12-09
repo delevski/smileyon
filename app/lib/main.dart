@@ -432,7 +432,7 @@ class _HomeState extends State<Home> {
   Widget _header(BuildContext c) { final fg = fgOf(c); return Padding(padding: const EdgeInsets.fromLTRB(20, 4, 12, 0), child: Row(children: [
         const Wordmark(size: 20),
         const SizedBox(width: 10),
-        Text('v0.9.0 (12)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
+        Text('v0.10.0 (13)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
         const Spacer(),
         if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), child: Text('יציאה', style: tx(14, w: 600, color: fg.withValues(alpha: 0.72))))),
       ])); }

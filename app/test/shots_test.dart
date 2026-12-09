@@ -1,4 +1,4 @@
-// Screenshot harness (renders only, not a device test). Every stage and tab, plus the reason screen, the cover editor, the layout picker and the prompt sheet, at 390x844 with motion on.
+// Screenshot harness (renders only, not a device test). Every stage and tab, plus the sign-in sheet, the new-photos row, the reason screen (also with smile and eyes not measured), the cover editor, the layout picker and the prompt sheet, at 390x844 with motion on.
 // Demo data, fictional: photos are scenes painted in code, served through a mocked photo_manager channel (no plugin, no network).
 // Runs only with --update-goldens: `flutter test --update-goldens test/shots_test.dart`; PNGs land in test/shots/ (git-ignored, never committed). A plain `flutter test` skips it.
 import 'dart:io';
@@ -97,4 +97,7 @@ void main() {
   s('12_cover_editor', () => painted(Stage.results, tab: 2), act: (t) async { await t.tap(find.text('עיצוב כריכה')); });
   s('13_layout_picker', () => painted(Stage.results, tab: 2), act: (t) async { await t.drag(find.byType(PageView), const Offset(320, 0)); for (int i = 0; i < 40; i++) { await t.pump(const Duration(milliseconds: 100)); } await t.tap(find.text('סידור עמוד').hitTestable().first); });
   s('14_cart', () => painted(Stage.results, tab: 3));
+  s('15_signin_sheet', () => painted(Stage.results)..token = null, act: (t) async { await t.tap(find.text('העלו את הנבחרות')); });
+  s('16_results_new_photos', () => painted(Stage.results)..newCount = 7);
+  s('17_why_not_measured', () => painted(Stage.results)..results[2024]!.first.s.smile = null..results[2024]!.first.s.eyes = null, act: (t) async { await t.tap(find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text))); });
 }
