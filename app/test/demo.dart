@@ -50,7 +50,7 @@ const _caps = {2024: ['צחוק של בוקר', 'יום בים', 'רגע מתו�
 
 /// Demo state at stage [s]: years 2024/2023/2022 (847/612/430 photos), 2024 and 2023 chosen, album of 9 (one image still missing), cart of 2.
 DemoState demo(Stage s, {int tab = 0}) {
-  final st = DemoState()..stage = s..tab = tab..prog = 0.42..msg = 'מנתח 2024';
+  final st = DemoState()..stage = s..tab = tab..prog = 0.42..msg = (s == Stage.scanning || s == Stage.ranking) ? 'מנתח 2024' : '';
   if (s != Stage.login) st.token = 'demo-token';
   st.yearCounts = {2024: 847, 2023: 612, 2022: 430};
   st.chosenYears..clear()..addAll([2024, 2023]);

@@ -66,6 +66,50 @@ void main() {
     await t.pumpAndSettle(); expect(find.text('בחרו שנים'), findsNothing); expect(t.takeException(), isNull);
   });
 
+  testWidgets('login keeps both actions', (t) async {
+    phoneView(t); final st = demo(Stage.login); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.text('התחברות עם Google')); expect(st.calls, contains('login'));
+    await t.tap(find.text('המשך בלי התחברות (ללא העלאה)')); expect(st.calls, contains('skipLogin'));
+  });
+
+  testWidgets('login collage is painted, drifts, and holds still under reduced motion', (t) async {
+    phoneView(t); await t.pumpWidget(host(demo(Stage.login), reduce: true)); await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('scene')), findsAtLeastNWidgets(3)); expect(t.hasRunningAnimations, isFalse);
+    await t.pumpWidget(host(demo(Stage.login))); await t.pump(const Duration(seconds: 1)); expect(t.hasRunningAnimations, isTrue);
+  });
+
+  testWidgets('years: rows toggle, quick chips and actions are wired', (t) async {
+    phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.text('2022')); await t.pump(); expect(st.chosenYears, contains(2022));
+    await t.tap(find.text('2024')); await t.pump(); expect(st.chosenYears, isNot(contains(2024)));
+    await t.tap(find.text('כל השנים')); await t.pump(); expect(st.chosenYears, {2024, 2023, 2022});
+    await t.tap(find.text('נקה')); await t.pump(); expect(st.chosenYears, isEmpty);
+    await t.ensureVisible(find.text('6')); await t.pumpAndSettle(); await t.tap(find.text('6')); expect(st.picksPerYear, 6);
+    await t.ensureVisible(find.text('סריקה אוטומטית של כל הגלריה')); await t.tap(find.text('סריקה אוטומטית של כל הגלריה')); expect(st.calls, contains('autoRun'));
+  });
+
+  testWidgets('years: selected rows get the sun outline, the row numerals are white', (t) async {
+    phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    Border? line(int y) => (t.widget<AnimatedContainer>(find.byKey(ValueKey('row-$y'))).decoration as BoxDecoration).border as Border?;
+    expect(line(2024)!.top.color, kSun); expect(line(2022)!.top.color, isNot(kSun));
+    expect(t.widget<Text>(find.text('2022')).style!.color, kPaper);
+  });
+
+  testWidgets('years: a cover that fails to load shows a colour surface', (t) async {
+    phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(t.takeException(), isNull); expect(find.text('2024'), findsOneWidget);
+    expect(t.widget<ColoredBox>(find.byKey(const ValueKey('cover-2024'))).color, kSun2);
+  });
+
+  testWidgets('years: person filter keeps its conditions', (t) async {
+    phoneView(t); final st = demo(Stage.years)..usePerson = true..target = null; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('בחרו את הפנים'), findsOneWidget); expect(find.text('החליפו'), findsNothing);
+    await t.drag(find.text('2023'), const Offset(0, -600)); await t.pumpAndSettle();
+    await t.tap(find.text('בחרו את הפנים')); expect(st.calls, contains('discover'));
+    await t.tap(find.text('התחל ניתוח ידני')); expect(st.calls, contains('scan'));
+    st..all = []..notifyListeners(); await t.pumpAndSettle(); await t.tap(find.text('טען שוב / בקשת הרשאה')); expect(st.calls, contains('loadYears'));
+  });
+
   testWidgets('loops stop under reduced motion', (t) async {
     await t.pumpWidget(MediaQuery(data: const MediaQueryData(disableAnimations: true), child: const Directionality(textDirection: TextDirection.rtl, child: KenBurns(child: SizedBox()))));
     await t.pumpAndSettle(); expect(t.hasRunningAnimations, isFalse);
