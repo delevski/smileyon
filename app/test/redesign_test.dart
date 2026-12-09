@@ -158,6 +158,14 @@ void main() {
     await st.login(); expect(sp.getBool('upPending'), isNull, reason: 'a plain sign-in drops a stale pending upload'); expect(st.calls, ['loadYears', 'openSignin', 'openSignin']);
   });
 
+  testWidgets('init: a failing step before the stage decision still ends ready, on the first screen or the years', (t) async {
+    SharedPreferences.setMockInitialValues({});
+    final a = _Failing(); await a.init();
+    expect(a.ready, isTrue); expect(a.stage, Stage.login); expect(a.calls, isEmpty);
+    final b = _Failing(welcomedFirst: true); await b.init();
+    expect(b.ready, isTrue); expect(b.stage, Stage.years); expect(b.calls, ['loadYears']);
+  });
+
   testWidgets('a double tap on start loads the years once', (t) async {
     SharedPreferences.setMockInitialValues({});
     final st = _Signin(); await Future.wait([st.start(), st.start()]);
@@ -607,6 +615,12 @@ void main() {
 }
 
 /// The real AppState sign-in logic (SharedPreferences mocked); only gallery, album, upload and browser calls are recorded instead of run.
+/// init whose pre-decision step throws (demo); with [welcomedFirst] it throws after the stored flag was read.
+class _Failing extends _Signin {
+  final bool welcomedFirst; _Failing({this.welcomedFirst = false});
+  @override Future<void> prepare() async { if (welcomedFirst) welcomed = true; throw Exception('demo: a plugin failed'); }
+}
+
 class _Signin extends AppState {
   final List<String> calls = [];
   @override Future<void> loadYears() async => calls.add('loadYears');

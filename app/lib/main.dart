@@ -94,15 +94,20 @@ class AppState extends ChangeNotifier {
   final Map<int, List<Pick>> results = {}; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; bool usePerson = true; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool albumBusy = false; String albumMsg = '';
 
   Future<void> init() async {
-    final sp = await SharedPreferences.getInstance(); token = sp.getString('token'); welcomed = token != null || (sp.getBool('welcomed') ?? false); picksPerYear = sp.getInt('picksPerYear') ?? 10; await book.load();
-    try { cache = ScanCache('${(await getApplicationDocumentsDirectory()).path}/scan_cache.json'); await cache!.load(); } catch (_) { cache = null; }
-    final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first);
-    links.uriLinkStream.listen(_onLink); _life ??= AppLifecycleListener(onResume: onResume);
+    try { await prepare(); } catch (_) {} // a failing step must not leave the shell on the wordmark: the stage is still decided below (first screen without token/welcomed, else the years)
+    _life ??= AppLifecycleListener(onResume: onResume);
     // the first screen only on a first open without an account; a stored token counts as welcomed. The process may have died while the browser was open: a pending upload of restored picks goes on.
     final go = stage == Stage.login && welcomed; if (go) stage = Stage.years;
     ready = true; notifyListeners();
     if (go) { await loadYears(); await _resumeUpload(); }
     notifyListeners();
+  }
+  /// The steps of [init] before the stage is decided: stored settings, book, scan cache, deep links. Each is guarded, so one failing step does not skip the others.
+  @visibleForTesting Future<void> prepare() async {
+    try { final sp = await SharedPreferences.getInstance(); token = sp.getString('token'); welcomed = token != null || (sp.getBool('welcomed') ?? false); picksPerYear = sp.getInt('picksPerYear') ?? 10; } catch (_) {}
+    try { await book.load(); } catch (_) {}
+    try { cache = ScanCache('${(await getApplicationDocumentsDirectory()).path}/scan_cache.json'); await cache!.load(); } catch (_) { cache = null; }
+    try { final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first); links.uriLinkStream.listen(_onLink); } catch (_) {}
   }
   /// Return from Google sign-in: stores the token and stays on the same stage and tab (the first screen goes on to the years). The gallery loads only if it is not loaded yet; a pending upload goes on.
   Future<void> _onLink(Uri u) async {
@@ -159,6 +164,11 @@ class AppState extends ChangeNotifier {
       if (c != null) { if (_full) c.prune({for (final s in all) s.a.id}); for (final s in m.added) { final r = c.shot(s.a.id, s.a.modifiedDateSecond ?? 0); if (r != null) { s.apply(r); _done.add(s.a.id); } } }
       yearCounts = {}; for (final s in all) { yearCounts[s.year] = (yearCounts[s.year] ?? 0) + 1; }
     } catch (_) {} finally { _listing = false; }
+  }
+  /// [_relist] for a scan the user started: busy with a message meanwhile, so the scan buttons show as disabled; busy is reset whatever happens.
+  Future<void> _relistShown() async {
+    busy = true; msg = 'בודק תמונות חדשות בגלריה...'; notifyListeners();
+    try { await _relist(); } finally { busy = false; msg = ''; notifyListeners(); }
   }
   /// Back in the foreground on the results: re-list the gallery and recount the new photos (no restore, no scan).
   Future<void> onResume() async { if (stage != Stage.results || busy || _listing) return; await _relist(); newCount = _countNew(); notifyListeners(); }
@@ -226,7 +236,7 @@ class AppState extends ChangeNotifier {
 
   /// Entry point of "start analysis". Re-lists the gallery first (photos taken since it was listed). With person filter on, first find faces in a small sample so the user marks the person BEFORE the full scan.
   Future<void> scan() async {
-    if (_listing) return; await _relist();
+    if (_listing || busy) return; await _relistShown();
     if (usePerson && target == null) { await discover(); return; }
     await scanAll();
   }
@@ -272,7 +282,7 @@ class AppState extends ChangeNotifier {
   /// One tap: whole gallery, every year, no person filter. Samples up to 300 photos per year, ranks, uploads the picks and drops them into the book.
   Future<void> setPicks(int n) async { picksPerYear = n; (await SharedPreferences.getInstance()).setInt('picksPerYear', n); notifyListeners(); }
 
-  Future<void> autoRun() async { if (busy || all.isEmpty || _listing) return; await _relist(); await _autoRun(); }
+  Future<void> autoRun() async { if (busy || all.isEmpty || _listing) return; await _relistShown(); await _autoRun(); }
   Future<void> _autoRun() async {
     if (busy || all.isEmpty) return;
     autoMode = true; usePerson = false; target = null; targetId = null; perYear = 300; chosenYears..clear()..addAll(yearCounts.keys);
