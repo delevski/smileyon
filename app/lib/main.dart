@@ -237,8 +237,10 @@ class _HomeState extends State<Home> {
     if (_coversBusy) return; _coversBusy = true;
     try {
       for (final y in st.yearCounts.keys.toList()..sort((a, b) => b.compareTo(a))) {
+        // Only on the years screen: a scan must not compete for the gallery. A later return to years resumes the missing ones. A year without shots is marked null so the trigger does not reschedule it.
+        if (st.stage != Stage.years) break;
         if (_covers.containsKey(y)) continue;
-        final ys = st.all.where((s) => s.year == y).toList(); if (ys.isEmpty) continue;
+        final ys = st.all.where((s) => s.year == y).toList(); if (ys.isEmpty) { setState(() => _covers[y] = null); continue; }
         final s = ys.reduce((p, q) => q.date.isAfter(p.date) ? q : p); Uint8List? b;
         try { b = await Analyzer.thumb(s.a, 600); } catch (_) { b = null; }
         if (!mounted) return; setState(() => _covers[y] = b);

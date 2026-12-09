@@ -146,6 +146,15 @@ void main() {
     }
   });
 
+  testWidgets('covers stop loading once a scan starts', (t) async {
+    phoneView(t); const ch = MethodChannel('com.fluttercandies/photo_manager'); final mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger; int n = 0;
+    mm.setMockMethodCallHandler(ch, (c) async { if (c.method != 'getThumb') return null; n++; await Future.delayed(const Duration(milliseconds: 300)); return demoPng(7); }); addTearDown(() => mm.setMockMethodCallHandler(ch, null));
+    final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pump(); await t.pump(const Duration(milliseconds: 50));
+    expect(n, 1); st..stage = Stage.scanning..notifyListeners(); final at = n;
+    await t.pump(const Duration(seconds: 2)); await t.pumpAndSettle(); expect(n, at);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('faces: tap picks, skip passes null', (t) async {
     phoneView(t); final st = demo(Stage.faces); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
     expect(find.byType(ClipOval), findsNWidgets(6));
