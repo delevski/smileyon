@@ -2,6 +2,7 @@
 // Nothing here touches a plugin or the network. This file lives under test/ and never ships in the APK.
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:photo_manager/photo_manager.dart';
 import 'package:smileyon_app/analyzer.dart';
@@ -79,4 +80,7 @@ Widget host(AppState st, {Size size = const Size(390, 844), bool reduce = false,
     alignment: Alignment.topCenter, minWidth: size.width, maxWidth: size.width, minHeight: size.height, maxHeight: size.height,
     child: MaterialApp(debugShowCheckedModeBanner: false, locale: const Locale('he'), theme: buildTheme(),
         builder: (c, w) => MediaQuery(data: MediaQuery.of(c).copyWith(size: size, disableAnimations: reduce, textScaler: TextScaler.linear(textScale)), child: Directionality(textDirection: TextDirection.rtl, child: w!)),
-        home: Home(state: st))));
+        home: Home(key: ObjectKey(st), state: st))));
+
+/// Sizes the test view to the phone (default 800x600 would leave the bottom nav off-screen, so taps on it miss). Resets after the test.
+void phoneView(WidgetTester t, {Size size = const Size(390, 844)}) { t.view.physicalSize = size; t.view.devicePixelRatio = 1; addTearDown(t.view.reset); }

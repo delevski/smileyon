@@ -209,6 +209,10 @@ class AppState extends ChangeNotifier {
   void restart() { stage = Stage.years; target = null; pendingScan = false; results.clear(); upMsg = ''; notifyListeners(); }
 }
 
+/// Surface per screen: the album tab and every scan stage after login are dark (ink); login, book and cart are light (cream).
+bool darkFor(Stage s, int tab) => tab == 1 ? true : (tab >= 2 ? false : s != Stage.login);
+const double _kHead = 52;
+
 class SmileyApp extends StatelessWidget {
   const SmileyApp({super.key});
   @override
@@ -227,10 +231,10 @@ class _HomeState extends State<Home> {
   late final _pc = PageController(viewportFraction: 0.92, initialPage: widget.startPage);
   @override void initState() { super.initState(); if (widget.state == null) st.init(); }
 
-  Widget _title(String t, {String? sub}) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(t, style: tx(26, w: 800, h: 1.15)),
-        if (sub != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text(sub, style: tx(13.5, color: kMut, h: 1.4))),
-      ]);
+  Widget _title(String t, {String? sub}) => Builder(builder: (c) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Rise(t, style: dx(30, h: 1.15)),
+        if (sub != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text(sub, style: tx(13.5, color: fgOf(c).withValues(alpha: 0.62), h: 1.4))),
+      ]));
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(listenable: st, builder: (c, _) {
@@ -242,20 +246,25 @@ class _HomeState extends State<Home> {
           case Stage.faces: body = _faces(); key = 'faces'; break;
           case Stage.results: body = _results(); key = 'res'; break;
         }
-        final scanBody = AnimatedSwitcher(duration: reduceMotion(c) ? Duration.zero : const Duration(milliseconds: 320), switchInCurve: kOut, switchOutCurve: Curves.easeIn,
-            transitionBuilder: (w, a) => FadeTransition(opacity: a, child: SlideTransition(position: Tween(begin: const Offset(0, 0.03), end: Offset.zero).animate(a), child: w)),
-            child: KeyedSubtree(key: ValueKey(key), child: Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 8), child: body)));
+        // Stage switch: the incoming stage rises from 6% below, the outgoing one fades while drifting 3% up (400ms). Tab switch: plain cross-fade (350ms).
+        final rm = reduceMotion(c), sk = ValueKey(key);
+        final scanBody = AnimatedSwitcher(duration: rm ? Duration.zero : const Duration(milliseconds: 400), switchInCurve: kOut, switchOutCurve: kOut,
+            transitionBuilder: (w, a) => FadeTransition(opacity: a, child: SlideTransition(position: Tween(begin: Offset(0, w.key == sk ? 0.06 : -0.03), end: Offset.zero).animate(a), child: w)),
+            child: KeyedSubtree(key: sk, child: Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 8), child: body)));
         final pages = <Widget>[scanBody, _album(), _book(), _cart()];
-        final login = st.stage == Stage.login;
+        final login = st.stage == Stage.login, dark = darkFor(st.stage, st.tab);
+        final tabs = AnimatedSwitcher(duration: rm ? Duration.zero : const Duration(milliseconds: 350), switchInCurve: kOut, switchOutCurve: kOut,
+            transitionBuilder: (w, a) => FadeTransition(opacity: a, child: w), child: KeyedSubtree(key: ValueKey(st.tab), child: pages[st.tab]));
+        // extendBody: the surface runs under the floating glass nav. The page area stops at the nav's top edge (Scaffold reports the nav as bottom padding), so no control sits under it; the transparent header floats over the top.
         return Scaffold(
-          body: Stack(children: [
-            SafeArea(bottom: false, child: Column(children: [
-              _header(),
-              Expanded(child: AnimatedSwitcher(duration: reduceMotion(c) ? Duration.zero : const Duration(milliseconds: 260), switchInCurve: kOut,
-                  transitionBuilder: (w, a) => FadeTransition(opacity: a, child: w),
-                  child: KeyedSubtree(key: ValueKey(st.tab), child: Padding(padding: EdgeInsets.zero, child: pages[st.tab])))),
-            ])),
-          ]),
+          backgroundColor: dark ? kInk : kCream, extendBody: true,
+          body: Surface(dark: dark, child: Builder(builder: (c) {
+            final pad = MediaQuery.paddingOf(c);
+            return Stack(children: [
+              Positioned.fill(child: Padding(padding: EdgeInsets.only(top: pad.top + _kHead, bottom: pad.bottom), child: MediaQuery.removePadding(context: c, removeTop: true, removeBottom: true, child: tabs))),
+              Positioned(top: pad.top, left: 0, right: 0, height: _kHead, child: _header(c)),
+            ]);
+          })),
           bottomNavigationBar: login ? null : SafeArea(child: GlassNav(index: st.tab, onTap: st.setTab, items: [
             const NavItem(Icons.auto_awesome_rounded, 'סריקה'),
             const NavItem(Icons.photo_library_rounded, 'אלבום'),
@@ -265,13 +274,14 @@ class _HomeState extends State<Home> {
         );
       });
 
-  Widget _header() => Padding(padding: const EdgeInsets.fromLTRB(20, 10, 20, 4), child: Row(children: [
+  // Transparent header, coloured by the surface beneath it: wordmark, build label, logout.
+  Widget _header(BuildContext c) { final fg = fgOf(c); return Padding(padding: const EdgeInsets.fromLTRB(20, 4, 12, 0), child: Row(children: [
         const Wordmark(size: 20),
-        const SizedBox(width: 8),
-        Text('v0.9.0 (12)', style: tx(11.5, color: kMut)),
+        const SizedBox(width: 10),
+        Text('v0.9.0 (12)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
         const Spacer(),
-        if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.all(8), child: Text('יציאה', style: tx(14, w: 600, color: kMut)))),
-      ]));
+        if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), child: Text('יציאה', style: tx(14, w: 600, color: fg.withValues(alpha: 0.72))))),
+      ])); }
 
   Widget _tile(String o, {bool sel = false, VoidCallback? onTap, int i = 0}) => Reveal(i: i % 9, dy: 0.03, child: Pressable(onTap: onTap, child: Stack(fit: StackFit.expand, children: [
         ClipRRect(borderRadius: BorderRadius.circular(18), child: st.imgs[o] != null ? Image.memory(st.imgs[o]!, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const ColoredBox(color: Color(0x1F655F53), child: Icon(Icons.image_not_supported_rounded, color: kMut))) : ColoredBox(color: const Color(0x1F655F53), child: reduceMotion(context) ? null : const Center(child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5))))),

@@ -34,6 +34,38 @@ void main() {
     expect(f, [1.0, 0.5]);
   });
 
+  test('darkFor follows the spec', () {
+    expect(darkFor(Stage.login, 0), isFalse); expect(darkFor(Stage.results, 0), isTrue);
+    expect(darkFor(Stage.results, 1), isTrue); expect(darkFor(Stage.results, 2), isFalse); expect(darkFor(Stage.results, 3), isFalse);
+  });
+
+  testWidgets('nav switches tabs through setTab and hides on login', (t) async {
+    phoneView(t); final st = demo(Stage.results); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.text('אלבום')); await t.pumpAndSettle(); expect(st.tab, 1);
+    await t.tap(find.text('ספר')); await t.pumpAndSettle(); expect(st.tab, 2);
+    await t.pumpWidget(host(demo(Stage.login), reduce: true)); await t.pumpAndSettle(); expect(find.byType(GlassNav), findsNothing);
+  });
+
+  testWidgets('logout is wired', (t) async {
+    final st = demo(Stage.years)..token = 'x'; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.text('יציאה')); expect(st.calls, contains('logout'));
+  });
+
+  testWidgets('shell surface follows darkFor across stages and tabs', (t) async {
+    phoneView(t); final st = demo(Stage.results); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    bool dark() => t.widget<Surface>(find.byType(Surface).first).dark;
+    expect(dark(), isTrue); st.setTab(2); await t.pumpAndSettle(); expect(dark(), isFalse);
+    st.setTab(3); await t.pumpAndSettle(); expect(dark(), isFalse); st.setTab(1); await t.pumpAndSettle(); expect(dark(), isTrue);
+    await t.pumpWidget(host(demo(Stage.login), reduce: true)); await t.pumpAndSettle(); expect(dark(), isFalse);
+  });
+
+  testWidgets('stage switch animates both stages for 400ms, then settles cleanly', (t) async {
+    phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st)); await t.pumpAndSettle();
+    st..stage = Stage.faces..faceOptions = st.all.take(6).toList(); st.setTab(0); await t.pump(); await t.pump(const Duration(milliseconds: 200));
+    expect(find.text('בחרו שנים'), findsOneWidget); expect(find.text('מי האדם שמחפשים?'), findsOneWidget);
+    await t.pumpAndSettle(); expect(find.text('בחרו שנים'), findsNothing); expect(t.takeException(), isNull);
+  });
+
   testWidgets('loops stop under reduced motion', (t) async {
     await t.pumpWidget(MediaQuery(data: const MediaQueryData(disableAnimations: true), child: const Directionality(textDirection: TextDirection.rtl, child: KenBurns(child: SizedBox()))));
     await t.pumpAndSettle(); expect(t.hasRunningAnimations, isFalse);
