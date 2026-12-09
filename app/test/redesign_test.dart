@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smileyon_app/main.dart';
 import 'package:smileyon_app/ui.dart';
@@ -108,6 +109,55 @@ void main() {
     await t.tap(find.text('בחרו את הפנים')); expect(st.calls, contains('discover'));
     await t.tap(find.text('התחל ניתוח ידני')); expect(st.calls, contains('scan'));
     st..all = []..notifyListeners(); await t.pumpAndSettle(); await t.tap(find.text('טען שוב / בקשת הרשאה')); expect(st.calls, contains('loadYears'));
+  });
+
+  testWidgets('scanning shows real two-phase bars, percent, msg and steps', (t) async {
+    phoneView(t); final st = demo(Stage.scanning); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    final b = t.widget<StoryBars>(find.byType(StoryBars)); expect([b.count, b.active, b.value], [2, 0, 0.42]);
+    expect(find.text('42%'), findsOneWidget); expect(find.text('מנתח 2024'), findsOneWidget);
+    expect(find.text('חדות וחשיפה בכל תמונה (על המכשיר)'), findsOneWidget);
+    await t.tap(find.text('הנחיית הסוכן')); await t.pumpAndSettle(); expect(find.text('סגור'), findsOneWidget);
+  });
+
+  testWidgets('ranking activates the second bar', (t) async {
+    phoneView(t); await t.pumpWidget(host(demo(Stage.ranking), reduce: true)); await t.pumpAndSettle();
+    expect(t.widget<StoryBars>(find.byType(StoryBars)).active, 1);
+  });
+
+  testWidgets('no ticker runs while scanning', (t) async {
+    phoneView(t); await t.pumpWidget(host(demo(Stage.scanning))); await t.pump(const Duration(seconds: 3)); expect(t.hasRunningAnimations, isFalse);
+  });
+
+  testWidgets('progress runs edge to edge under the header', (t) async {
+    phoneView(t); await t.pumpWidget(host(demo(Stage.scanning), reduce: true)); await t.pumpAndSettle();
+    expect(t.getTopLeft(find.byKey(const ValueKey('prog-bg'))), Offset.zero); expect(t.getSize(find.byKey(const ValueKey('prog-bg'))), const Size(390, 844));
+  });
+
+  testWidgets('progress shows the loaded year covers and cross-fades them; still under reduced motion', (t) async {
+    phoneView(t); const ch = MethodChannel('com.fluttercandies/photo_manager'); final mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    mm.setMockMethodCallHandler(ch, (c) async => c.method == 'getThumb' ? demoPng(7, w: 120, h: 160) : null); addTearDown(() => mm.setMockMethodCallHandler(ch, null));
+    for (final rm in [false, true]) {
+      final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: rm)); await t.pumpAndSettle();
+      st..stage = Stage.scanning..notifyListeners(); await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('bg-2024')), findsOneWidget);
+      await t.pump(const Duration(seconds: 4)); await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('bg-2023')), rm ? findsNothing : findsOneWidget); expect(find.byKey(const ValueKey('bg-2024')), rm ? findsOneWidget : findsNothing);
+      await t.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('faces: tap picks, skip passes null', (t) async {
+    phoneView(t); final st = demo(Stage.faces); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.byType(ClipOval), findsNWidgets(6));
+    await t.tap(find.byKey(const ValueKey('face-0'))); await t.pumpAndSettle();
+    expect(st.calls, contains('pickTarget')); expect(st.target, isNotNull); expect(t.widget<AnimatedScale>(find.byKey(const ValueKey('ring-0'))).scale, 1);
+    await t.tap(find.text('דלגו: בלי סינון לפי אדם')); await t.pumpAndSettle(); expect(st.target, isNull);
+  });
+
+  testWidgets('a very long msg stays on one or two lines without overflow', (t) async {
+    const sz = Size(320, 568); phoneView(t, size: sz); final st = demo(Stage.scanning)..msg = 'א' * 200;
+    await t.pumpWidget(host(st, size: sz, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull);
+    final m = t.widget<Text>(find.text('א' * 200)); expect(m.maxLines, 2);
   });
 
   testWidgets('loops stop under reduced motion', (t) async {

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' show ImageFilter;
 import 'package:app_links/app_links.dart';
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
@@ -261,21 +262,23 @@ class _HomeState extends State<Home> {
           case Stage.results: body = _results(); key = 'res'; break;
         }
         // Stage switch: the incoming stage rises from 6% below, the outgoing one fades while drifting 3% up (400ms). Tab switch: plain cross-fade (350ms).
-        final rm = reduceMotion(c), sk = ValueKey(key);
-        final scanBody = AnimatedSwitcher(duration: rm ? Duration.zero : const Duration(milliseconds: 400), switchInCurve: kOut, switchOutCurve: kOut,
-            transitionBuilder: (w, a) => FadeTransition(opacity: a, child: SlideTransition(position: Tween(begin: Offset(0, w.key == sk ? 0.06 : -0.03), end: Offset.zero).animate(a), child: w)),
-            child: KeyedSubtree(key: sk, child: Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 8), child: body)));
-        final pages = <Widget>[scanBody, _album(), _book(), _cart()];
+        final rm = reduceMotion(c), sk = ValueKey(key), edge = key == 'prog';
         final login = st.stage == Stage.login, dark = darkFor(st.stage, st.tab);
-        final tabs = AnimatedSwitcher(duration: rm ? Duration.zero : const Duration(milliseconds: 350), switchInCurve: kOut, switchOutCurve: kOut,
-            transitionBuilder: (w, a) => FadeTransition(opacity: a, child: w), child: KeyedSubtree(key: ValueKey(st.tab), child: pages[st.tab]));
-        // extendBody: the surface runs under the floating glass nav. The page area stops at the nav's top edge (Scaffold reports the nav as bottom padding), so no control sits under it; the transparent header floats over the top.
+        // extendBody: the surface runs under the floating glass nav. Pages stop at the nav's top edge (Scaffold reports the nav as bottom padding), so no control sits under it; the transparent header floats over the top.
+        // Edge-to-edge stages (scan progress) fill the whole screen instead and get the header and nav heights as MediaQuery padding to place their own content.
         return Scaffold(
           backgroundColor: dark ? kInk : kCream, extendBody: true,
           body: Surface(dark: dark, child: Builder(builder: (c) {
-            final pad = MediaQuery.paddingOf(c);
+            final pad = MediaQuery.paddingOf(c), ins = EdgeInsets.only(top: pad.top + _kHead, bottom: pad.bottom);
+            Widget inset(Widget w, [EdgeInsets more = EdgeInsets.zero]) => Padding(padding: ins + more, child: MediaQuery.removePadding(context: c, removeTop: true, removeBottom: true, child: w));
+            final scanBody = AnimatedSwitcher(duration: rm ? Duration.zero : const Duration(milliseconds: 400), switchInCurve: kOut, switchOutCurve: kOut,
+                transitionBuilder: (w, a) => FadeTransition(opacity: a, child: SlideTransition(position: Tween(begin: Offset(0, w.key == sk ? 0.06 : -0.03), end: Offset.zero).animate(a), child: w)),
+                child: KeyedSubtree(key: sk, child: edge ? MediaQuery(data: MediaQuery.of(c).copyWith(padding: ins), child: body) : inset(body, const EdgeInsets.fromLTRB(20, 8, 20, 8))));
+            final pages = <Widget>[scanBody, inset(_album()), inset(_book()), inset(_cart())];
+            final tabs = AnimatedSwitcher(duration: rm ? Duration.zero : const Duration(milliseconds: 350), switchInCurve: kOut, switchOutCurve: kOut,
+                transitionBuilder: (w, a) => FadeTransition(opacity: a, child: w), child: KeyedSubtree(key: ValueKey(st.tab), child: pages[st.tab]));
             return Stack(children: [
-              Positioned.fill(child: Padding(padding: EdgeInsets.only(top: pad.top + _kHead, bottom: pad.bottom), child: MediaQuery.removePadding(context: c, removeTop: true, removeBottom: true, child: tabs))),
+              Positioned.fill(child: tabs),
               Positioned(top: pad.top, left: 0, right: 0, height: _kHead, child: _header(c)),
             ]);
           })),
@@ -514,40 +517,58 @@ class _HomeState extends State<Home> {
       ])))));
   }
 
+  /// Scan progress, edge to edge on ink. Behind: the chosen years' covers that the years screen already loaded (no gallery calls here), swapped by a static cross-fade; no Ken Burns and no spinner, because analysis runs on the UI isolate.
+  /// On top: two story bars that mirror the real phase (on-device analysis, then the agent), the phase chip, the giant percent, title, msg, counts, the four steps and the prompt button, all on the scrim.
   Widget _progress() {
-    final scanning = st.stage == Stage.scanning;
-    Widget step(String t, bool done, bool cur, int i) => Reveal(i: i, dy: 0.03, child: Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: Row(children: [
-      AnimatedSwitcher(duration: reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 250), child: done ? Container(key: const ValueKey('d'), width: 24, height: 24, decoration: const BoxDecoration(color: kOk, shape: BoxShape.circle), child: const Icon(Icons.check_rounded, size: 16, color: kPaper)) : (cur ? (reduceMotion(context) ? Container(key: const ValueKey('c'), width: 24, height: 24, decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: kSun, width: 3))) : const SizedBox(key: ValueKey('c'), width: 24, height: 24, child: Padding(padding: EdgeInsets.all(3), child: CircularProgressIndicator(strokeWidth: 3)))) : Container(key: const ValueKey('p'), width: 24, height: 24, decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: kMut.withValues(alpha: 0.4), width: 2))))),
-      const SizedBox(width: 12), Expanded(child: Text(t, style: tx(14, w: cur ? 700 : 500, color: done || cur ? kInk : kMut))),
+    final scanning = st.stage == Stage.scanning, ys = st.chosenYears.toList()..sort((a, b) => b.compareTo(a));
+    var cov = [for (final y in ys) if (_covers[y] != null) MapEntry(y, _covers[y]!)];
+    if (cov.isEmpty) cov = [for (final e in _covers.entries) if (e.value != null) MapEntry(e.key, e.value!)];
+    final w = kPaper.withValues(alpha: 0.72);
+    Widget step(String t, bool done, bool cur, int i, bool sm) => Reveal(i: i + 3, dy: 0.03, child: Padding(padding: EdgeInsets.symmetric(vertical: sm ? 4 : 7), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      AnimatedSwitcher(duration: reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 250), child: done ? Container(key: const ValueKey('d'), width: 22, height: 22, decoration: const BoxDecoration(color: kSun, shape: BoxShape.circle), child: const Icon(Icons.check_rounded, size: 15, color: kInk))
+          : Container(key: ValueKey(cur ? 'c' : 'p'), width: 22, height: 22, alignment: Alignment.center, decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: cur ? kSun : kPaper.withValues(alpha: 0.3), width: cur ? 2.5 : 1.5)),
+              child: cur ? Container(width: 8, height: 8, decoration: const BoxDecoration(color: kSun, shape: BoxShape.circle)) : null)),
+      const SizedBox(width: 12), Expanded(child: Padding(padding: const EdgeInsets.only(top: 1), child: Text(t, style: tx(sm ? 12.5 : 13.5, w: cur ? 700 : 500, color: cur ? kPaper : (done ? w : kPaper.withValues(alpha: 0.45)))))),
     ])));
-    return SingleChildScrollView(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      const SizedBox(height: 16),
-      StoryBars(count: 2, active: scanning ? 0 : 1, value: st.prog),
-      const SizedBox(height: 18),
-      Text('${(st.prog * 100).round()}%', textAlign: TextAlign.center, style: dx(72, w: 600)),
-      const SizedBox(height: 18),
-      Text('הסוכן עובד על המכשיר שלכם', textAlign: TextAlign.center, style: tx(22, w: 800)),
-      const SizedBox(height: 6),
-      Text(st.msg, textAlign: TextAlign.center, style: tx(14.5, color: kMut)),
-      if (st.analyzed.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text('נותחו ${st.analyzed.length} תמונות, ב-${st.facesSeen} מהן זוהו פנים', textAlign: TextAlign.center, style: tx(13, color: kMut))),
-      const SizedBox(height: 18),
-      Panel(child: Column(children: [
-        step('חדות וחשיפה בכל תמונה (על המכשיר)', !scanning, scanning, 0),
-        step('כפילויות ותמונות דומות (על המכשיר)', !scanning, scanning, 1),
-        step('פנים, חיוך ועיניים פקוחות (ML Kit על המכשיר)', !scanning, scanning, 2),
-        step('בחירת הטובות ביותר לכל שנה (סוכן Gemini, רק מועמדות מסוננות)', false, !scanning, 3),
-      ])),
-      const SizedBox(height: 14),
-      BrandButton('הנחיית הסוכן', icon: Icons.psychology_rounded, ghost: true, onTap: _showPrompt),
-    ]));
+    return Builder(builder: (c) {
+      final ins = MediaQuery.paddingOf(c), top = ins.top - _kHead;
+      return Stack(children: [
+        Positioned.fill(child: _Backdrop(key: const ValueKey('prog-bg'), covers: cov)),
+        // Scrims: a short one under the header and bars, a tall one under the text block.
+        Positioned(top: 0, left: 0, right: 0, height: ins.top + 60, child: IgnorePointer(child: DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [kInk.withValues(alpha: 0.55), kInk.withValues(alpha: 0)]))))),
+        const Positioned.fill(child: Scrim(from: 0.05)), const Positioned.fill(child: Scrim(from: 0.5)),
+        Positioned(top: top + 8, left: 14, right: 14, child: StoryBars(count: 2, active: scanning ? 0 : 1, value: st.prog)),
+        // The text block sits low; on short screens it tightens and scrolls from the top, so the percent always shows first.
+        Positioned.fill(top: ins.top, child: LayoutBuilder(builder: (c, k) { final pv = EdgeInsets.fromLTRB(20, 8, 20, ins.bottom + 10), sm = k.maxHeight < 560; return SingleChildScrollView(padding: pv, child: ConstrainedBox(constraints: BoxConstraints(minHeight: k.maxHeight - pv.vertical), child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisAlignment: MainAxisAlignment.end, children: [
+          Reveal(child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10), child: Container(padding: const EdgeInsets.fromLTRB(11, 6, 11, 6), color: kPaper.withValues(alpha: 0.16),
+              child: Text(scanning ? 'שלב 1 מתוך 2 · ניתוח במכשיר' : 'שלב 2 מתוך 2 · בחירת הסוכן', style: tx(12, w: 600, color: kPaper, h: 1)))))),
+          const SizedBox(height: 6),
+          Text.rich(TextSpan(children: [TextSpan(text: '${(st.prog * 100).round()}', style: dx(sm ? 68 : 88, color: kPaper, h: 1)), TextSpan(text: '%', style: dx(sm ? 34 : 44, color: kSun, h: 1))]), textDirection: TextDirection.ltr),
+          Rise('הסוכן עובד על המכשיר שלכם', i: 1, style: dx(sm ? 20 : 24, w: 600, color: kPaper, h: 1.2)),
+          const SizedBox(height: 6),
+          Text(st.msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))),
+          if (st.analyzed.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 3), child: Text('נותחו ${st.analyzed.length} תמונות, ב-${st.facesSeen} מהן זוהו פנים', style: tx(13, color: kPaper.withValues(alpha: 0.6)))),
+          SizedBox(height: sm ? 12 : 18),
+          Panel(padding: EdgeInsets.fromLTRB(16, sm ? 6 : 9, 16, sm ? 6 : 9), child: Column(children: [
+            step('חדות וחשיפה בכל תמונה (על המכשיר)', !scanning, scanning, 0, sm),
+            step('כפילויות ותמונות דומות (על המכשיר)', !scanning, scanning, 1, sm),
+            step('פנים, חיוך ועיניים פקוחות (ML Kit על המכשיר)', !scanning, scanning, 2, sm),
+            step('בחירת הטובות ביותר לכל שנה (סוכן Gemini, רק מועמדות מסוננות)', false, !scanning, 3, sm),
+          ])),
+          const SizedBox(height: 12),
+          SizedBox(width: double.infinity, child: BrandButton('הנחיית הסוכן', icon: Icons.psychology_rounded, ghost: true, onTap: _showPrompt)),
+        ]))); })),
+      ]);
+    });
   }
 
-  void _showPrompt() => showDialog(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('הנחיית הסוכן', style: tx(20, w: 800)), content: SingleChildScrollView(child: Text(kPromptHe, style: tx(14, h: 1.5))), actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('סגור', style: tx(14, w: 700)))])));
+  void _showPrompt() => showDialog(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('הנחיית הסוכן', style: dx(24, color: kInk, h: 1.2)), content: SingleChildScrollView(child: Text(kPromptHe, style: tx(14.5, color: kInk, h: 1.55))), actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('סגור', style: dx(16, color: kInk)))])));
 
+  // Faces on ink: a 3-column grid of round crops entering in a stagger. A tap pops a sun ring on that face and calls pickTarget at once (the ring never delays it).
   Widget _faces() => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _title('מי האדם שמחפשים?', sub: 'לחצו על הפנים שלו פעם אחת. הסריקה המלאה תתמקד בו.'),
-        const SizedBox(height: 12),
-        Expanded(child: GridView.count(crossAxisCount: 3, mainAxisSpacing: 10, crossAxisSpacing: 10, children: [for (int i = 0; i < st.faceOptions.length; i++) Reveal(i: i % 9, dy: 0.03, child: Pressable(onTap: () => st.pickTarget(st.faceOptions[i].faceCrop), child: ClipRRect(borderRadius: BorderRadius.circular(22), child: Image.memory(st.faceOptions[i].faceCrop!, fit: BoxFit.cover))))])),
+        const SizedBox(height: 18),
+        Expanded(child: GridView.count(padding: const EdgeInsets.only(bottom: 12), crossAxisCount: 3, mainAxisSpacing: 16, crossAxisSpacing: 12, children: [for (int i = 0; i < st.faceOptions.length; i++) _FaceTile(key: ValueKey('face-$i'), i: i, img: st.faceOptions[i].faceCrop!, onTap: () => st.pickTarget(st.faceOptions[i].faceCrop))])),
         Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: BrandButton('דלגו: בלי סינון לפי אדם', ghost: true, onTap: () => st.pickTarget(null))),
       ]);
 
@@ -633,6 +654,41 @@ class _HomeState extends State<Home> {
 }
 
 /// Slow vertical float of ±6px, back and forth (6-8s per leg, phase staggered by [i]). Holds still at rest position under reduced motion.
+/// Scan backdrop: year covers swapped every 4s by a Timer and a one-off cross-fade (the incoming cover fades in over the outgoing one), so nothing animates between swaps.
+/// Plain ink with no covers; one cover or reduced motion: no timer, the first cover stays.
+class _Backdrop extends StatefulWidget { final List<MapEntry<int, Uint8List>> covers; const _Backdrop({super.key, required this.covers}); @override State<_Backdrop> createState() => _BackdropState(); }
+class _BackdropState extends State<_Backdrop> {
+  Timer? _t; int _i = 0;
+  void _sync() { final run = widget.covers.length > 1 && !reduceMotion(context); if (run && _t == null) { _t = Timer.periodic(const Duration(seconds: 4), (_) { if (mounted) setState(() => _i++); }); } else if (!run) { _t?.cancel(); _t = null; } }
+  @override void didChangeDependencies() { super.didChangeDependencies(); _sync(); }
+  @override void didUpdateWidget(_Backdrop old) { super.didUpdateWidget(old); _sync(); }
+  @override void dispose() { _t?.cancel(); super.dispose(); }
+  @override
+  Widget build(BuildContext context) {
+    if (widget.covers.isEmpty) return const ColoredBox(color: kInk, child: SizedBox.expand());
+    final e = widget.covers[_i % widget.covers.length], k = ValueKey('bg-${e.key}');
+    return ColoredBox(color: kInk, child: AnimatedSwitcher(duration: reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 1200), switchInCurve: Curves.easeInOut,
+        layoutBuilder: (cur, prev) => Stack(fit: StackFit.expand, children: [...prev, if (cur != null) cur]), transitionBuilder: (w, a) => w.key == k ? FadeTransition(opacity: a, child: w) : w,
+        child: Image.memory(e.value, key: k, fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, __, ___) => const SizedBox.expand())));
+  }
+}
+
+/// One face of the faces grid: a round crop with a hairline; a tap pops a sun ring and a tick with the spring curve, then [onTap] runs in the same tap.
+class _FaceTile extends StatefulWidget { final int i; final Uint8List img; final VoidCallback onTap; const _FaceTile({super.key, required this.i, required this.img, required this.onTap}); @override State<_FaceTile> createState() => _FaceTileState(); }
+class _FaceTileState extends State<_FaceTile> {
+  bool on = false;
+  @override
+  Widget build(BuildContext context) {
+    final rm = reduceMotion(context), d = rm ? Duration.zero : const Duration(milliseconds: 380);
+    return Reveal(i: widget.i, dy: 0.04, child: Pressable(onTap: () { setState(() => on = true); widget.onTap(); }, child: Stack(fit: StackFit.expand, children: [
+      Padding(padding: const EdgeInsets.all(7), child: ClipOval(child: DecoratedBox(position: DecorationPosition.foreground, decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: kPaper.withValues(alpha: 0.14))),
+          child: Image.memory(widget.img, fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, __, ___) => ColoredBox(color: kPaper.withValues(alpha: 0.08)))))),
+      AnimatedScale(key: ValueKey('ring-${widget.i}'), scale: on ? 1 : 0.86, duration: d, curve: kSpring, child: AnimatedOpacity(opacity: on ? 1 : 0, duration: rm ? Duration.zero : const Duration(milliseconds: 160), child: DecoratedBox(decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: kSun, width: 3.5))))),
+      PositionedDirectional(top: 2, end: 2, child: AnimatedScale(scale: on ? 1 : 0, duration: d, curve: kSpring, child: Container(width: 28, height: 28, decoration: BoxDecoration(color: kSun, shape: BoxShape.circle, border: Border.all(color: kInk, width: 2)), child: const Icon(Icons.check_rounded, size: 17, color: kInk)))),
+    ])));
+  }
+}
+
 class _Drift extends StatefulWidget { final int i; final Widget child; const _Drift({required this.i, required this.child}); @override State<_Drift> createState() => _DriftState(); }
 class _DriftState extends State<_Drift> with SingleTickerProviderStateMixin {
   late final AnimationController c = AnimationController(vsync: this, duration: Duration(milliseconds: 6000 + widget.i * 650));

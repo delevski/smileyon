@@ -80,20 +80,23 @@ class Reveal extends StatefulWidget {
   State<Reveal> createState() => _RevealState();
 }
 
+/// Stagger without timers: one controller of 450ms plus the delay, run from the first frame, with the motion in an [Interval] after the delay.
+(AnimationController, Curve) _staggered(TickerProvider v, int i, int ms) { final d = 55 * i.clamp(0, 8); return (AnimationController(vsync: v, duration: Duration(milliseconds: ms + d)), Interval(d / (ms + d), 1, curve: kOut)); }
+
 class _RevealState extends State<Reveal> with SingleTickerProviderStateMixin {
-  late final AnimationController c = AnimationController(vsync: this, duration: const Duration(milliseconds: 450));
+  late final (AnimationController, Curve) s = _staggered(this, widget.i, 450); AnimationController get c => s.$1;
   bool started = false;
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (reduceMotion(context)) { c.value = 1; started = true; return; }
-    if (!started) { started = true; Future.delayed(Duration(milliseconds: 55 * widget.i.clamp(0, 8)), () { if (mounted) c.forward(); }); }
+    if (!started) { started = true; c.forward(); }
   }
   @override
   void dispose() { c.dispose(); super.dispose(); }
   @override
   Widget build(BuildContext context) {
-    final a = CurvedAnimation(parent: c, curve: kOut);
+    final a = CurvedAnimation(parent: c, curve: s.$2);
     return FadeTransition(opacity: a, child: SlideTransition(position: Tween(begin: Offset(0, widget.dy), end: Offset.zero).animate(a), child: widget.child));
   }
 }
@@ -107,18 +110,18 @@ class Rise extends StatefulWidget {
 }
 
 class _RiseState extends State<Rise> with SingleTickerProviderStateMixin {
-  late final AnimationController c = AnimationController(vsync: this, duration: const Duration(milliseconds: 500));
+  late final (AnimationController, Curve) s = _staggered(this, widget.i, 500); AnimationController get c => s.$1;
   bool started = false;
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (reduceMotion(context)) { c.value = 1; started = true; return; }
-    if (!started) { started = true; Future.delayed(Duration(milliseconds: 55 * widget.i.clamp(0, 8)), () { if (mounted) c.forward(); }); }
+    if (!started) { started = true; c.forward(); }
   }
   @override
   void dispose() { c.dispose(); super.dispose(); }
   @override
-  Widget build(BuildContext context) => ClipRect(child: SlideTransition(position: Tween(begin: const Offset(0, 1.05), end: Offset.zero).animate(CurvedAnimation(parent: c, curve: kOut)), child: Text(widget.text, style: widget.style, textAlign: widget.align)));
+  Widget build(BuildContext context) => ClipRect(child: SlideTransition(position: Tween(begin: const Offset(0, 1.05), end: Offset.zero).animate(CurvedAnimation(parent: c, curve: s.$2)), child: Text(widget.text, style: widget.style, textAlign: widget.align)));
 }
 
 /// Scales to 0.97 while pressed. No ripples, no bounce.
