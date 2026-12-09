@@ -1,8 +1,13 @@
+import 'dart:io';
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:smileyon_app/api.dart';
+import 'package:smileyon_app/book.dart';
 import 'package:smileyon_app/main.dart';
+import 'package:smileyon_app/pages.dart';
 import 'package:smileyon_app/ui.dart';
 import 'demo.dart';
 
@@ -256,6 +261,63 @@ void main() {
     final s2 = demo(Stage.results); await t.pumpWidget(host(s2, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull);
     final i2 = t.widget<Image>(find.descendant(of: find.byKey(const ValueKey('kb-2024')), matching: find.byType(Image)));
     expect((i2.image as MemoryImage).bytes, same(s2.results[2024]!.first.thumb));
+  });
+
+  test('cover default is sun yellow, saved index still wins', () async {
+    expect(BookCfg().cc.bg, const Color(0xFFFFD21F)); expect(BookCfg().cc.fg, const Color(0xFF1B1915)); expect(kCoverColors.length, 8); expect(kCoverColors[0].name, 'ורוד'); expect(kCoverColors[5].name, 'צהוב');
+    SharedPreferences.setMockInitialValues({'b_color': 0}); final b = BookCfg(); await b.load(); expect(b.color, 0);
+  });
+
+  test('cover painters draw no emoji and the cover text is Fredoka', () {
+    final b = BookCfg()..subtitle = 'דמו'; final r = ui.PictureRecorder(); final c = Canvas(r);
+    FrontPainter(b).paint(c, const Size(210, 297)); SpreadPainter(b, 210, 6).paint(c, const Size(426, 297)); r.endRecording().dispose();
+    final src = File('lib/book.dart').readAsStringSync();
+    expect(RegExp(r'[\u{1F300}-\u{1FAFF}]', unicode: true).hasMatch(src), isFalse); expect(src, contains("'SmileyON'"));
+    expect(RegExp("fontFamily: (fredoka \\? )?'Fredoka'").allMatches(src).length, 2); expect(RegExp(r'fredoka: true').allMatches(src).length, 2);
+  });
+
+  testWidgets('album: tap toggles cart; a missing image shows a placeholder', (t) async {
+    phoneView(t); final st = demo(Stage.results, tab: 1); final n = st.cart.length; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.byType(Image).last); await t.pump(); expect(st.cart.length, isNot(n)); expect(t.takeException(), isNull);
+    expect(find.byKey(const ValueKey('missing-demo/photo_4.jpg')), findsOneWidget);
+    await t.tap(find.text('רענון')); expect(st.calls, contains('loadAlbum'));
+  });
+
+  testWidgets('album: grid gaps 3, the grid scrolls under the nav, refresh sits above it', (t) async {
+    phoneView(t); await t.pumpWidget(host(demo(Stage.results, tab: 1), reduce: true)); await t.pumpAndSettle();
+    final g = t.widget<GridView>(find.byType(GridView)); final d = g.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount; expect([d.mainAxisSpacing, d.crossAxisSpacing], [3, 3]);
+    expect(t.getBottomLeft(find.byType(GridView)).dy, 844); expect((g.padding as EdgeInsets).bottom, greaterThan(60));
+    expect(t.getBottomLeft(find.text('רענון')).dy, lessThan(t.getTopLeft(find.byType(GlassNav)).dy));
+    final sel = t.widget<AnimatedScale>(find.byKey(const ValueKey('tick-demo/photo_0.jpg'))); expect(sel.scale, 1); expect(sel.curve, kSpring);
+  });
+
+  testWidgets('cart: tap removes, checkout stays disabled', (t) async {
+    phoneView(t); final st = demo(Stage.results, tab: 3); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.byType(CountUp), findsOneWidget);
+    await t.tap(find.byType(Image).first); await t.pump(); expect(st.cart.length, 1);
+    expect(t.widget<BrandButton>(find.widgetWithText(BrandButton, 'המשך להזמנה (בקרוב)')).onTap, isNull);
+    expect(t.getBottomLeft(find.text('המשך להזמנה (בקרוב)')).dy, lessThan(t.getTopLeft(find.byType(GlassNav)).dy));
+  });
+
+  testWidgets('book: cover editor and layout picker open, export is wired', (t) async {
+    phoneView(t); final st = demo(Stage.results, tab: 2); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.text('ייצוא PDF')); expect(st.calls, contains('exportPdf'));
+    await t.tap(find.text('עיצוב כריכה')); await t.pumpAndSettle(); expect(find.text('כותרת משנה'), findsOneWidget); expect(find.text('סיום'), findsOneWidget);
+    BoxBorder? ring(int i) => (t.widget<AnimatedContainer>(find.byKey(ValueKey('swatch-$i'))).decoration as BoxDecoration).border;
+    expect((ring(5) as Border).top.color, kInk); expect((ring(0) as Border).top.color, isNot(kInk));
+    await t.tap(find.byKey(const ValueKey('swatch-0'))); await t.pumpAndSettle(); expect(st.book.color, 0); expect((ring(0) as Border).top.color, kInk);
+    await t.ensureVisible(find.text('סיום')); await t.tap(find.text('סיום')); await t.pumpAndSettle(); expect(find.text('כותרת משנה'), findsNothing);
+    await t.drag(find.byType(PageView), const Offset(320, 0)); await t.pumpAndSettle();
+    await t.tap(find.text('סידור עמוד').first); await t.pumpAndSettle(); expect(find.text('סידור עמוד 1'), findsOneWidget);
+    final sel = t.widgetList<LayoutThumb>(find.byType(LayoutThumb)).where((l) => l.selected).toList(); expect(sel.length, 1);
+    final box = t.widget<Container>(find.descendant(of: find.byWidget(sel.first), matching: find.byType(Container)).first); expect(((box.decoration as BoxDecoration).border as Border).top.color, kInk);
+  });
+
+  testWidgets('empty album and empty cart show EmptyArt and the existing texts', (t) async {
+    phoneView(t); final a = demo(Stage.results, tab: 1)..album = []..cart.clear(); await t.pumpWidget(host(a, reduce: true)); await t.pumpAndSettle();
+    expect(find.byType(EmptyArt), findsOneWidget); expect(find.text('עוד אין תמונות'), findsOneWidget); expect(find.text('רענון'), findsOneWidget);
+    final c = demo(Stage.results, tab: 3)..cart.clear(); await t.pumpWidget(host(c, reduce: true)); await t.pumpAndSettle();
+    expect(find.byType(EmptyArt), findsOneWidget); expect(find.text('העגלה ריקה'), findsOneWidget); expect(t.takeException(), isNull);
   });
 
   testWidgets('loops stop under reduced motion', (t) async {

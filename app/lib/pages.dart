@@ -2,6 +2,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'layouts_data.dart';
 import 'layout_fit.dart';
+import 'ui.dart';
 
 class PageData { final PageLayout layout; final List<int> photos; final List<int> assign; PageData(this.layout, this.photos, [List<int>? assign]) : assign = assign ?? photos; }
 
@@ -96,11 +97,11 @@ class LayoutThumb extends StatelessWidget {
   @override
   Widget build(BuildContext context) => InkWell(onTap: onTap, child: Container(
       padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(border: Border.all(color: selected ? Colors.pink : Colors.black12, width: selected ? 3 : 1), borderRadius: BorderRadius.circular(8)),
+      decoration: BoxDecoration(border: Border.all(color: selected ? kInk : Colors.black12, width: selected ? 3 : 1), borderRadius: BorderRadius.circular(8)),
       child: Column(children: [
         Expanded(child: Center(child: AspectRatio(aspectRatio: aspect, child: LayoutBuilder(builder: (c, bc) => Stack(children: [
           const Positioned.fill(child: ColoredBox(color: Colors.white)),
-          for (final s in layout.slots) Positioned.fromRect(rect: slotRect(s, bc.maxWidth, bc.maxHeight), child: ColoredBox(color: s.photo ? const Color(0xFFFF8FB1) : const Color(0xFFBBBBBB))),
+          for (final s in layout.slots) Positioned.fromRect(rect: slotRect(s, bc.maxWidth, bc.maxHeight), child: ColoredBox(color: s.photo ? kSun2 : kInk.withValues(alpha: 0.14))),
         ]))))),
         Text(layout.name, style: const TextStyle(fontSize: 10), textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis),
       ])));

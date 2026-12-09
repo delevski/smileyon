@@ -249,8 +249,9 @@ class _HomeState extends State<Home> {
     } finally { _coversBusy = false; }
   }
 
-  Widget _title(String t, {String? sub}) => Builder(builder: (c) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Rise(t, style: dx(30, h: 1.15)),
+  /// Screen title; [n] adds ' · n' as a running number.
+  Widget _title(String t, {String? sub, int? n}) => Builder(builder: (c) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (n == null) Rise(t, style: dx(30, h: 1.15)) else Row(mainAxisSize: MainAxisSize.min, children: [Rise(t, style: dx(30, h: 1.15)), Text(' · ', style: dx(30, h: 1.15, color: fgOf(c).withValues(alpha: 0.35))), CountUp(n, style: dx(30, h: 1.15))]),
         if (sub != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text(sub, style: tx(13.5, color: fgOf(c).withValues(alpha: 0.62), h: 1.4))),
       ]));
 
@@ -277,7 +278,9 @@ class _HomeState extends State<Home> {
             final scanBody = AnimatedSwitcher(duration: rm ? Duration.zero : const Duration(milliseconds: 400), switchInCurve: kOut, switchOutCurve: kOut,
                 transitionBuilder: (w, a) => FadeTransition(opacity: a, child: SlideTransition(position: Tween(begin: Offset(0, w.key == sk ? 0.06 : -0.03), end: Offset.zero).animate(a), child: w)),
                 child: KeyedSubtree(key: sk, child: edge ? MediaQuery(data: MediaQuery.of(c).copyWith(padding: ins), child: body) : inset(body, const EdgeInsets.fromLTRB(20, 8, 20, 8))));
-            final pages = <Widget>[scanBody, inset(_album()), inset(_book()), inset(_cart())];
+            // The album grid scrolls under the nav: it keeps the nav height as MediaQuery bottom padding and pads its own scroll end.
+            final album = Padding(padding: EdgeInsets.only(top: pad.top + _kHead), child: MediaQuery.removePadding(context: c, removeTop: true, child: _album()));
+            final pages = <Widget>[scanBody, album, inset(_book()), inset(_cart())];
             final tabs = AnimatedSwitcher(duration: rm ? Duration.zero : const Duration(milliseconds: 350), switchInCurve: kOut, switchOutCurve: kOut,
                 transitionBuilder: (w, a) => FadeTransition(opacity: a, child: w), child: KeyedSubtree(key: ValueKey(st.tab), child: pages[st.tab]));
             return Stack(children: [
@@ -303,62 +306,83 @@ class _HomeState extends State<Home> {
         if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), child: Text('יציאה', style: tx(14, w: 600, color: fg.withValues(alpha: 0.72))))),
       ])); }
 
-  Widget _tile(String o, {bool sel = false, VoidCallback? onTap, int i = 0}) => Reveal(i: i % 9, dy: 0.03, child: Pressable(onTap: onTap, child: Stack(fit: StackFit.expand, children: [
-        ClipRRect(borderRadius: BorderRadius.circular(18), child: st.imgs[o] != null ? Image.memory(st.imgs[o]!, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const ColoredBox(color: Color(0x1F655F53), child: Icon(Icons.image_not_supported_rounded, color: kMut))) : ColoredBox(color: const Color(0x1F655F53), child: reduceMotion(context) ? null : const Center(child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5))))),
-        if (sel) Positioned.fill(child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), border: Border.all(color: kSun, width: 3)))),
-        Positioned(top: 8, left: 8, child: AnimatedScale(scale: sel ? 1 : 0, duration: const Duration(milliseconds: 220), curve: kOut, child: Container(width: 26, height: 26, decoration: const BoxDecoration(color: kSun, shape: BoxShape.circle), child: const Icon(Icons.check_rounded, size: 17, color: kInk)))),
-      ])));
+  // Gallery tile: square photo, radius 6. Selected: 3px sun border inside the tile and a tick that springs in. No bytes yet: faint sun surface (spinner unless reduced motion). Undecodable bytes: icon placeholder.
+  Widget _tile(String o, {bool sel = false, VoidCallback? onTap, int i = 0}) => Builder(builder: (c) {
+        final b = st.imgs[o], fg = fgOf(c), rm = reduceMotion(c), d = rm ? Duration.zero : const Duration(milliseconds: 220);
+        return Reveal(i: i % 9, dy: 0.03, child: Pressable(onTap: onTap, child: ClipRRect(borderRadius: BorderRadius.circular(6), child: Stack(fit: StackFit.expand, children: [
+          b != null ? Image.memory(b, fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, __, ___) => ColoredBox(color: fg.withValues(alpha: 0.08), child: Icon(Icons.image_not_supported_rounded, size: 22, color: fg.withValues(alpha: 0.45))))
+              : ColoredBox(key: ValueKey('missing-$o'), color: kSun2.withValues(alpha: 0.15), child: rm ? null : const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: kSun)))),
+          IgnorePointer(child: AnimatedOpacity(opacity: sel ? 1 : 0, duration: d, curve: kOut, child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(6), border: Border.all(color: kSun, width: 3))))),
+          PositionedDirectional(top: 7, end: 7, child: AnimatedScale(key: ValueKey('tick-$o'), scale: sel ? 1 : 0, duration: rm ? Duration.zero : const Duration(milliseconds: 320), curve: kSpring,
+              child: Container(width: 22, height: 22, decoration: const BoxDecoration(color: kSun, shape: BoxShape.circle), child: const Icon(Icons.check_rounded, size: 15, color: kInk)))),
+        ]))));
+      });
 
-  Widget _empty(IconData icon, String t, String sub) => Center(child: Padding(padding: const EdgeInsets.all(32), child: Reveal(child: Column(mainAxisSize: MainAxisSize.min, children: [
-        EmptyArt(icon), const SizedBox(height: 16),
-        Text(t, textAlign: TextAlign.center, style: tx(18, w: 700)), const SizedBox(height: 6),
-        Text(sub, textAlign: TextAlign.center, style: tx(14, color: kMut, h: 1.45)),
-      ]))));
+  Widget _empty(IconData icon, String t, String sub) => Builder(builder: (c) => Center(child: Padding(padding: const EdgeInsets.all(32), child: Reveal(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        EmptyArt(icon), const SizedBox(height: 20),
+        Text(t, textAlign: TextAlign.center, style: dx(20, w: 600)), const SizedBox(height: 8),
+        Text(sub, textAlign: TextAlign.center, style: tx(14, color: fgOf(c).withValues(alpha: 0.62), h: 1.45)),
+      ])))));
 
-  Widget _album() => Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 0), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        _title(st.album.isEmpty ? 'האלבום שלי' : 'האלבום שלי · ${st.album.length}', sub: 'נשמר בענן פרטי של Google, רק אתם רואים. נמחק אוטומטית אחרי 14 יום. לחצו על תמונה כדי להוסיף לעגלה ולספר.'),
-        const SizedBox(height: 10),
-        if (st.albumBusy) const ClipRRect(borderRadius: BorderRadius.all(Radius.circular(8)), child: LinearProgressIndicator(minHeight: 5)),
-        if (st.albumMsg.isNotEmpty) Padding(padding: const EdgeInsets.only(bottom: 6), child: Text(st.albumMsg, style: tx(13, color: kMut))),
-        Expanded(child: st.album.isEmpty && !st.albumBusy ? _empty(Icons.photo_library_outlined, 'עוד אין תמונות', 'העלו תמונות נבחרות מלשונית הסריקה והן יופיעו כאן.') : GridView.count(crossAxisCount: 3, mainAxisSpacing: 8, crossAxisSpacing: 8, padding: const EdgeInsets.only(bottom: 8), children: [for (int i = 0; i < st.album.length; i++) _tile(st.album[i], i: i, sel: st.cart.contains(st.album[i]), onTap: () { final o = st.album[i]; st.cart.contains(o) ? st.cart.remove(o) : st.cart.add(o); st.notifyListeners(); })])),
-        Padding(padding: const EdgeInsets.only(bottom: 6), child: BrandButton('רענון', icon: Icons.refresh_rounded, ghost: true, onTap: st.albumBusy ? null : st.loadAlbum)),
-      ]));
+  // Album (dark): title, then an almost edge-to-edge 3px grid that scrolls under the glass nav; 'רענון' floats as a frosted pill just above the nav.
+  Widget _album() => Builder(builder: (c) {
+        final nav = MediaQuery.paddingOf(c).bottom, fg = fgOf(c);
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 14), child: _title(st.album.isEmpty ? 'האלבום שלי' : 'האלבום שלי · ${st.album.length}', sub: 'נשמר בענן פרטי של Google, רק אתם רואים. נמחק אוטומטית אחרי 14 יום. לחצו על תמונה כדי להוסיף לעגלה ולספר.')),
+          if (st.albumBusy) Padding(padding: const EdgeInsets.fromLTRB(20, 0, 20, 10), child: ClipRRect(borderRadius: BorderRadius.circular(8), child: LinearProgressIndicator(minHeight: 3, backgroundColor: kPaper.withValues(alpha: 0.12)))),
+          if (st.albumMsg.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(20, 0, 20, 10), child: Text(st.albumMsg, style: tx(13, color: fg.withValues(alpha: 0.62)))),
+          Expanded(child: Stack(children: [
+            Positioned.fill(child: st.album.isEmpty && !st.albumBusy ? Padding(padding: EdgeInsets.only(bottom: nav + 66), child: _empty(Icons.photo_library_outlined, 'עוד אין תמונות', 'העלו תמונות נבחרות מלשונית הסריקה והן יופיעו כאן.'))
+                : GridView.count(crossAxisCount: 3, mainAxisSpacing: 3, crossAxisSpacing: 3, padding: EdgeInsets.fromLTRB(3, 0, 3, nav + 78), children: [for (int i = 0; i < st.album.length; i++) _tile(st.album[i], i: i, sel: st.cart.contains(st.album[i]), onTap: () { final o = st.album[i]; st.cart.contains(o) ? st.cart.remove(o) : st.cart.add(o); st.notifyListeners(); })])),
+            Positioned(bottom: nav + 10, left: 0, right: 0, child: Center(child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: DecoratedBox(decoration: BoxDecoration(color: kInk.withValues(alpha: 0.62), borderRadius: BorderRadius.circular(99)), child: SizedBox(width: 132, child: BrandButton('רענון', icon: Icons.refresh_rounded, ghost: true, onTap: st.albumBusy ? null : st.loadAlbum))))))),
+          ])),
+        ]);
+      });
 
+  // Cover on cream: spine + front, a soft two-layer shadow.
+  static final _soft = [BoxShadow(blurRadius: 32, offset: const Offset(0, 16), color: kInk.withValues(alpha: 0.16)), BoxShadow(blurRadius: 4, offset: const Offset(0, 1), color: kInk.withValues(alpha: 0.08))];
   Widget _coverPreview() {
     final b = st.book;
-    return Padding(padding: const EdgeInsets.all(20), child: Center(child: AspectRatio(aspectRatio: b.aspect * 1.05,
-        child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(6), boxShadow: [BoxShadow(blurRadius: 30, offset: const Offset(0, 14), color: kInk.withOpacity(0.28))]),
-            child: ClipRRect(borderRadius: BorderRadius.circular(6), child: Row(children: [
+    return Padding(padding: const EdgeInsets.fromLTRB(16, 14, 16, 22), child: Center(child: AspectRatio(aspectRatio: b.aspect * 1.05,
+        child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(4), boxShadow: _soft),
+            child: ClipRRect(borderRadius: BorderRadius.circular(4), child: Row(children: [
               Expanded(flex: 1, child: SizedBox.expand(child: CustomPaint(painter: SpinePainter(b)))),
               Expanded(flex: 20, child: SizedBox.expand(child: CustomPaint(painter: FrontPainter(b)))),
             ]))))));
   }
 
+  Widget _label(String t) => Padding(padding: const EdgeInsets.only(bottom: 10), child: Text(t, style: dx(17, w: 600)));
+
   void _editCover() {
     final b = st.book;
     showModalBottomSheet(context: context, isScrollControlled: true, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: StatefulBuilder(builder: (ctx, set) {
       void upd(VoidCallback f) { f(); b.save(); st.notifyListeners(); set(() {}); }
-      return Padding(padding: EdgeInsets.fromLTRB(20, 4, 20, MediaQuery.of(ctx).viewInsets.bottom + 20), child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        Text('עיצוב כריכה', style: tx(22, w: 800)),
-        const SizedBox(height: 12),
-        Center(child: SizedBox(height: 180, child: AspectRatio(aspectRatio: b.aspect, child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(6), boxShadow: [BoxShadow(blurRadius: 18, offset: const Offset(0, 8), color: kInk.withOpacity(0.25))]), child: ClipRRect(borderRadius: BorderRadius.circular(6), child: CustomPaint(painter: FrontPainter(b))))))),
-        const SizedBox(height: 14),
+      final d = reduceMotion(ctx) ? Duration.zero : const Duration(milliseconds: 220);
+      return Padding(padding: EdgeInsets.fromLTRB(20, 0, 20, MediaQuery.of(ctx).viewInsets.bottom + 20), child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Text('עיצוב כריכה', style: dx(26, w: 600)),
+        const SizedBox(height: 18),
+        Center(child: SizedBox(height: 190, child: AspectRatio(aspectRatio: b.aspect, child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(4), boxShadow: _soft), child: ClipRRect(borderRadius: BorderRadius.circular(4), child: CustomPaint(painter: FrontPainter(b))))))),
+        const SizedBox(height: 22),
         TextFormField(initialValue: b.title, decoration: const InputDecoration(labelText: 'כותרת'), onChanged: (v) => upd(() => b.title = v)),
-        const SizedBox(height: 8),
+        const SizedBox(height: 10),
         TextFormField(initialValue: b.subtitle, decoration: const InputDecoration(labelText: 'כותרת משנה'), onChanged: (v) => upd(() => b.subtitle = v)),
-        const SizedBox(height: 8),
+        const SizedBox(height: 10),
         TextFormField(initialValue: b.spine, decoration: const InputDecoration(labelText: 'כיתוב לשדרה (ריק = הכותרת)'), onChanged: (v) => upd(() => b.spine = v)),
-        const SizedBox(height: 16),
-        Text('עיצוב רקע', style: tx(15, w: 700)),
-        const SizedBox(height: 8),
+        const SizedBox(height: 24),
+        _label('עיצוב רקע'),
         Wrap(spacing: 8, runSpacing: 8, children: [for (int i = 0; i < kCoverStyles.length; i++) Pill(kCoverStyles[i], selected: b.style == i, onTap: () => upd(() => b.style = i))]),
-        const SizedBox(height: 16),
-        Text('צבעים', style: tx(15, w: 700)),
-        const SizedBox(height: 8),
-        Wrap(spacing: 12, runSpacing: 12, children: [for (int i = 0; i < kCoverColors.length; i++) Pressable(onTap: () => upd(() => b.color = i), child: AnimatedContainer(duration: const Duration(milliseconds: 200), curve: kOut, width: 46, height: 46, decoration: BoxDecoration(color: kCoverColors[i].bg, shape: BoxShape.circle, border: Border.all(color: b.color == i ? kInk : Colors.black12, width: b.color == i ? 3.5 : 1)), child: Center(child: Text('א', style: tx(16, w: 800, color: kCoverColors[i].fg)))))]),
-        const SizedBox(height: 16),
-        SegmentedButton<int>(segments: const [ButtonSegment(value: 0, label: Text('A4 לאורך')), ButtonSegment(value: 1, label: Text('ריבוע 21x21'))], selected: {b.fmt}, onSelectionChanged: (s) => upd(() => b.fmt = s.first)),
+        const SizedBox(height: 24),
+        _label('צבעים'),
+        // Swatch ring: ink, set off from the swatch by a gap, so it reads on every colour (yellow and black included).
+        Wrap(spacing: 6, runSpacing: 6, children: [for (int i = 0; i < kCoverColors.length; i++) Pressable(onTap: () => upd(() => b.color = i), child: AnimatedContainer(key: ValueKey('swatch-$i'), duration: d, curve: kOut, width: 54, height: 54, padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: b.color == i ? kInk : Colors.transparent, width: 2.5)),
+            child: DecoratedBox(decoration: BoxDecoration(color: kCoverColors[i].bg, shape: BoxShape.circle, border: Border.all(color: kInk.withValues(alpha: 0.12))), child: Center(child: Text('א', style: dx(17, w: 600, color: kCoverColors[i].fg))))))]),
+        const SizedBox(height: 24),
+        SegmentedButton<int>(showSelectedIcon: false, segments: const [ButtonSegment(value: 0, label: Text('A4 לאורך')), ButtonSegment(value: 1, label: Text('ריבוע 21x21'))], selected: {b.fmt}, onSelectionChanged: (s) => upd(() => b.fmt = s.first)),
+        const SizedBox(height: 6),
         SwitchListTile(contentPadding: EdgeInsets.zero, value: b.spineOn, onChanged: (v) => upd(() => b.spineOn = v), title: Text('כיתוב על השדרה', style: tx(15, w: 600))),
+        const SizedBox(height: 10),
         BrandButton('סיום', onTap: () => Navigator.pop(ctx)),
       ])));
     })));
@@ -367,9 +391,9 @@ class _HomeState extends State<Home> {
   void _pickLayout(int pageIdx, List<Uint8List?> photos, List<String> caps) {
     final b = st.book; final pool = poolFor(b.fmt);
     final cur = flowPages(b.pageLayouts, b.fmt, photos, caps, b.aspect);
-    showModalBottomSheet(context: context, isScrollControlled: true, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: SizedBox(height: MediaQuery.of(ctx).size.height * 0.7, child: Column(children: [
-      Padding(padding: const EdgeInsets.all(12), child: Text('סידור עמוד ${pageIdx + 1}', style: tx(20, w: 800))),
-      Expanded(child: GridView.count(crossAxisCount: 3, padding: const EdgeInsets.all(14), mainAxisSpacing: 10, crossAxisSpacing: 10, childAspectRatio: 0.72, children: [
+    showModalBottomSheet(context: context, isScrollControlled: true, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: SizedBox(height: MediaQuery.of(ctx).size.height * 0.7, child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Padding(padding: const EdgeInsets.fromLTRB(20, 0, 20, 6), child: Text('סידור עמוד ${pageIdx + 1}', style: dx(24, w: 600))),
+      Expanded(child: GridView.count(crossAxisCount: 3, padding: const EdgeInsets.fromLTRB(16, 10, 16, 24), mainAxisSpacing: 12, crossAxisSpacing: 12, childAspectRatio: 0.72, children: [
         for (final l in pool) LayoutThumb(layout: l, aspect: b.aspect, selected: cur[pageIdx].layout.id == l.id, onTap: () {
           final eff = cur.map((p) => p.layout.id).toList(); eff[pageIdx] = l.id; b.pageLayouts = eff; b.save(); st.notifyListeners(); Navigator.pop(ctx);
         }),
@@ -377,6 +401,7 @@ class _HomeState extends State<Home> {
     ]))));
   }
 
+  // Book (cream): the two actions, the status line in Fredoka, then a page carousel: cover first, pages on white with a soft shadow, caption and 'סידור עמוד' under each page.
   Widget _book() {
     final objs = (st.cart.isNotEmpty ? st.cart.toList() : st.album).where((o) => st.imgs[o] != null).toList();
     final b = st.book; final photos = <Uint8List?>[for (final o in objs) st.imgs[o]]; final caps = <String>[for (final o in objs) st.captionFor(o)];
@@ -388,32 +413,34 @@ class _HomeState extends State<Home> {
         const SizedBox(width: 10),
         Expanded(child: BrandButton('ייצוא PDF', icon: Icons.picture_as_pdf_rounded, onTap: (objs.isEmpty || st.pdfBusy) ? null : () => st.exportPdf(objs))),
       ])),
-      if (st.pdfBusy) const Padding(padding: EdgeInsets.fromLTRB(20, 10, 20, 0), child: ClipRRect(borderRadius: BorderRadius.all(Radius.circular(8)), child: LinearProgressIndicator(minHeight: 5))),
-      if (st.pdfMsg.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 0), child: Text(st.pdfMsg, style: tx(13, color: kMut))),
-      Padding(padding: const EdgeInsets.fromLTRB(20, 12, 12, 0), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-        Expanded(child: Text(objs.isEmpty ? 'הספר ריק. הוסיפו תמונות מהאלבום.' : 'כריכה + ${flow.length} עמודים · ${objs.length} תמונות', style: tx(14, w: 700))),
+      if (st.pdfBusy) const Padding(padding: EdgeInsets.fromLTRB(20, 12, 20, 0), child: ClipRRect(borderRadius: BorderRadius.all(Radius.circular(8)), child: LinearProgressIndicator(minHeight: 3))),
+      if (st.pdfMsg.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(20, 10, 20, 0), child: Text(st.pdfMsg, style: tx(13, color: kMut, h: 1.4))),
+      Padding(padding: const EdgeInsetsDirectional.fromSTEB(20, 16, 12, 0), child: Row(children: [
+        Expanded(child: Text(objs.isEmpty ? 'הספר ריק. הוסיפו תמונות מהאלבום.' : 'כריכה + ${flow.length} עמודים · ${objs.length} תמונות', style: dx(18, w: 600))),
         if (b.pageLayouts.isNotEmpty) TextButton(onPressed: () { b.pageLayouts = []; b.save(); st.notifyListeners(); }, child: Text('סידור אוטומטי', style: tx(14, w: 700))),
       ])),
       Expanded(child: PageView.builder(controller: _pc, itemCount: flow.length + 1, itemBuilder: (c, i) {
         if (i == 0) return _coverPreview();
         final k = i - 1;
-        return Padding(padding: const EdgeInsets.fromLTRB(8, 12, 8, 8), child: Column(children: [
-          Expanded(child: Center(child: DecoratedBox(decoration: BoxDecoration(boxShadow: [BoxShadow(blurRadius: 24, offset: const Offset(0, 10), color: kInk.withOpacity(0.2))]), child: BookPageView(page: flow[k], photos: photos, caps: caps, aspect: b.aspect)))),
-          const SizedBox(height: 10),
-          Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-            Expanded(child: Text('עמוד ${k + 1} מתוך ${flow.length} · ${flow[k].layout.name}', style: tx(12.5, color: kMut), overflow: TextOverflow.ellipsis)),
-            SizedBox(width: 170, child: BrandButton('סידור עמוד', icon: Icons.dashboard_customize_rounded, ghost: true, onTap: () => _pickLayout(k, photos, caps))),
+        return Padding(padding: const EdgeInsets.fromLTRB(8, 14, 8, 10), child: Column(children: [
+          Expanded(child: Center(child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(2), boxShadow: _soft), child: BookPageView(page: flow[k], photos: photos, caps: caps, aspect: b.aspect)))),
+          const SizedBox(height: 14),
+          Row(children: [
+            Expanded(child: Text('עמוד ${k + 1} מתוך ${flow.length} · ${flow[k].layout.name}', style: tx(13, w: 600, color: kMut), overflow: TextOverflow.ellipsis)),
+            const SizedBox(width: 8),
+            SizedBox(width: 164, child: BrandButton('סידור עמוד', icon: Icons.dashboard_customize_rounded, ghost: true, onTap: () => _pickLayout(k, photos, caps))),
           ]),
         ]));
       })),
     ]);
   }
 
+  // Cart (cream): title with a running count, the same 3px grid, the disabled checkout pinned above the nav.
   Widget _cart() => Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 0), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        _title('עגלה · ${st.cart.length}', sub: 'הסרה: לחיצה על תמונה. תשלום והדפסה עוד לא מחוברים, ולכן אין חיוב.'),
-        const SizedBox(height: 10),
-        Expanded(child: st.cart.isEmpty ? _empty(Icons.shopping_bag_outlined, 'העגלה ריקה', 'בחרו תמונות באלבום והן יופיעו כאן.') : GridView.count(crossAxisCount: 3, mainAxisSpacing: 8, crossAxisSpacing: 8, children: [for (int i = 0; i < st.cart.length; i++) _tile(st.cart.elementAt(i), i: i, onTap: () { st.cart.remove(st.cart.elementAt(i)); st.notifyListeners(); })])),
-        Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: const BrandButton('המשך להזמנה (בקרוב)')),
+        _title('עגלה', n: st.cart.length, sub: 'הסרה: לחיצה על תמונה. תשלום והדפסה עוד לא מחוברים, ולכן אין חיוב.'),
+        const SizedBox(height: 16),
+        Expanded(child: st.cart.isEmpty ? _empty(Icons.shopping_bag_outlined, 'העגלה ריקה', 'בחרו תמונות באלבום והן יופיעו כאן.') : GridView.count(crossAxisCount: 3, mainAxisSpacing: 3, crossAxisSpacing: 3, padding: const EdgeInsets.only(bottom: 12), children: [for (int i = 0; i < st.cart.length; i++) _tile(st.cart.elementAt(i), i: i, onTap: () { st.cart.remove(st.cart.elementAt(i)); st.notifyListeners(); })])),
+        const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: BrandButton('המשך להזמנה (בקרוב)')),
       ]));
 
   // Login: a painted collage of tilted frames (no photos exist before permission), then an editorial headline, the paragraph and both actions on cream.

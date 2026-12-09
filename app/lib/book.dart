@@ -22,14 +22,14 @@ const List<CoverColors> kCoverColors = [
   CoverColors(Color(0xFF2E7D5B), Color(0xFFFFFFFF), 'ירוק'),
   CoverColors(Color(0xFFF4E9D8), Color(0xFF3B2F2F), 'קרם'),
   CoverColors(Color(0xFF111111), Color(0xFFFFD166), 'שחור וזהב'),
-  CoverColors(Color(0xFFFFB703), Color(0xFF222222), 'צהוב'),
+  CoverColors(Color(0xFFFFD21F), Color(0xFF1B1915), 'צהוב'),
   CoverColors(Color(0xFF7B2CBF), Color(0xFFFFFFFF), 'סגול'),
   CoverColors(Color(0xFFFFFFFF), Color(0xFF222222), 'לבן'),
 ];
 
 class BookCfg {
   String title = 'הספר שלי'; String subtitle = ''; String spine = '';
-  int color = 0; int fmt = 0; bool spineOn = true; int style = 1; List<String> pageLayouts = [];
+  int color = 5; int fmt = 0; bool spineOn = true; int style = 1; List<String> pageLayouts = [];
   CoverColors get cc => kCoverColors[color.clamp(0, kCoverColors.length - 1)];
   String get spineText => spine.isNotEmpty ? spine : title;
   double get aspect => fmt == 0 ? 210 / 297 : 1.0;
@@ -108,9 +108,9 @@ void paintCoverBg(Canvas c, Size s, CoverColors cc, int style) {
   c.restore();
 }
 
-void _text(Canvas c, String t, double x, double y, double w, double size, Color col, {bool bold = false, int maxLines = 2}) {
+void _text(Canvas c, String t, double x, double y, double w, double size, Color col, {bool bold = false, int maxLines = 2, bool fredoka = false}) {
   final tp = TextPainter(
-    text: TextSpan(text: t, style: TextStyle(fontSize: size, color: col, fontWeight: bold ? FontWeight.bold : FontWeight.normal, height: 1.2)),
+    text: TextSpan(text: t, style: TextStyle(fontSize: size, color: col, fontWeight: bold ? FontWeight.bold : FontWeight.normal, height: 1.2, fontFamily: fredoka ? 'Fredoka' : null, fontFamilyFallback: fredoka ? const ['Heebo'] : null, fontVariations: fredoka ? [ui.FontVariation('wght', bold ? 600 : 500)] : null)),
     textDirection: TextDirection.rtl, textAlign: TextAlign.center, maxLines: maxLines, ellipsis: '...',
   )..layout(minWidth: w, maxWidth: w);
   tp.paint(c, Offset(x, y));
@@ -123,10 +123,9 @@ class FrontPainter extends CustomPainter {
     final cc = cfg.cc; final w = size.width; final h = size.height;
     paintCoverBg(canvas, size, cc, cfg.style);
     canvas.drawCircle(Offset(w / 2, h * 0.24), w * 0.17, Paint()..color = cc.fg.withOpacity(0.15));
-    _text(canvas, '😊', w * 0.1, h * 0.24 - w * 0.12, w * 0.8, w * 0.2, cc.fg, maxLines: 1);
-    _text(canvas, cfg.title, w * 0.1, h * 0.44, w * 0.8, w * 0.10, cc.fg, bold: true, maxLines: 2);
+    _text(canvas, cfg.title, w * 0.1, h * 0.44, w * 0.8, w * 0.10, cc.fg, bold: true, maxLines: 2, fredoka: true);
     canvas.drawRect(Rect.fromLTWH(w * 0.35, h * 0.74, w * 0.3, math.max(1.0, w * 0.004)), Paint()..color = cc.fg.withOpacity(0.7));
-    if (cfg.subtitle.isNotEmpty) _text(canvas, cfg.subtitle, w * 0.1, h * 0.78, w * 0.8, w * 0.045, cc.fg, maxLines: 2);
+    if (cfg.subtitle.isNotEmpty) _text(canvas, cfg.subtitle, w * 0.1, h * 0.78, w * 0.8, w * 0.045, cc.fg, maxLines: 2, fredoka: true);
   }
   @override
   bool shouldRepaint(covariant CustomPainter old) => true;
@@ -141,7 +140,7 @@ class SpinePainter extends CustomPainter {
     if (!cfg.spineOn) return;
     final fs = math.max(6.0, size.width * 0.55); final len = size.height * 0.8;
     final tp = TextPainter(
-      text: TextSpan(text: cfg.spineText, style: TextStyle(fontSize: fs, color: cc.fg, fontWeight: FontWeight.bold)),
+      text: TextSpan(text: cfg.spineText, style: TextStyle(fontSize: fs, color: cc.fg, fontWeight: FontWeight.bold, fontFamily: 'Fredoka', fontFamilyFallback: const ['Heebo'], fontVariations: [ui.FontVariation('wght', 600)])),
       textDirection: TextDirection.rtl, textAlign: TextAlign.center, maxLines: 1, ellipsis: '...',
     )..layout(minWidth: 0, maxWidth: len);
     canvas.save(); canvas.translate(size.width / 2, size.height / 2); canvas.rotate(math.pi / 2);
@@ -159,7 +158,7 @@ class SpreadPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final cc = cfg.cc; final h = size.height;
     paintCoverBg(canvas, Size(pageW, h), cc, cfg.style);
-    _text(canvas, 'SmileyON 😊', pageW * 0.1, h * 0.9, pageW * 0.8, pageW * 0.035, cc.fg.withOpacity(0.7), maxLines: 1);
+    _text(canvas, 'SmileyON', pageW * 0.1, h * 0.9, pageW * 0.8, pageW * 0.035, cc.fg.withOpacity(0.7), maxLines: 1);
     canvas.save(); canvas.translate(pageW, 0); SpinePainter(cfg).paint(canvas, Size(spineW, h)); canvas.restore();
     canvas.save(); canvas.translate(pageW + spineW, 0); FrontPainter(cfg).paint(canvas, Size(pageW, h)); canvas.restore();
   }
