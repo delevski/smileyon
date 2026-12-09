@@ -4,6 +4,7 @@ set -e
 SRC=$(pwd); W=/workspace/app; mkdir -p $W && cd $W
 flutter create --platforms=android,ios --org app.smileyon --project-name smileyon_app . > /dev/null
 rm -rf lib && cp -r $SRC/lib lib && cp $SRC/pubspec.yaml pubspec.yaml
+rm -rf assets && cp -r $SRC/assets assets
 python3 $SRC/patch.py
 flutter pub get
 mkdir -p $HOME/.android; if [ -s /workspace/ks/debug.keystore ]; then cp /workspace/ks/debug.keystore $HOME/.android/debug.keystore; else keytool -genkey -v -keystore $HOME/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US' > /dev/null 2>&1 || true; fi

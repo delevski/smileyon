@@ -324,4 +324,48 @@ void main() {
     await t.pumpWidget(MediaQuery(data: const MediaQueryData(disableAnimations: true), child: const Directionality(textDirection: TextDirection.rtl, child: KenBurns(child: SizedBox()))));
     await t.pumpAndSettle(); expect(t.hasRunningAnimations, isFalse);
   });
+
+  // Whole-app checks: every stage x tab at the smallest and a common phone, at text scale 1 and 1.3.
+  for (final size in const [Size(320, 568), Size(390, 844)]) for (final scale in const [1.0, 1.3]) {
+    testWidgets('no overflow at $size x$scale', (t) async {
+      phoneView(t, size: size);
+      for (final s in Stage.values) for (final tab in [0, 1, 2, 3]) {
+        if (s == Stage.login && tab != 0) continue;
+        await t.pumpWidget(host(demo(s, tab: tab), size: size, textScale: scale, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: '$s tab $tab');
+      }
+    });
+  }
+
+  testWidgets('reduced motion: nothing keeps animating on any screen', (t) async {
+    phoneView(t);
+    for (final s in Stage.values) for (final tab in [0, 1, 2, 3]) {
+      if (s == Stage.login && tab != 0) continue;
+      await t.pumpWidget(host(demo(s, tab: tab), reduce: true)); await t.pumpAndSettle(); expect(t.hasRunningAnimations, isFalse, reason: '$s tab $tab');
+    }
+  });
+
+  test('no English UI strings were added', () {
+    const allow = ['ML Kit', 'Cloud Storage', 'v0.9.0 (12)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
+    final ctx = RegExp(r'''\b(Text|TextSpan|text|label|tooltip|hintText|labelText|helperText|semanticsLabel|semanticLabel|barrierLabel|title)\s*[:(]\s*(const\s+)?(?=['"])''');
+    // The literal starting at [i] with every interpolation (${...} and $name) removed.
+    String lit(String s, int i) {
+      final q = s[i], b = StringBuffer(); int j = i + 1;
+      while (j < s.length && s[j] != q) {
+        if (s[j] == r'\') { j += 2; continue; }
+        if (s.startsWith(r'${', j)) { int d = 0; j++; do { if (s[j] == '{') d++; if (s[j] == '}') d--; j++; } while (d > 0 && j < s.length); continue; }
+        if (s[j] == r'$') { j++; while (j < s.length && RegExp(r'\w').hasMatch(s[j])) { j++; } continue; }
+        b.write(s[j]); j++;
+      }
+      return b.toString();
+    }
+    final bad = <String>[]; int n = 0;
+    for (final f in const ['lib/main.dart', 'lib/ui.dart']) {
+      final src = File(f).readAsStringSync();
+      for (final m in ctx.allMatches(src)) {
+        n++; var rest = lit(src, m.end); for (final a in allow) { rest = rest.replaceAll(a, ''); }
+        if (RegExp(r'[A-Za-z]{3,}').hasMatch(rest)) bad.add('$f: ${lit(src, m.end)}');
+      }
+    }
+    expect(n, greaterThan(40)); expect(bad, isEmpty);
+  });
 }

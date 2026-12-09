@@ -766,8 +766,9 @@ class _HomeState extends State<Home> {
           if (p.obj != null) PositionedDirectional(top: 7, end: 7, child: Container(padding: const EdgeInsets.all(4), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.6), shape: BoxShape.circle), child: const Icon(Icons.cloud_done_rounded, size: 14, color: kPaper))),
           PositionedDirectional(bottom: 7, start: 7, child: ScoreBadge(p.score)),
         ])),
-        const SizedBox(height: 8),
-        Text(p.r.caption, maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(12.5, w: 600, color: kPaper.withValues(alpha: 0.86))),
+        const SizedBox(height: 6),
+        // Flexible: at large text scales the caption is clipped inside the fixed rail height instead of overflowing it.
+        Flexible(child: Text(p.r.caption, maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(12.5, w: 600, color: kPaper.withValues(alpha: 0.86)))),
       ])))));
 }
 
