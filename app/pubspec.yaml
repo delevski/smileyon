@@ -1,7 +1,7 @@
 name: smileyon_app
 description: SmileyON photo picker (on-device faces, quality, years)
 publish_to: "none"
-version: 0.6.0+6
+version: 0.8.2+10
 environment:
   sdk: ">=3.5.0 <4.0.0"
 dependencies:
@@ -18,4 +18,8 @@ dependencies:
   pdf: ^3.10.8
   share_plus: ^10.1.4
 flutter:
+  fonts:
+    - family: Heebo
+      fonts:
+        - asset: assets/fonts/Heebo.ttf
   uses-material-design: true

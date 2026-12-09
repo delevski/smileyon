@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' show Rect;
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
@@ -18,16 +19,20 @@ class Analyzer {
   static Directory? _tmp;
 
   /// Metadata only: all gallery photos newest first (screenshots and tiny images skipped).
+  static int skipSmall = 0, skipShot = 0, total = 0;
   static Future<List<Shot>> list() async {
+    skipSmall = 0; skipShot = 0; total = 0;
     final paths = await PhotoManager.getAssetPathList(type: RequestType.image, onlyAll: true);
     if (paths.isEmpty) return [];
-    final all = paths.first; final n = await all.assetCountAsync; final out = <Shot>[];
+    final all = paths.first; final n = await all.assetCountAsync; final out = <Shot>[]; total = n;
     for (int s = 0; s < n; s += 500) {
       final page = await all.getAssetListRange(start: s, end: math.min(n, s + 500));
       for (final a in page) {
-        if (a.width * a.height < 300000) continue;
-        final rp = a.relativePath ?? ''; if (rp.toLowerCase().contains('screenshot')) continue;
-        out.add(Shot(a, a.createDateTime));
+        if (a.width * a.height < 80000) { skipSmall++; continue; }
+        final rp = a.relativePath ?? ''; if (rp.toLowerCase().contains('screenshot')) { skipShot++; continue; }
+        // createDateTime is when the file entered the gallery; old photos copied or restored later look new. The file's modified time keeps the original date, so take the older one.
+        DateTime d = a.createDateTime; try { final m = a.modifiedDateTime; if (m.year > 1990 && m.isBefore(d)) d = m; } catch (_) {}
+        out.add(Shot(a, d));
       }
     }
     out.sort((x, y) => y.date.compareTo(x.date));
@@ -88,5 +93,16 @@ class Analyzer {
     for (final p in s) {
       if (kept.any((k) => _pop(k.hash ^ p.hash) <= 5 && k.date.difference(p.date).inHours.abs() < 3)) { p.dup = true; } else { kept.add(p); }
     }
+  }
+
+  /// Union of all faces in an image (PNG bytes, [w] x [h] pixels) as a normalised rect, or null.
+  static Future<Rect?> faceUnion(Uint8List png, int w, int h) async {
+    _tmp ??= await getTemporaryDirectory(); final f = File('${_tmp!.path}/f.png'); await f.writeAsBytes(png, flush: true);
+    final faces = await _det.processImage(InputImage.fromFilePath(f.path)); if (faces.isEmpty) return null;
+    double l = 1e9, t = 1e9, r = -1, b = -1;
+    for (final fc in faces) { final bb = fc.boundingBox; l = math.min(l, bb.left); t = math.min(t, bb.top); r = math.max(r, bb.right); b = math.max(b, bb.bottom); }
+    // heads are taller than the detector box: add room above
+    final hh = b - t; t -= hh * 0.25;
+    return Rect.fromLTRB((l / w).clamp(0.0, 1.0), (t / h).clamp(0.0, 1.0), (r / w).clamp(0.0, 1.0), (b / h).clamp(0.0, 1.0));
   }
 }
