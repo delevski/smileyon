@@ -1,9 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:smileyon_app/api.dart';
 import 'package:smileyon_app/main.dart';
 import 'package:smileyon_app/ui.dart';
 import 'demo.dart';
+
+// The first rail card's score pill. Tapped through its text: ScoreBadge's root is a RenderTransform, which is never in the hit path itself.
+Finder badge() => find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text));
 
 void main() {
   setUpAll(loadFonts);
@@ -167,6 +171,91 @@ void main() {
     const sz = Size(320, 568); phoneView(t, size: sz); final st = demo(Stage.scanning)..msg = 'א' * 200;
     await t.pumpWidget(host(st, size: sz, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull);
     final m = t.widget<Text>(find.text('א' * 200)); expect(m.maxLines, 2);
+  });
+
+  testWidgets('results: year hero, moments line, rail and actions', (t) async {
+    phoneView(t); final st = demo(Stage.results); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('2024'), findsWidgets); expect(find.text('3 רגעים'), findsWidgets); expect(find.byType(KenBurns), findsWidgets); expect(find.byType(Scrim), findsWidgets);
+    expect(t.widget<Pill>(find.widgetWithText(Pill, '2023')).glass, isTrue);
+    await t.tap(find.widgetWithText(Pill, '2023')); await t.pumpAndSettle(); expect(st.fYear, 2023);
+    await t.tap(find.text('העלו את הנבחרות')); expect(st.calls, contains('uploadPicks'));
+    await t.tap(find.text('מחדש')); await t.pumpAndSettle(); expect(st.stage, Stage.years);
+  });
+
+  testWidgets('results run edge to edge; the action buttons sit above the nav', (t) async {
+    phoneView(t); await t.pumpWidget(host(demo(Stage.results), reduce: true)); await t.pumpAndSettle();
+    expect(t.getTopLeft(find.byKey(const ValueKey('hero-2024'))), Offset.zero);
+    expect(t.getBottomLeft(find.text('העלו את הנבחרות')).dy, lessThan(t.getTopLeft(find.byType(GlassNav)).dy));
+  });
+
+  testWidgets('results: the person row, upload card and messages keep their conditions', (t) async {
+    phoneView(t); final st = demo(Stage.results)..msg = 'מגבלת הסוכן הושגה, נסו שוב בעוד דקה או מחר'; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('ללא סינון לפי אדם'), findsOneWidget); expect(find.text(st.msg), findsOneWidget);
+    await t.tap(find.text('סמנו אדם')); await t.pumpAndSettle(); expect(st.stage, Stage.faces);
+    final s2 = demo(Stage.results)..upOk = 6..upMsg = 'הועלו 6 תמונות. הן ממתינות בענן הפרטי שלכם.'; await t.pumpWidget(host(s2, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('העלו שוב'), findsOneWidget); await t.drag(find.byKey(const ValueKey('hero-2024')), const Offset(0, -3000)); await t.pumpAndSettle();
+    await t.tap(find.text('צפו באלבום באפליקציה')); await t.pumpAndSettle(); expect(s2.tab, 1);
+  });
+
+  testWidgets('tapping a pick opens the reason route with a Hero and closes on back', (t) async {
+    phoneView(t); await t.pumpWidget(host(demo(Stage.results), reduce: true)); await t.pumpAndSettle();
+    await t.tap(badge()); await t.pumpAndSettle();
+    expect(find.text('למה נבחרה?'), findsOneWidget); expect(find.text('פירוט הציון'), findsOneWidget); expect(find.byType(Hero), findsWidgets);
+    await t.binding.handlePopRoute(); await t.pumpAndSettle(); expect(find.text('למה נבחרה?'), findsNothing);
+  });
+
+  testWidgets('the reason screen closes on the close button and on the dimmed barrier', (t) async {
+    phoneView(t); await t.pumpWidget(host(demo(Stage.results), reduce: true)); await t.pumpAndSettle();
+    await t.tap(badge()); await t.pumpAndSettle();
+    await t.tap(find.byKey(const ValueKey('why-close'))); await t.pumpAndSettle(); expect(find.text('למה נבחרה?'), findsNothing);
+    await t.tap(badge()); await t.pumpAndSettle(); expect(find.text('למה נבחרה?'), findsOneWidget);
+    await t.tapAt(const Offset(195, 30)); await t.pumpAndSettle(); expect(find.text('למה נבחרה?'), findsNothing);
+  });
+
+  testWidgets('the reason screen keeps every number and text', (t) async {
+    phoneView(t); final st = demo(Stage.results); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(badge()); await t.pumpAndSettle();
+    final p = st.results[2024]!.first;
+    expect(find.text('96'), findsWidgets); expect(find.text(p.r.reason), findsOneWidget);
+    for (final l in ['ציון הסוכן (Gemini)', 'חדות (מכשיר)', 'חשיפה (מכשיר)', 'חיוך (מכשיר)', 'עיניים פקוחות (מכשיר)', 'ייחודיות (מכשיר)']) { expect(find.text(l), findsOneWidget); }
+    expect(find.text('התאמה לאדם'), findsNothing); expect(find.text('${p.s.sharp}'), findsWidgets); expect(find.text('${(p.s.smile * 100).round()}'), findsWidgets);
+    expect(find.textContaining('הציון הסופי = ציון הסוכן'), findsOneWidget);
+    final fills = t.widgetList<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).toList(); expect(fills.length, 6); expect(fills.first.value, closeTo(0.96, 1e-9)); expect(fills.first.color, scoreColor(96));
+  });
+
+  testWidgets('a year with zero picks shows the existing empty text', (t) async {
+    phoneView(t); final st = demo(Stage.results); st.results[2022] = []; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.widgetWithText(Pill, '2022')); await t.pumpAndSettle();
+    expect(find.text('לא נמצאו התאמות בשנה הזו'), findsOneWidget); expect(t.takeException(), isNull);
+  });
+
+  testWidgets('a 120-character caption is ellipsised on the rail', (t) async {
+    const sz = Size(320, 568); phoneView(t, size: sz); final st = demo(Stage.results); final p = st.results[2024]!.first; final c = 'ב' * 120;
+    st.results[2024]![0] = Pick(p.s, RankRow(0, 96, 0, 2, 80, 90, 'חוץ', c, p.r.reason), p.thumb, 96);
+    await t.pumpWidget(host(st, size: sz, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull);
+    final w = t.widget<Text>(find.text(c)); expect(w.maxLines, 1); expect(w.overflow, TextOverflow.ellipsis);
+  });
+
+  testWidgets('Ken Burns runs only in the section on screen', (t) async {
+    phoneView(t); await t.pumpWidget(host(demo(Stage.results))); await t.pump(const Duration(seconds: 1));
+    bool on(int y) => t.widget<KenBurns>(find.byKey(ValueKey('kb-$y'))).active;
+    expect(on(2024), isTrue); expect(t.hasRunningAnimations, isTrue);
+    await t.drag(find.byKey(const ValueKey('hero-2024')), const Offset(0, -700)); await t.pump(const Duration(seconds: 1));
+    expect(on(2023), isTrue); expect(find.byKey(const ValueKey('kb-2024')).evaluate().isEmpty || !on(2024), isTrue);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('heroes load a larger thumbnail on results only and fall back to the pick thumb', (t) async {
+    phoneView(t); const ch = MethodChannel('com.fluttercandies/photo_manager'); final mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger; final sizes = <Object?>[];
+    mm.setMockMethodCallHandler(ch, (c) async { if (c.method != 'getThumb') return null; sizes.add(((c.arguments as Map)['option'] as Map)['width']); return demoPng(9, w: 200, h: 150); }); addTearDown(() => mm.setMockMethodCallHandler(ch, null));
+    final st = demo(Stage.results); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(sizes, isNotEmpty); expect(sizes.every((w) => w == 1080), isTrue);
+    final img = t.widget<Image>(find.descendant(of: find.byKey(const ValueKey('kb-2024')), matching: find.byType(Image)));
+    expect((img.image as MemoryImage).bytes, isNot(same(st.results[2024]!.first.thumb)));
+    mm.setMockMethodCallHandler(ch, (c) async => throw PlatformException(code: 'x'));
+    final s2 = demo(Stage.results); await t.pumpWidget(host(s2, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull);
+    final i2 = t.widget<Image>(find.descendant(of: find.byKey(const ValueKey('kb-2024')), matching: find.byType(Image)));
+    expect((i2.image as MemoryImage).bytes, same(s2.results[2024]!.first.thumb));
   });
 
   testWidgets('loops stop under reduced motion', (t) async {

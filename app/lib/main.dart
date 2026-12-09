@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' show ImageFilter;
 import 'package:app_links/app_links.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
 import 'package:photo_manager/photo_manager.dart';
@@ -264,10 +265,10 @@ class _HomeState extends State<Home> {
           case Stage.results: body = _results(); key = 'res'; break;
         }
         // Stage switch: the incoming stage rises from 6% below, the outgoing one fades while drifting 3% up (400ms). Tab switch: plain cross-fade (350ms).
-        final rm = reduceMotion(c), sk = ValueKey(key), edge = key == 'prog';
+        final rm = reduceMotion(c), sk = ValueKey(key), edge = key == 'prog' || key == 'res';
         final login = st.stage == Stage.login, dark = darkFor(st.stage, st.tab);
         // extendBody: the surface runs under the floating glass nav. Pages stop at the nav's top edge (Scaffold reports the nav as bottom padding), so no control sits under it; the transparent header floats over the top.
-        // Edge-to-edge stages (scan progress) fill the whole screen instead and get the header and nav heights as MediaQuery padding to place their own content.
+        // Edge-to-edge stages (scan progress, results) fill the whole screen instead and get the header and nav heights as MediaQuery padding to place their own content.
         return Scaffold(
           backgroundColor: dark ? kInk : kCream, extendBody: true,
           body: Surface(dark: dark, child: Builder(builder: (c) {
@@ -574,85 +575,200 @@ class _HomeState extends State<Home> {
         Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: BrandButton('דלגו: בלי סינון לפי אדם', ghost: true, onTap: () => st.pickTarget(null))),
       ]);
 
-  Widget _bar(String t, num v, {String? suffix}) => Padding(padding: const EdgeInsets.symmetric(vertical: 5), child: Row(children: [
-        SizedBox(width: 118, child: Text(t, style: tx(13, color: kMut))),
-        Expanded(child: TweenAnimationBuilder<double>(tween: Tween(end: (v / 100).clamp(0.0, 1.0).toDouble()), duration: const Duration(milliseconds: 650), curve: kOut, builder: (_, x, __) => ClipRRect(borderRadius: BorderRadius.circular(8), child: LinearProgressIndicator(value: x, minHeight: 8, color: scoreColor(v), backgroundColor: kInk.withValues(alpha: 0.08))))),
-        SizedBox(width: 44, child: Text(suffix ?? '${v.round()}', textAlign: TextAlign.end, style: tx(13, w: 700))),
+  /// One score row of the reason screen: label, a bar that fills in a 60ms stagger ([i]) in the existing [scoreColor], and the value.
+  Widget _bar(String t, num v, {String? suffix, int i = 0}) => Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: Row(children: [
+        SizedBox(width: 142, child: Text(t, style: tx(13, color: kMut))),
+        Expanded(child: _Fill(v: (v / 100).clamp(0.0, 1.0).toDouble(), color: scoreColor(v), i: i)),
+        SizedBox(width: 44, child: Text(suffix ?? '${v.round()}', textAlign: TextAlign.end, style: dx(15, w: 600, color: kInk))),
       ]));
 
+  /// "למה נבחרה": a transparent route that slides up over a dimmed barrier (not a bottom sheet, so the photo can fly in as a Hero from the rail card).
+  /// Closes on the barrier, the close button and system back. Every number and formula below is unchanged; only the presentation moved.
   void _why(Pick p, int y) {
     final peers = st.analyzed.where((s) => s.year == y && !identical(s, p.s)).toList();
     int minD = 64; for (final o in peers) { final d = Analyzer.hd(o.hash, p.s.hash); if (d < minD) minD = d; }
     final uniq = peers.isEmpty ? 100 : (minD * 100 / 12).clamp(0, 100);
     final s = p.s; final r = p.r;
-    showModalBottomSheet(context: context, isScrollControlled: true, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: SafeArea(child: SingleChildScrollView(padding: const EdgeInsets.fromLTRB(20, 4, 20, 20), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Row(children: [ClipRRect(borderRadius: BorderRadius.circular(18), child: Image.memory(p.thumb, width: 96, height: 96, fit: BoxFit.cover)), const SizedBox(width: 14), Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Row(children: [CountUp(p.score.round(), style: tx(34, w: 800, color: scoreColor(p.score))), Text(' / 100', style: tx(14, color: kMut))]), Text(r.caption, style: tx(15, w: 600)), Text('שנה $y${r.scene.isNotEmpty ? ' · ${r.scene}' : ''}', style: tx(12.5, color: kMut))]))]),
-      const SizedBox(height: 16),
-      Text('למה נבחרה?', style: tx(16, w: 800)),
-      const SizedBox(height: 4),
-      Text(r.reason.isNotEmpty ? r.reason : 'הסוכן לא החזיר נימוק לתמונה הזו.', style: tx(14.5, h: 1.5)),
-      const SizedBox(height: 16),
-      Text('פירוט הציון', style: tx(16, w: 800)),
-      const SizedBox(height: 4),
-      _bar('ציון הסוכן (Gemini)', r.score),
-      if (st.target != null) _bar('התאמה לאדם', r.match),
-      _bar('חדות (מכשיר)', s.sharp),
-      _bar('חשיפה (מכשיר)', s.expo),
-      _bar('חיוך (מכשיר)', s.smile * 100),
-      _bar('עיניים פקוחות (מכשיר)', s.eyes * 100),
-      _bar('ייחודיות (מכשיר)', uniq),
-      const SizedBox(height: 6),
-      Text('פנים שזוהו: ${s.faces} (מכשיר), ${r.faces} (סוכן). חיוך לפי הסוכן: ${r.smile}, עיניים: ${r.eyes}', style: tx(12.5, color: kMut)),
-      const SizedBox(height: 4),
-      Text('הציון הסופי = ${st.target != null ? '50% ציון הסוכן + 50% התאמה לאדם' : 'ציון הסוכן'}. הנתונים מהמכשיר נשלחו לסינון המועמדות בלבד.', style: tx(12.5, color: kMut)),
-    ])))));
+    final d = reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 420);
+    Navigator.of(context).push(PageRouteBuilder<void>(opaque: false, barrierDismissible: true, barrierColor: kInk.withValues(alpha: 0.55), barrierLabel: 'סגור', transitionDuration: d, reverseTransitionDuration: d,
+      transitionsBuilder: (_, a, __, ch) => SlideTransition(position: Tween(begin: const Offset(0, 1), end: Offset.zero).animate(CurvedAnimation(parent: a, curve: kOut, reverseCurve: kOut.flipped)), child: ch),
+      pageBuilder: (c, _, __) {
+        final sz = MediaQuery.sizeOf(c), bot = MediaQuery.paddingOf(c).bottom;
+        return Directionality(textDirection: TextDirection.rtl, child: Align(alignment: Alignment.bottomCenter, child: SizedBox(width: sz.width, height: sz.height * 0.88, child: ClipRRect(borderRadius: const BorderRadius.vertical(top: Radius.circular(28)), child: Material(type: MaterialType.transparency, child: Surface(dark: false, child: Stack(children: [
+          SingleChildScrollView(padding: EdgeInsets.fromLTRB(20, 58, 20, 24 + bot), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SizedBox(height: (sz.height * 0.36).clamp(180.0, 340.0), child: Hero(tag: p, child: ClipRRect(borderRadius: BorderRadius.circular(24), child: Image.memory(_heroes[p] ?? p.thumb, fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, __, ___) => Image.memory(p.thumb, fit: BoxFit.cover))))),
+            const SizedBox(height: 18),
+            Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+              Directionality(textDirection: TextDirection.ltr, child: Row(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [CountUp(p.score.round(), style: dx(44, color: kInk, h: 1)), Text(' / 100', style: tx(14, color: kMut))])),
+              const SizedBox(width: 14),
+              Expanded(child: Padding(padding: const EdgeInsets.only(bottom: 3), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(r.caption, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(16, w: 700, h: 1.25)), Text('שנה $y${r.scene.isNotEmpty ? ' · ${r.scene}' : ''}', style: tx(12.5, color: kMut))]))),
+            ]),
+            const SizedBox(height: 22),
+            Text('למה נבחרה?', style: dx(20, color: kInk)),
+            const SizedBox(height: 6),
+            Text(r.reason.isNotEmpty ? r.reason : 'הסוכן לא החזיר נימוק לתמונה הזו.', style: tx(15, h: 1.55)),
+            const SizedBox(height: 22),
+            Text('פירוט הציון', style: dx(20, color: kInk)),
+            const SizedBox(height: 6),
+            Container(padding: const EdgeInsets.fromLTRB(16, 8, 16, 8), decoration: BoxDecoration(color: kPaper, borderRadius: BorderRadius.circular(22)), child: Column(children: [
+              _bar('ציון הסוכן (Gemini)', r.score, i: 0),
+              if (st.target != null) _bar('התאמה לאדם', r.match, i: 1),
+              _bar('חדות (מכשיר)', s.sharp, i: 2),
+              _bar('חשיפה (מכשיר)', s.expo, i: 3),
+              _bar('חיוך (מכשיר)', s.smile * 100, i: 4),
+              _bar('עיניים פקוחות (מכשיר)', s.eyes * 100, i: 5),
+              _bar('ייחודיות (מכשיר)', uniq, i: 6),
+            ])),
+            const SizedBox(height: 12),
+            Text('פנים שזוהו: ${s.faces} (מכשיר), ${r.faces} (סוכן). חיוך לפי הסוכן: ${r.smile}, עיניים: ${r.eyes}', style: tx(12.5, color: kMut, h: 1.45)),
+            const SizedBox(height: 4),
+            Text('הציון הסופי = ${st.target != null ? '50% ציון הסוכן + 50% התאמה לאדם' : 'ציון הסוכן'}. הנתונים מהמכשיר נשלחו לסינון המועמדות בלבד.', style: tx(12.5, color: kMut, h: 1.45)),
+          ])),
+          // Grab bar and close button on a cream band, so the photo scrolls under them.
+          Positioned(top: 0, left: 0, right: 0, height: 50, child: ColoredBox(color: kCream, child: Stack(children: [
+            Align(alignment: const Alignment(0, -0.5), child: Container(width: 40, height: 4, decoration: BoxDecoration(color: kInk.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(9)))),
+            PositionedDirectional(end: 10, top: 6, child: Semantics(button: true, label: 'סגור', excludeSemantics: true, child: Pressable(key: const ValueKey('why-close'), onTap: () => Navigator.of(c).maybePop(), child: Container(width: 40, height: 40, alignment: Alignment.center, decoration: BoxDecoration(color: kInk.withValues(alpha: 0.07), shape: BoxShape.circle), child: const Icon(Icons.close_rounded, size: 22, color: kInk))))),
+          ]))),
+        ])))))));
+      }));
   }
 
+  /// Pick -> larger thumbnail (about 1080px) for each year's hero. Display only, never written to AppState; null means "tried and failed" and the hero keeps Pick.thumb.
+  final Map<Pick, Uint8List?> _heroes = {}; bool _heroesBusy = false;
+  Future<void> _loadHeroes() async {
+    if (_heroesBusy) return; _heroesBusy = true;
+    try {
+      for (final y in st.results.keys.toList()..sort((a, b) => b.compareTo(a))) {
+        // Only while the results screen is up, only the first pick of each year, newest year first.
+        if (st.stage != Stage.results) break;
+        final l = st.results[y]; if (l == null || l.isEmpty || _heroes.containsKey(l.first)) continue;
+        final p = l.first; Uint8List? b;
+        try { b = await Analyzer.thumb(p.s.a, 1080); } catch (_) { b = null; }
+        if (!mounted) return; setState(() => _heroes[p] = b);
+      }
+    } finally { _heroesBusy = false; }
+  }
+
+  static const double _kRail = 166, _kOver = 48, _kGap = 30;
+
+  /// Results feed, edge to edge on ink. One vertical scroll: the person row, then per year a section (hero photo of the first pick at 55% of the screen in Ken Burns under a scrim, giant year, "N רגעים",
+  /// then a rail of the picks that overlaps the bottom of the photo), then the upload card. Pinned: glass year chips under the header, the upload and restart buttons above the nav.
   Widget _results() {
     final allYs = st.results.keys.toList()..sort((a, b) => b.compareTo(a));
     final ys = st.fYear == null ? allYs : allYs.where((y) => y == st.fYear).toList();
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      _title('הנבחרות שלכם'),
-      const SizedBox(height: 10),
-      if (st.msg.isNotEmpty) Text(st.msg, style: tx(13.5, color: kBad)),
-      SizedBox(height: 40, child: ListView(scrollDirection: Axis.horizontal, children: [
-        Padding(padding: const EdgeInsetsDirectional.only(end: 8), child: Pill('כל השנים', selected: st.fYear == null, onTap: () { st.fYear = null; st.notifyListeners(); })),
-        for (final y in allYs) Padding(padding: const EdgeInsetsDirectional.only(end: 8), child: Pill('$y', selected: st.fYear == y, onTap: () { st.fYear = y; st.notifyListeners(); })),
-      ])),
-      Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: Row(children: [
-        if (st.target != null) Padding(padding: const EdgeInsetsDirectional.only(end: 8), child: ClipOval(child: Image.memory(st.target!, width: 32, height: 32, fit: BoxFit.cover))),
-        Expanded(child: Text(st.target != null ? 'מסוננות לפי האדם שסימנתם' : 'ללא סינון לפי אדם', style: tx(13, color: kMut))),
-        if (st.faceOptions.isNotEmpty) TextButton(onPressed: () { st.stage = Stage.faces; st.notifyListeners(); }, child: Text(st.target != null ? 'החליפו אדם' : 'סמנו אדם', style: tx(13, w: 700))),
-        if (st.target != null) TextButton(onPressed: () => st.pickTarget(null), child: Text('הסירו', style: tx(13, w: 700))),
-      ])),
-      Expanded(child: ListView(children: [
-        for (final y in ys) Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Padding(padding: const EdgeInsets.fromLTRB(0, 10, 0, 8), child: Text('$y', style: tx(24, w: 800))),
-          if (st.results[y]!.isEmpty) Text('לא נמצאו התאמות בשנה הזו', style: tx(14, color: kMut)),
-          SizedBox(height: 232, child: ListView(scrollDirection: Axis.horizontal, children: [for (int i = 0; i < st.results[y]!.length; i++) _pickCard(st.results[y]![i], y, i)])),
-        ]),
-      ])),
-      if (st.upOk > 0) Padding(padding: const EdgeInsets.only(bottom: 8), child: Panel(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        Row(children: [const Icon(Icons.check_circle_rounded, size: 20, color: kOk), const SizedBox(width: 8), Expanded(child: Text(st.upMsg, style: tx(15, w: 700)))]),
-        const SizedBox(height: 6),
-        Text('התמונות המקוריות נשמרות בענן פרטי של Google (Cloud Storage) תחת החשבון שלכם. רק אתם רואים אותן, והן נמחקות אוטומטית אחרי 14 יום.', style: tx(13, color: kMut, h: 1.45)),
-        const SizedBox(height: 10),
-        BrandButton('צפו באלבום באפליקציה', icon: Icons.photo_library_rounded, onTap: () => st.setTab(1)),
-      ]))) else if (st.upMsg.isNotEmpty) Text(st.upMsg, style: tx(13, color: kMut)),
-      Padding(padding: const EdgeInsets.only(bottom: 6), child: Row(children: [Expanded(flex: 3, child: BrandButton(st.upOk > 0 ? 'העלו שוב' : 'העלו את הנבחרות', icon: Icons.cloud_upload_rounded, onTap: st.busy ? null : st.uploadPicks)), const SizedBox(width: 8), Expanded(flex: 2, child: BrandButton('מחדש', ghost: true, onTap: st.restart))])),
-    ]);
+    final firsts = {for (final y in allYs) if (st.results[y]!.isNotEmpty) st.results[y]!.first};
+    _heroes.removeWhere((k, _) => !firsts.contains(k));
+    if (!_heroesBusy && st.stage == Stage.results && firsts.any((p) => !_heroes.containsKey(p))) WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) _loadHeroes(); });
+    return Builder(builder: (c) {
+      final ins = MediaQuery.paddingOf(c), top = ins.top + 50, heroH = (MediaQuery.sizeOf(c).height * 0.55).roundToDouble(), up = st.upOk == 0 && st.upMsg.isNotEmpty;
+      final hs = [for (int i = 0; i < ys.length; i++) (i == 0 ? top : 0.0) + (st.results[ys[i]]!.isEmpty ? 190.0 : heroH - _kOver + _kRail + _kGap)];
+      final head = Padding(padding: EdgeInsets.fromLTRB(16, top, 16, 0), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        _personRow(),
+        if (st.msg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Container(padding: const EdgeInsets.fromLTRB(14, 10, 14, 10), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [const Icon(Icons.error_outline_rounded, size: 18, color: kBad), const SizedBox(width: 8), Expanded(child: Text(st.msg, style: tx(13.5, w: 600, color: kPaper)))]))),
+      ]));
+      Widget fade(List<double> a, List<double> at) => IgnorePointer(child: DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [for (final v in a) kInk.withValues(alpha: v)], stops: at))));
+      return _Feed(key: ValueKey('feed-${st.fYear}'), heights: hs, builder: (act, px) => Stack(children: [
+        Positioned.fill(child: ListView(padding: EdgeInsets.only(bottom: ins.bottom + (up ? 118 : 84)), children: [
+          Stack(children: [if (ys.isNotEmpty) _section(ys[0], 0, hs[0], heroH, top, act), head]),
+          for (int i = 1; i < ys.length; i++) _section(ys[i], i, hs[i], heroH, 0, act),
+          if (st.upOk > 0) Padding(padding: const EdgeInsets.fromLTRB(16, 6, 16, 0), child: Reveal(child: Panel(padding: const EdgeInsets.all(18), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [Container(width: 26, height: 26, decoration: const BoxDecoration(color: kSun, shape: BoxShape.circle), child: const Icon(Icons.check_rounded, size: 17, color: kInk)), const SizedBox(width: 10), Expanded(child: Padding(padding: const EdgeInsets.only(top: 2), child: Text(st.upMsg, style: tx(15, w: 700, color: kPaper))))]),
+            const SizedBox(height: 8),
+            Text('התמונות המקוריות נשמרות בענן פרטי של Google (Cloud Storage) תחת החשבון שלכם. רק אתם רואים אותן, והן נמחקות אוטומטית אחרי 14 יום.', style: tx(13, color: kPaper.withValues(alpha: 0.66), h: 1.45)),
+            const SizedBox(height: 14),
+            BrandButton('צפו באלבום באפליקציה', icon: Icons.photo_library_rounded, ghost: true, onTap: () => st.setTab(1)),
+          ])))),
+        ])),
+        // Pinned: a short scrim under the header and chips (it deepens once the feed scrolls, so rails passing under the chips stay quiet), the year chips, a scrim under the actions, the upload line, the actions.
+        Positioned(top: 0, left: 0, right: 0, height: top + 36, child: ValueListenableBuilder<double>(valueListenable: px, builder: (_, v, __) { final k = (v / 240).clamp(0.0, 1.0); return fade([0.62 + 0.3 * k, 0.45 + 0.43 * k, 0], const [0, 0.62, 1]); })),
+        Positioned(top: ins.top + 2, left: 0, right: 0, height: 40, child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
+          Padding(padding: const EdgeInsetsDirectional.only(end: 8), child: Pill('כל השנים', glass: true, selected: st.fYear == null, onTap: () { st.fYear = null; st.notifyListeners(); })),
+          for (final y in allYs) Padding(padding: const EdgeInsetsDirectional.only(end: 8), child: Pill('$y', glass: true, selected: st.fYear == y, onTap: () { st.fYear = y; st.notifyListeners(); })),
+        ])),
+        Positioned(bottom: 0, left: 0, right: 0, height: ins.bottom + (up ? 150 : 112), child: fade(const [0, 0.92, 0.96], const [0, 0.4, 1])),
+        if (up) Positioned(left: 20, right: 20, bottom: ins.bottom + 70, child: Text(st.upMsg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.82)))),
+        Positioned(left: 16, right: 16, bottom: ins.bottom + 8, child: Row(children: [Expanded(child: BrandButton(st.upOk > 0 ? 'העלו שוב' : 'העלו את הנבחרות', icon: Icons.cloud_upload_rounded, onTap: st.busy ? null : st.uploadPicks)), const SizedBox(width: 8), BrandButton('מחדש', ghost: true, onTap: st.restart)])),
+      ]));
+    });
   }
 
-  Widget _pickCard(Pick p, int y, int i) => Reveal(i: i, dy: 0.04, child: Padding(padding: const EdgeInsetsDirectional.only(end: 12), child: SizedBox(width: 168, child: Pressable(onTap: () => _why(p, y), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Expanded(child: Container(decoration: BoxDecoration(borderRadius: BorderRadius.circular(22), boxShadow: [BoxShadow(color: kInk.withOpacity(0.16), blurRadius: 20, offset: const Offset(0, 10))]), child: ClipRRect(borderRadius: BorderRadius.circular(22), child: Stack(fit: StackFit.expand, children: [
-          Image.memory(p.thumb, fit: BoxFit.cover),
-          if (p.obj != null) Positioned(top: 8, right: 8, child: Container(padding: const EdgeInsets.all(4), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.6), shape: BoxShape.circle), child: const Icon(Icons.cloud_done_rounded, size: 14, color: kPaper))),
-          Positioned(bottom: 8, left: 8, child: ScoreBadge(p.score)),
-        ])))),
+  /// Person filter on a frosted strip over the first photo: who the picks are filtered by, and the existing change/remove actions.
+  Widget _personRow() => ClipRRect(borderRadius: BorderRadius.circular(20), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: Container(
+      constraints: const BoxConstraints(minHeight: 46), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.32), border: Border.all(color: kPaper.withValues(alpha: 0.14)), borderRadius: BorderRadius.circular(20)),
+      child: Row(children: [
+        if (st.target != null) Padding(padding: const EdgeInsetsDirectional.only(end: 10), child: Container(padding: const EdgeInsets.all(2), decoration: const BoxDecoration(color: kSun, shape: BoxShape.circle), child: ClipOval(child: Image.memory(st.target!, width: 30, height: 30, fit: BoxFit.cover)))),
+        Expanded(child: Text(st.target != null ? 'מסוננות לפי האדם שסימנתם' : 'ללא סינון לפי אדם', maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.86)))),
+        if (st.faceOptions.isNotEmpty) TextButton(onPressed: () { st.stage = Stage.faces; st.notifyListeners(); }, style: TextButton.styleFrom(foregroundColor: kSun), child: Text(st.target != null ? 'החליפו אדם' : 'סמנו אדם', style: tx(13, w: 700))),
+        if (st.target != null) TextButton(onPressed: () => st.pickTarget(null), style: TextButton.styleFrom(foregroundColor: kSun), child: Text('הסירו', style: tx(13, w: 700))),
+      ]))));
+
+  /// One year of the feed, [h] tall. [lead] is extra photo height above the hero (the first section runs up under the header, chips and person row). Ken Burns runs only while [act] points at this section.
+  Widget _section(int y, int si, double h, double heroH, double lead, ValueListenable<int> act) {
+    final ps = st.results[y]!; final mut = kPaper.withValues(alpha: 0.62);
+    if (ps.isEmpty) return SizedBox(height: h, child: Padding(padding: const EdgeInsets.fromLTRB(20, 0, 20, 30), child: Align(alignment: AlignmentDirectional.bottomStart, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Rise('$y', style: dx(72, color: kPaper.withValues(alpha: 0.38), h: 1)),
+      const SizedBox(height: 8),
+      Text('לא נמצאו התאמות בשנה הזו', style: tx(14.5, color: mut)),
+    ]))));
+    final p = ps.first;
+    return SizedBox(height: h, child: Stack(children: [
+      Positioned(top: 0, left: 0, right: 0, height: lead + heroH, child: GestureDetector(onTap: () => _why(p, y), child: Stack(key: ValueKey('hero-$y'), fit: StackFit.expand, children: [
+        ColoredBox(color: kInk, child: ValueListenableBuilder<int>(valueListenable: act, child: Image.memory(_heroes[p] ?? p.thumb, fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, __, ___) => Image.memory(p.thumb, fit: BoxFit.cover)),
+            builder: (_, a, ch) => KenBurns(key: ValueKey('kb-$y'), active: a == si, child: ch!))),
+        const Scrim(from: 0.36),
+      ]))),
+      PositionedDirectional(start: 20, end: 20, bottom: _kRail + _kGap + 14, child: IgnorePointer(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (si == 0) Padding(padding: const EdgeInsets.only(bottom: 8), child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10), child: Container(padding: const EdgeInsets.fromLTRB(11, 6, 11, 6), color: kPaper.withValues(alpha: 0.18), child: Text('הנבחרות שלכם', style: tx(12, w: 600, color: kPaper, h: 1)))))),
+        Rise('$y', style: dx(92, color: kPaper, h: 1)),
+        const SizedBox(height: 2),
+        Row(children: [
+          Text(ps.length == 1 ? 'רגע אחד' : '${ps.length} רגעים', style: tx(15, w: 600, color: kPaper.withValues(alpha: 0.92))),
+          if (si == 0) ...[Padding(padding: const EdgeInsets.symmetric(horizontal: 8), child: Container(width: 4, height: 4, decoration: BoxDecoration(color: kSun, shape: BoxShape.circle))), Flexible(child: Text('לחצו לפירוט הציון', maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(13, color: mut)))],
+        ]),
+      ]))),
+      Positioned(top: lead + heroH - _kOver, left: 0, right: 0, height: _kRail, child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 20), clipBehavior: Clip.none, children: [for (int i = 0; i < ps.length; i++) _pickCard(ps[i], y, i)])),
+    ]));
+  }
+
+  /// Rail card 108x138, radius 20: score pill, cloud mark once uploaded, the year's top pick outlined in sun; caption on one line below. The photo is the Hero into "למה נבחרה".
+  Widget _pickCard(Pick p, int y, int i) => Reveal(i: i, dy: 0.04, child: Padding(padding: const EdgeInsetsDirectional.only(end: 10), child: SizedBox(width: 108, child: Pressable(onTap: () => _why(p, y), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Container(width: 108, height: 138, decoration: BoxDecoration(borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: kInk.withValues(alpha: 0.85), blurRadius: 26, spreadRadius: -12, offset: const Offset(0, 14))]), child: Stack(fit: StackFit.expand, children: [
+          Hero(tag: p, child: ClipRRect(borderRadius: BorderRadius.circular(20), child: Image.memory(p.thumb, fit: BoxFit.cover, gaplessPlayback: true))),
+          if (i == 0) IgnorePointer(child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(20), border: Border.all(color: kSun, width: 3)))),
+          if (p.obj != null) PositionedDirectional(top: 7, end: 7, child: Container(padding: const EdgeInsets.all(4), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.6), shape: BoxShape.circle), child: const Icon(Icons.cloud_done_rounded, size: 14, color: kPaper))),
+          PositionedDirectional(bottom: 7, start: 7, child: ScoreBadge(p.score)),
+        ])),
         const SizedBox(height: 8),
-        Text(p.r.caption, maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(13.5, w: 600)),
-        Text('לחצו לפירוט הציון', style: tx(11.5, color: kMut)),
+        Text(p.r.caption, maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(12.5, w: 600, color: kPaper.withValues(alpha: 0.86))),
       ])))));
+}
+
+/// Scroll of the results feed: maps the offset to the section that sits at 40% of the viewport ([heights] are the sections' fixed heights) and hands it to [builder], so only that section's Ken Burns runs; [px] is the raw offset.
+/// A new feed (another year filter) gets a new state, which starts at the first section.
+class _Feed extends StatefulWidget { final List<double> heights; final Widget Function(ValueListenable<int> act, ValueListenable<double> px) builder; const _Feed({super.key, required this.heights, required this.builder}); @override State<_Feed> createState() => _FeedState(); }
+class _FeedState extends State<_Feed> {
+  final ValueNotifier<int> act = ValueNotifier(0); final ValueNotifier<double> px = ValueNotifier(0);
+  @override void dispose() { act.dispose(); px.dispose(); super.dispose(); }
+  bool _on(ScrollNotification n) {
+    if (n.depth != 0 || n.metrics.axis != Axis.vertical) return false;
+    final f = n.metrics.pixels + n.metrics.viewportDimension * 0.4; double acc = 0; int a = 0;
+    for (int i = 0; i < widget.heights.length; i++) { a = i; acc += widget.heights[i]; if (f < acc) break; }
+    act.value = a; px.value = n.metrics.pixels; return false;
+  }
+  @override
+  Widget build(BuildContext context) => NotificationListener<ScrollNotification>(onNotification: _on, child: widget.builder(act, px));
+}
+
+/// Score bar of the reason screen: fills from empty to [v] (0-1) over 650ms with [kOut], starting 250ms + 60ms x [i] after it appears. Full at once under reduced motion.
+class _Fill extends StatefulWidget { final double v; final Color color; final int i; const _Fill({required this.v, required this.color, required this.i}); @override State<_Fill> createState() => _FillState(); }
+class _FillState extends State<_Fill> with SingleTickerProviderStateMixin {
+  late final int d = 250 + 60 * widget.i; late final AnimationController c = AnimationController(vsync: this, duration: Duration(milliseconds: 650 + d));
+  late final Animation<double> a = CurvedAnimation(parent: c, curve: Interval(d / (650 + d), 1, curve: kOut)); bool started = false;
+  @override void didChangeDependencies() { super.didChangeDependencies(); if (reduceMotion(context)) { c.value = 1; started = true; } else if (!started) { started = true; c.forward(); } }
+  @override void dispose() { c.dispose(); super.dispose(); }
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(animation: a, builder: (_, __) => ClipRRect(borderRadius: BorderRadius.circular(8), child: LinearProgressIndicator(value: widget.v * a.value, minHeight: 8, color: widget.color, backgroundColor: kInk.withValues(alpha: 0.08))));
 }
 
 /// Slow vertical float of ±6px, back and forth (6-8s per leg, phase staggered by [i]). Holds still at rest position under reduced motion.
