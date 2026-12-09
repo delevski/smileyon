@@ -80,10 +80,81 @@ void main() {
     await t.pumpAndSettle(); expect(find.text('בחרו שנים'), findsNothing); expect(t.takeException(), isNull);
   });
 
-  testWidgets('login keeps both actions', (t) async {
+  testWidgets('first screen: start without Google, or sign in to an existing account', (t) async {
     phoneView(t); final st = demo(Stage.login); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
-    await t.tap(find.text('התחברות עם Google')); expect(st.calls, contains('login'));
-    await t.tap(find.text('המשך בלי התחברות (ללא העלאה)')); expect(st.calls, contains('skipLogin'));
+    expect(find.textContaining('המשך בלי התחברות'), findsNothing);
+    await t.tap(find.text('בואו נתחיל')); expect(st.calls, ['start']);
+    await t.tap(find.text('כבר יש לי חשבון, התחברות עם Google')); expect(st.calls, ['start', 'login']);
+  });
+
+  // ---- Google sign-in only when it is needed.
+  testWidgets('upload without a token opens the sign-in sheet; its button signs in for the upload and closes it', (t) async {
+    phoneView(t); final st = demo(Stage.results)..token = null; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.text('העלו את הנבחרות')); await t.pumpAndSettle();
+    expect(find.text('כדי לשמור את הנבחרות בענן הפרטי שלכם צריך להתחבר עם Google'), findsOneWidget); expect(st.calls, isNot(contains('uploadPicks')));
+    await t.tap(find.widgetWithText(BrandButton, 'התחברות עם Google')); await t.pumpAndSettle();
+    expect(st.calls, ['loginForUpload']); expect(find.text('כדי לשמור את הנבחרות בענן הפרטי שלכם צריך להתחבר עם Google'), findsNothing);
+  });
+
+  testWidgets('upload with a token uploads and shows no sheet', (t) async {
+    phoneView(t); final st = demo(Stage.results); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.text('העלו את הנבחרות')); await t.pumpAndSettle();
+    expect(st.calls, ['uploadPicks']); expect(find.text('כדי לשמור את הנבחרות בענן הפרטי שלכם צריך להתחבר עם Google'), findsNothing);
+  });
+
+  testWidgets('album, book and cart signed out: empty art, the existing text and a sign-in button; the album asks no server', (t) async {
+    phoneView(t);
+    for (final (tab, txt) in const [(1, 'עוד אין תמונות'), (2, 'הספר ריק'), (3, 'העגלה ריקה')]) {
+      final st = demo(Stage.results, tab: tab)..token = null; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+      expect(find.byType(EmptyArt), findsOneWidget, reason: 'tab $tab'); expect(find.text(txt), findsOneWidget, reason: 'tab $tab');
+      await t.tap(find.widgetWithText(BrandButton, 'התחברות עם Google')); expect(st.calls, ['login'], reason: 'tab $tab');
+    }
+    final st = demo(Stage.results)..token = null..album = []; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.text('אלבום')); await t.pumpAndSettle(); expect(st.tab, 1); expect(st.calls, isNot(contains('loadAlbum')));
+    st.token = 'demo-token'; await t.tap(find.text('ספר')); await t.pumpAndSettle(); expect(st.calls, contains('loadAlbum'));
+  });
+
+  for (final scale in const [1.0, 1.3]) {
+    testWidgets('signed out: the sheet and the three tabs do not overflow at 320x568 x$scale', (t) async {
+      const sz = Size(320, 568); phoneView(t, size: sz);
+      for (final tab in [1, 2, 3]) { await t.pumpWidget(host(demo(Stage.results, tab: tab)..token = null, size: sz, textScale: scale, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: 'tab $tab'); }
+      await t.pumpWidget(host(demo(Stage.results)..token = null, size: sz, textScale: scale, reduce: true)); await t.pumpAndSettle();
+      await t.tap(find.text('העלו את הנבחרות')); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: 'sheet');
+      expect(find.widgetWithText(BrandButton, 'התחברות עם Google'), findsOneWidget);
+    });
+  }
+
+  // Real AppState (not DemoState) with plugin-free overrides: sign-in return, pending upload and logout.
+  testWidgets('returning from sign-in keeps the results, stage and tab; a pending upload goes on', (t) async {
+    SharedPreferences.setMockInitialValues({'upPending': true});
+    final st = _Signin(); final d = demo(Stage.results); st..stage = Stage.results..tab = 2..all = d.all; st.results.addAll(d.results);
+    await st.onLink(Uri.parse('smileyon://auth?t=demo-token'));
+    final sp = await SharedPreferences.getInstance();
+    expect(st.token, 'demo-token'); expect(st.welcomed, isTrue); expect(sp.getString('token'), 'demo-token'); expect(sp.getBool('welcomed'), isTrue); expect(sp.getBool('upPending'), isNull);
+    expect(st.stage, Stage.results); expect(st.tab, 2); expect(st.results.length, 2); expect(st.calls, ['loadAlbum', 'uploadPicks']);
+  });
+
+  testWidgets('returning from sign-in on the first screen goes to the years and loads the gallery once; no upload without a pending flag', (t) async {
+    SharedPreferences.setMockInitialValues({});
+    final st = _Signin(); await st.onLink(Uri.parse('smileyon://auth?t=demo-token'));
+    expect(st.stage, Stage.years); expect(st.calls, ['loadYears']);
+    st.all = demo(Stage.years).all; await st.onLink(Uri.parse('smileyon://auth?t=demo-token')); expect(st.calls, ['loadYears'], reason: 'the gallery is loaded: no second load');
+    await st.onLink(Uri.parse('other://auth?t=x')); expect(st.token, 'demo-token');
+  });
+
+  testWidgets('logout keeps the stage and the results, drops the account data', (t) async {
+    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'welcomed': true});
+    final st = _Signin(); final d = demo(Stage.results); st..stage = Stage.results..token = 'demo-token'..album = d.album..upMsg = 'הועלו 6 תמונות (הדגמה)'..upOk = 6; st.imgs.addAll(d.imgs); st.cart.addAll(d.cart); st.results.addAll(d.results);
+    await st.logout(); final sp = await SharedPreferences.getInstance();
+    expect(st.token, isNull); expect(sp.getString('token'), isNull); expect(sp.getBool('welcomed'), isTrue);
+    expect(st.stage, Stage.results); expect(st.results.length, 2); expect([st.album, st.imgs, st.cart], [isEmpty, isEmpty, isEmpty]); expect(st.upMsg, ''); expect(st.upOk, 0);
+  });
+
+  testWidgets('start remembers the first screen and goes on like before; loginForUpload marks the upload pending first', (t) async {
+    SharedPreferences.setMockInitialValues({});
+    final st = _Signin(); await st.start(); final sp = await SharedPreferences.getInstance();
+    expect(st.welcomed, isTrue); expect(sp.getBool('welcomed'), isTrue); expect(st.stage, Stage.years); expect(st.calls, ['loadYears']);
+    await st.loginForUpload(); expect(sp.getBool('upPending'), isTrue); expect(st.calls, ['loadYears', 'login']);
   });
 
   testWidgets('login collage is painted, drifts, and holds still under reduced motion', (t) async {
@@ -512,4 +583,13 @@ void main() {
     }
     expect(n, greaterThan(40)); expect(bad, isEmpty);
   });
+}
+
+/// The real AppState sign-in logic (SharedPreferences mocked); only gallery, upload and browser calls are recorded instead of run.
+class _Signin extends AppState {
+  final List<String> calls = [];
+  @override Future<void> loadYears() async => calls.add('loadYears');
+  @override Future<void> uploadPicks() async => calls.add('uploadPicks');
+  @override Future<void> login() async => calls.add('login');
+  @override Future<void> loadAlbum() async => calls.add('loadAlbum');
 }

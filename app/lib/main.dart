@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' show ImageFilter;
 import 'package:app_links/app_links.dart';
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
@@ -68,7 +68,7 @@ Future<Map<int, List<Pick>>> restorePicks(LastRun last, Map<String, Shot> byId, 
 }
 
 class AppState extends ChangeNotifier {
-  Stage stage = Stage.login; String? token; String msg = ''; double prog = 0;
+  Stage stage = Stage.login; String? token; bool welcomed = false; String msg = ''; double prog = 0; // welcomed: the first screen was passed once (SharedPreferences 'welcomed')
   List<Shot> all = []; Map<int, int> yearCounts = {}; final Set<int> chosenYears = {};
   List<Shot> analyzed = []; List<Shot> faceOptions = []; Uint8List? target; String? targetId; // targetId = asset id of the photo the marked face came from (the person key)
   ScanCache? cache; final Set<String> _done = {}; // cache is null in widget tests; _done = ids with analysis data (from the cache or this session)
@@ -76,19 +76,37 @@ class AppState extends ChangeNotifier {
   final Map<int, List<Pick>> results = {}; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; bool usePerson = true; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool albumBusy = false; String albumMsg = '';
 
   Future<void> init() async {
-    final sp = await SharedPreferences.getInstance(); token = sp.getString('token'); picksPerYear = sp.getInt('picksPerYear') ?? 10; await book.load();
+    final sp = await SharedPreferences.getInstance(); token = sp.getString('token'); welcomed = token != null || (sp.getBool('welcomed') ?? false); picksPerYear = sp.getInt('picksPerYear') ?? 10; await book.load();
     try { cache = ScanCache('${(await getApplicationDocumentsDirectory()).path}/scan_cache.json'); await cache!.load(); } catch (_) { cache = null; }
     final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first);
     links.uriLinkStream.listen(_onLink);
-    if (token != null) { stage = Stage.years; await loadYears(); }
+    // the first screen only on a first open without an account; a stored token counts as welcomed. The process may have died while the browser was open: a pending upload of restored picks goes on.
+    if (stage == Stage.login && welcomed) { stage = Stage.years; await loadYears(); await _resumeUpload(); }
     notifyListeners();
   }
+  /// Return from Google sign-in: stores the token and stays on the same stage and tab (the first screen goes on to the years). The gallery loads only if it is not loaded yet; a pending upload goes on.
   Future<void> _onLink(Uri u) async {
-    if (u.scheme == 'smileyon' && u.host == 'auth') { final t = u.queryParameters['t']; if (t != null && t.isNotEmpty) { token = t; (await SharedPreferences.getInstance()).setString('token', t); stage = Stage.years; await loadYears(); notifyListeners(); } }
+    if (u.scheme != 'smileyon' || u.host != 'auth') return; final t = u.queryParameters['t']; if (t == null || t.isEmpty) return;
+    token = t; welcomed = true; final sp = await SharedPreferences.getInstance(); await sp.setString('token', t); await sp.setBool('welcomed', true);
+    if (stage == Stage.login) stage = Stage.years; notifyListeners();
+    if (tab >= 1 && album.isEmpty && !albumBusy) loadAlbum(); // signed in from the album, book or cart: that tab now shows the account's photos
+    if (all.isEmpty) await loadYears();
+    await _resumeUpload(); notifyListeners();
+  }
+  @visibleForTesting Future<void> onLink(Uri u) => _onLink(u);
+  /// With a token and the 'upPending' flag: clears the flag and uploads the picks on screen (if any).
+  Future<void> _resumeUpload() async {
+    final sp = await SharedPreferences.getInstance(); if (token == null || !(sp.getBool('upPending') ?? false)) return;
+    await sp.remove('upPending'); if (results.values.any((l) => l.isNotEmpty)) await uploadPicks();
   }
   Future<void> login() async { await launchUrl(Uri.parse('$kBase/auth/app'), mode: LaunchMode.externalApplication); }
+  /// Upload without an account: remembers the upload before the browser opens (Android may kill the app meanwhile), then signs in.
+  Future<void> loginForUpload() async { await (await SharedPreferences.getInstance()).setBool('upPending', true); await login(); }
+  /// First screen primary action: never show it again, then on without Google.
+  Future<void> start() async { welcomed = true; await (await SharedPreferences.getInstance()).setBool('welcomed', true); await skipLogin(); }
   Future<void> skipLogin() async { stage = Stage.years; await loadYears(); notifyListeners(); }
-  Future<void> logout() async { (await SharedPreferences.getInstance()).remove('token'); token = null; stage = Stage.login; notifyListeners(); }
+  /// Drops the account and what came from the server; the stage, the picks and the on-device cache stay.
+  Future<void> logout() async { await (await SharedPreferences.getInstance()).remove('token'); token = null; album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; notifyListeners(); }
 
   Future<void> loadYears() async {
     msg = ''; final ps = await PhotoManager.requestPermissionExtend();
@@ -317,7 +335,7 @@ class AppState extends ChangeNotifier {
     for (final o in album) { if (imgs.containsKey(o)) continue; final b = await Api.get(token!, o); if (b != null) { imgs[o] = b; notifyListeners(); } }
     albumBusy = false; notifyListeners();
   }
-  void setTab(int t) { tab = t; if (t >= 1 && album.isEmpty && !albumBusy) loadAlbum(); notifyListeners(); }
+  void setTab(int t) { tab = t; if (t >= 1 && token != null && album.isEmpty && !albumBusy) loadAlbum(); notifyListeners(); }
   void restart() { stage = Stage.years; target = null; pendingScan = false; results.clear(); upMsg = ''; notifyListeners(); }
 }
 
@@ -437,6 +455,23 @@ class _HomeState extends State<Home> {
         Text(sub, textAlign: TextAlign.center, style: tx(14, color: fgOf(c).withValues(alpha: 0.62), h: 1.45)),
       ])))));
 
+  /// A tab that needs the account, signed out: the tab's empty art and text, and the Google sign-in. Scrolls when the space is short (small phone, large text).
+  Widget _signedOut(IconData icon, String t, String sub) => LayoutBuilder(builder: (c, k) => SingleChildScrollView(child: ConstrainedBox(constraints: BoxConstraints(minHeight: k.maxHeight), child: Center(child: Padding(padding: const EdgeInsets.all(32), child: Reveal(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        EmptyArt(icon), const SizedBox(height: 20),
+        Text(t, textAlign: TextAlign.center, style: dx(20, w: 600)), const SizedBox(height: 8),
+        Text(sub, textAlign: TextAlign.center, style: tx(14, color: fgOf(c).withValues(alpha: 0.62), h: 1.45)), const SizedBox(height: 20),
+        BrandButton('התחברות עם Google', icon: Icons.login_rounded, onTap: st.login),
+      ])))))));
+
+  /// Upload without an account: a short sheet; its button closes it and signs in, and the upload goes on after the return from the browser.
+  void _askSignin() {
+    showModalBottomSheet(context: context, isScrollControlled: true, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: Padding(padding: const EdgeInsets.fromLTRB(20, 4, 20, 20), child: SafeArea(top: false, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text('כדי לשמור את הנבחרות בענן הפרטי שלכם צריך להתחבר עם Google', style: dx(20, w: 600, h: 1.3)),
+      const SizedBox(height: 18),
+      BrandButton('התחברות עם Google', icon: Icons.login_rounded, onTap: () { Navigator.pop(ctx); st.loginForUpload(); }),
+    ]))))));
+  }
+
   // Album (dark): title, then an almost edge-to-edge 3px grid that scrolls under the glass nav; 'רענון' floats as a frosted pill just above the nav.
   Widget _album() => Builder(builder: (c) {
         final nav = MediaQuery.paddingOf(c).bottom, fg = fgOf(c);
@@ -445,9 +480,9 @@ class _HomeState extends State<Home> {
           if (st.albumBusy) Padding(padding: const EdgeInsets.fromLTRB(20, 0, 20, 10), child: ClipRRect(borderRadius: BorderRadius.circular(8), child: LinearProgressIndicator(minHeight: 3))),
           if (st.albumMsg.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(20, 0, 20, 10), child: Text(st.albumMsg, style: tx(13, color: fg.withValues(alpha: 0.62)))),
           Expanded(child: Stack(children: [
-            Positioned.fill(child: st.album.isEmpty && !st.albumBusy ? Padding(padding: EdgeInsets.only(bottom: nav + 66), child: _empty(Icons.photo_library_outlined, 'עוד אין תמונות', 'העלו תמונות נבחרות מלשונית הסריקה והן יופיעו כאן.'))
+            Positioned.fill(child: st.token == null ? Padding(padding: EdgeInsets.only(bottom: nav), child: _signedOut(Icons.photo_library_outlined, 'עוד אין תמונות', 'העלו תמונות נבחרות מלשונית הסריקה והן יופיעו כאן.')) : st.album.isEmpty && !st.albumBusy ? Padding(padding: EdgeInsets.only(bottom: nav + 66), child: _empty(Icons.photo_library_outlined, 'עוד אין תמונות', 'העלו תמונות נבחרות מלשונית הסריקה והן יופיעו כאן.'))
                 : GridView.count(crossAxisCount: 3, mainAxisSpacing: 3, crossAxisSpacing: 3, padding: EdgeInsets.fromLTRB(3, 0, 3, nav + 78), children: [for (int i = 0; i < st.album.length; i++) _tile(st.album[i], i: i, sel: st.cart.contains(st.album[i]), onTap: () { final o = st.album[i]; st.cart.contains(o) ? st.cart.remove(o) : st.cart.add(o); st.notifyListeners(); })])),
-            Positioned(bottom: nav + 10, left: 0, right: 0, child: Center(child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+            if (st.token != null) Positioned(bottom: nav + 10, left: 0, right: 0, child: Center(child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
                 child: DecoratedBox(decoration: BoxDecoration(color: kInk.withValues(alpha: 0.62), borderRadius: BorderRadius.circular(99)), child: SizedBox(width: 132, child: BrandButton('רענון', icon: Icons.refresh_rounded, ghost: true, onTap: st.albumBusy ? null : st.loadAlbum))))))),
           ])),
         ]);
@@ -516,6 +551,7 @@ class _HomeState extends State<Home> {
 
   // Book (cream): the two actions, the status line in Fredoka, then a page carousel: cover first, pages on white with a soft shadow, caption and 'סידור עמוד' under each page.
   Widget _book() {
+    if (st.token == null) return _signedOut(Icons.menu_book_outlined, 'הספר ריק', 'הוסיפו תמונות מהאלבום.');
     final objs = (st.cart.isNotEmpty ? st.cart.toList() : st.album).where((o) => st.imgs[o] != null).toList();
     final b = st.book; final photos = <Uint8List?>[for (final o in objs) st.imgs[o]]; final caps = <String>[for (final o in objs) st.captionFor(o)];
     final flow = flowPages(b.pageLayouts, b.fmt, photos, caps, b.aspect);
@@ -552,7 +588,7 @@ class _HomeState extends State<Home> {
   Widget _cart() => Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 0), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _title('עגלה', n: st.cart.length, sub: 'הסרה: לחיצה על תמונה. תשלום והדפסה עוד לא מחוברים, ולכן אין חיוב.'),
         const SizedBox(height: 16),
-        Expanded(child: st.cart.isEmpty ? _empty(Icons.shopping_bag_outlined, 'העגלה ריקה', 'בחרו תמונות באלבום והן יופיעו כאן.') : GridView.count(crossAxisCount: 3, mainAxisSpacing: 3, crossAxisSpacing: 3, padding: const EdgeInsets.only(bottom: 12), children: [for (int i = 0; i < st.cart.length; i++) _tile(st.cart.elementAt(i), i: i, onTap: () { st.cart.remove(st.cart.elementAt(i)); st.notifyListeners(); })])),
+        Expanded(child: st.token == null ? _signedOut(Icons.shopping_bag_outlined, 'העגלה ריקה', 'בחרו תמונות באלבום והן יופיעו כאן.') : st.cart.isEmpty ? _empty(Icons.shopping_bag_outlined, 'העגלה ריקה', 'בחרו תמונות באלבום והן יופיעו כאן.') : GridView.count(crossAxisCount: 3, mainAxisSpacing: 3, crossAxisSpacing: 3, padding: const EdgeInsets.only(bottom: 12), children: [for (int i = 0; i < st.cart.length; i++) _tile(st.cart.elementAt(i), i: i, onTap: () { st.cart.remove(st.cart.elementAt(i)); st.notifyListeners(); })])),
         const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: BrandButton('המשך להזמנה (בקרוב)')),
       ]));
 
@@ -577,9 +613,9 @@ class _HomeState extends State<Home> {
         const SizedBox(height: 14),
         Reveal(i: 3, child: Text('האפליקציה סורקת את הגלריה במכשיר, מזהה פנים וחדות, מקבצת לפי שנים ובוחרת את התמונות הטובות ביותר. רק המועמדות המסוננות נשלחות.', style: tx(15, color: kMut, h: 1.5))),
         const SizedBox(height: 24),
-        Reveal(i: 4, child: BrandButton('התחברות עם Google', icon: Icons.login_rounded, onTap: st.login)),
+        Reveal(i: 4, child: BrandButton('בואו נתחיל', icon: Icons.auto_awesome_rounded, onTap: st.start)),
         const SizedBox(height: 10),
-        Reveal(i: 5, child: BrandButton('המשך בלי התחברות (ללא העלאה)', ghost: true, onTap: st.skipLogin)),
+        Reveal(i: 5, child: BrandButton('כבר יש לי חשבון, התחברות עם Google', ghost: true, onTap: st.login)),
         const SizedBox(height: 8),
       ]);
 
@@ -853,7 +889,7 @@ class _HomeState extends State<Home> {
         ])),
         Positioned(bottom: 0, left: 0, right: 0, height: ins.bottom + (up ? 150 : 112), child: KeyedSubtree(key: const ValueKey('res-fade'), child: fade(const [0, 0.92, 0.96], const [0, 0.4, 1]))),
         if (up) Positioned(left: 20, right: 20, bottom: ins.bottom + 70, child: Text(st.upMsg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.82)))),
-        Positioned(left: 16, right: 16, bottom: ins.bottom + 8, child: Row(children: [Expanded(child: BrandButton(st.upOk > 0 ? 'העלו שוב' : 'העלו את הנבחרות', icon: Icons.cloud_upload_rounded, onTap: st.busy ? null : st.uploadPicks)), const SizedBox(width: 8), BrandButton('מחדש', ghost: true, onTap: st.restart)])),
+        Positioned(left: 16, right: 16, bottom: ins.bottom + 8, child: Row(children: [Expanded(child: BrandButton(st.upOk > 0 ? 'העלו שוב' : 'העלו את הנבחרות', icon: Icons.cloud_upload_rounded, onTap: st.busy ? null : (st.token == null ? _askSignin : st.uploadPicks))), const SizedBox(width: 8), BrandButton('מחדש', ghost: true, onTap: st.restart)])),
       ]));
     });
   }

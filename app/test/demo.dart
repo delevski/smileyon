@@ -16,6 +16,8 @@ class DemoState extends AppState {
   @override Future<void> init() async => calls.add('init');
   @override Future<void> login() async => calls.add('login');
   @override Future<void> skipLogin() async => calls.add('skipLogin');
+  @override Future<void> start() async => calls.add('start');
+  @override Future<void> loginForUpload() async => calls.add('loginForUpload');
   @override Future<void> logout() async => calls.add('logout');
   @override Future<void> loadYears() async => calls.add('loadYears');
   @override Future<void> scan() async => calls.add('scan');
