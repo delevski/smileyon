@@ -224,10 +224,16 @@ void main() {
     await t.tap(badge()); await t.pumpAndSettle();
     final p = st.results[2024]!.first;
     expect(find.text('96'), findsWidgets); expect(find.text(p.r.reason), findsOneWidget);
-    for (final l in ['ציון הסוכן (Gemini)', 'חדות (מכשיר)', 'חשיפה (מכשיר)', 'חיוך (מכשיר)', 'עיניים פקוחות (מכשיר)', 'ייחודיות (מכשיר)']) { expect(find.text(l), findsOneWidget); }
-    expect(find.text('התאמה לאדם'), findsNothing); expect(find.text('${p.s.sharp}'), findsWidgets); expect(find.text('${(p.s.smile * 100).round()}'), findsWidgets);
+    for (final l in ['ציון הסוכן (Gemini)', 'חדות (מכשיר)', 'חשיפה (מכשיר)', 'חיוך (מכשיר)', 'עיניים פקוחות (מכשיר)', 'ייחודיות (מכשיר)', 'ציון סופי']) { expect(find.text(l), findsOneWidget); }
+    expect(find.text('התאמה לאדם'), findsNothing); expect(find.text('${p.s.sharp}'), findsWidgets); expect(find.text('${(p.s.smile! * 100).round()}'), findsWidgets);
     expect(find.textContaining('הציון הסופי = ציון הסוכן'), findsOneWidget);
-    final fills = t.widgetList<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).toList(); expect(fills.length, 6); expect(fills.first.value, closeTo(0.96, 1e-9)); expect(fills.first.color, scoreColor(96));
+    final fills = t.widgetList<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).toList(); expect(fills.length, 7); expect(fills.first.value, closeTo(0.96, 1e-9)); expect(fills.first.color, scoreColor(96));
+  });
+
+  testWidgets('the reason screen shows an unmeasured smile as not measured, and the final score', (t) async {
+    phoneView(t); final st = demo(Stage.results); st.results[2024]!.first.s.smile = null; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(badge()); await t.pumpAndSettle();
+    expect(find.text('לא נמדד'), findsWidgets); expect(find.text('ציון סופי'), findsOneWidget); expect(t.takeException(), isNull);
   });
 
   testWidgets('a year with zero picks shows the existing empty text', (t) async {

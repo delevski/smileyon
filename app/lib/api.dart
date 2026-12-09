@@ -6,9 +6,14 @@ import 'package:http/http.dart' as http;
 const String kBase = 'https://smileyon-702159901876.us-central1.run.app';
 
 class RankRow {
-  final int i, score, match, faces, smile, eyes;
+  final int i, score, match, faces;
+  final int? smile, eyes; // null = the agent did not return it
   final String scene, caption, reason;
   RankRow(this.i, this.score, this.match, this.faces, this.smile, this.eyes, this.scene, this.caption, this.reason);
+  static RankRow fromJson(Map o) {
+    int n(dynamic v) => (v is num) ? v.toInt() : 0; int? q(dynamic v) => (v is num) ? v.toInt() : null;
+    return RankRow(n(o['i']), n(o['score']), n(o['match']), n(o['faces']), q(o['smile']), q(o['eyes']), '${o['scene'] ?? ''}', '${o['caption'] ?? ''}', '${o['reason'] ?? ''}');
+  }
 }
 
 class Api {
@@ -24,8 +29,7 @@ class Api {
     final r = await http.post(Uri.parse('$kBase/api/rank'), headers: {'content-type': 'application/json'}, body: jsonEncode(body)).timeout(const Duration(seconds: 90));
     if (r.statusCode != 200) return (r.statusCode, <RankRow>[]);
     final arr = (jsonDecode(r.body)['results'] as List);
-    int n(dynamic v) => (v is num) ? v.toInt() : 0;
-    return (200, arr.map((o) => RankRow(n(o['i']), n(o['score']), n(o['match']), n(o['faces']), n(o['smile']), n(o['eyes']), '${o['scene'] ?? ''}', '${o['caption'] ?? ''}', '${o['reason'] ?? ''}')).toList());
+    return (200, arr.map((o) => RankRow.fromJson(o as Map)).toList());
   }
 
   static Future<List<String>> list(String token) async {

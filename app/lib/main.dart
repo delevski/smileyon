@@ -86,6 +86,7 @@ class AppState extends ChangeNotifier {
       msg = 'מחפש פנים בתמונות מהשנים שבחרתם: ${i + 1} מתוך ${pool.length}'; prog = (i + 1) / pool.length; notifyListeners();
       try { if (await Analyzer.analyze(pool[i])) { analyzed.add(pool[i]); if (pool[i].faces > 0) facesSeen++; pre.add(pool[i]); } } catch (_) {}
     }
+    for (final s in pre) { if (s.fb != null) { try { s.faceCrop = await Analyzer.cropFace(s.a, s.fb!); } catch (_) {} } } // bridge until Task 4: crops are no longer built by analyze
     faceOptions = (pre.where((s) => s.faceCrop != null).toList()..sort((a, b) => (b.faceArea * b.sharp).compareTo(a.faceArea * a.sharp))).take(24).toList();
     msg = '';
     if (faceOptions.isEmpty) { await scanAll(); return; }
@@ -618,11 +619,11 @@ class _HomeState extends State<Home> {
         Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: BrandButton('דלגו: בלי סינון לפי אדם', ghost: true, onTap: () => st.pickTarget(null))),
       ]);
 
-  /// One score row of the reason screen: label, a bar that fills in a 60ms stagger ([i]) in the existing [scoreColor], and the value.
-  Widget _bar(String t, num v, {String? suffix, int i = 0}) => Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: Row(children: [
+  /// One score row of the reason screen: label, a bar that fills in a 60ms stagger ([i]) in the existing [scoreColor], and the value. A null value (not measured) shows 'לא נמדד' instead of an empty bar.
+  Widget _bar(String t, num? v, {String? suffix, int i = 0}) => Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: Row(children: [
         SizedBox(width: 142, child: Text(t, style: tx(13, color: kMut))),
-        Expanded(child: _Fill(v: (v / 100).clamp(0.0, 1.0).toDouble(), color: scoreColor(v), i: i)),
-        SizedBox(width: 44, child: Text(suffix ?? '${v.round()}', textAlign: TextAlign.end, style: dx(15, w: 600, color: kInk))),
+        if (v == null) Expanded(child: Text('לא נמדד', style: tx(13, color: kMut))) else ...[Expanded(child: _Fill(v: (v / 100).clamp(0.0, 1.0).toDouble(), color: scoreColor(v), i: i)),
+        SizedBox(width: 44, child: Text(suffix ?? '${v.round()}', textAlign: TextAlign.end, style: dx(15, w: 600, color: kInk)))],
       ]));
 
   /// "למה נבחרה": a transparent route that slides up over a dimmed barrier (not a bottom sheet, so the photo can fly in as a Hero from the rail card).
@@ -658,12 +659,13 @@ class _HomeState extends State<Home> {
               if (st.target != null) _bar('התאמה לאדם', r.match, i: 1),
               _bar('חדות (מכשיר)', s.sharp, i: 2),
               _bar('חשיפה (מכשיר)', s.expo, i: 3),
-              _bar('חיוך (מכשיר)', s.smile * 100, i: 4),
-              _bar('עיניים פקוחות (מכשיר)', s.eyes * 100, i: 5),
+              _bar('חיוך (מכשיר)', s.smile == null ? null : s.smile! * 100, i: 4),
+              _bar('עיניים פקוחות (מכשיר)', s.eyes == null ? null : s.eyes! * 100, i: 5),
               _bar('ייחודיות (מכשיר)', uniq, i: 6),
+              _bar('ציון סופי', p.score, i: 7),
             ])),
             const SizedBox(height: 12),
-            Text('פנים שזוהו: ${s.faces} (מכשיר), ${r.faces} (סוכן). חיוך לפי הסוכן: ${r.smile}, עיניים: ${r.eyes}', style: tx(12.5, color: kMut, h: 1.45)),
+            Text('פנים שזוהו: ${s.faces} (מכשיר), ${r.faces} (סוכן). חיוך לפי הסוכן: ${r.smile ?? 'לא נמדד'}, עיניים: ${r.eyes ?? 'לא נמדד'}', style: tx(12.5, color: kMut, h: 1.45)),
             const SizedBox(height: 4),
             Text('הציון הסופי = ${st.target != null ? '50% ציון הסוכן + 50% התאמה לאדם' : 'ציון הסוכן'}. הנתונים מהמכשיר נשלחו לסינון המועמדות בלבד.', style: tx(12.5, color: kMut, h: 1.45)),
           ])),
