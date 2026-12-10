@@ -45,7 +45,7 @@ void main() {
 
   testWidgets('header shows the new version label', (t) async {
     await t.pumpWidget(host(demo(Stage.years), reduce: true)); await t.pumpAndSettle();
-    expect(find.text('v0.11.1 (15)'), findsOneWidget);
+    expect(find.text('v0.11.2 (16)'), findsOneWidget);
   });
 
   testWidgets('StoryBars fills earlier bars and the active one to value', (t) async {
@@ -954,7 +954,7 @@ void main() {
   });
 
   test('no English UI strings were added', () {
-    const allow = ['ML Kit', 'Cloud Storage', 'v0.11.1 (15)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
+    const allow = ['ML Kit', 'Cloud Storage', 'v0.11.2 (16)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
     final ctx = RegExp(r'''\b(Text|TextSpan|text|label|tooltip|hintText|labelText|helperText|semanticsLabel|semanticLabel|barrierLabel|title)\s*[:(]\s*(const\s+)?(?=['"])''');
     // The literal starting at [i] with every interpolation (${...} and $name) removed.
     String lit(String s, int i) {
