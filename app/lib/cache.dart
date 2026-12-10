@@ -33,14 +33,13 @@ class RankRec {
   final int score, faces;
   final int? smile, eyes;
   final String scene, caption, reason;
-  final Map<String, int> match;
-  RankRec({required this.p, required this.score, required this.faces, this.smile, this.eyes, this.scene = '', this.caption = '', this.reason = '', Map<String, int>? match}) : match = match ?? {};
+  RankRec({required this.p, required this.score, required this.faces, this.smile, this.eyes, this.scene = '', this.caption = '', this.reason = ''});
 
-  Map<String, dynamic> toJson() => {'p': p, 's': score, 'f': faces, 'sm': smile, 'ey': eyes, 'sc': scene, 'c': caption, 'r': reason, 'mt': match};
+  Map<String, dynamic> toJson() => {'p': p, 's': score, 'f': faces, 'sm': smile, 'ey': eyes, 'sc': scene, 'c': caption, 'r': reason};
 
+  /// Files from 0.10 may carry "mt" (match scores for a single person): ignored.
   static RankRec fromJson(Map j) => RankRec(p: j['p'] as String, score: (j['s'] as num).toInt(), faces: (j['f'] as num).toInt(), smile: (j['sm'] as num?)?.toInt(), eyes: (j['ey'] as num?)?.toInt(),
-      scene: (j['sc'] as String?) ?? '', caption: (j['c'] as String?) ?? '', reason: (j['r'] as String?) ?? '',
-      match: {for (final e in ((j['mt'] as Map?) ?? const {}).entries) e.key as String: (e.value as num).toInt()});
+      scene: (j['sc'] as String?) ?? '', caption: (j['c'] as String?) ?? '', reason: (j['r'] as String?) ?? '');
 }
 
 class LastPick {
@@ -56,11 +55,11 @@ const int kObjDays = 13;
 /// [obj] when it was uploaded at [at] less than [kObjDays] days before [now] (seconds); null when it is missing, has no time, or is older.
 String? liveObj(String? obj, int? at, int now) => (obj != null && at != null && now - at < kObjDays * 86400) ? obj : null;
 
+/// The last picks. Files from 0.10 may carry "person" (the single marked person): ignored, so such picks come back unfiltered.
 class LastRun {
   final List<int> years;
-  final String? person;
   final Map<int, List<LastPick>> picks;
-  LastRun(this.years, this.person, this.picks);
+  LastRun(this.years, this.picks);
 
   /// Drops picks whose id is gone; null when no pick is left. [years] stays whole: a year that got no picks (the agent was out of quota) is still part of the run.
   LastRun? filter(Set<String> liveIds) {
@@ -70,12 +69,12 @@ class LastRun {
       if (l.isNotEmpty) np[y] = l;
     }
     if (np.isEmpty) return null;
-    return LastRun([...years], person, np);
+    return LastRun([...years], np);
   }
 
-  Map<String, dynamic> toJson() => {'years': years, 'person': person, 'picks': {for (final e in picks.entries) '${e.key}': [for (final p in e.value) {'id': p.id, 'obj': p.obj, if (p.at != null) 'at': p.at}]}};
+  Map<String, dynamic> toJson() => {'years': years, 'picks': {for (final e in picks.entries) '${e.key}': [for (final p in e.value) {'id': p.id, 'obj': p.obj, if (p.at != null) 'at': p.at}]}};
 
-  static LastRun fromJson(Map j) => LastRun((j['years'] as List).map((e) => (e as num).toInt()).toList(), j['person'] as String?,
+  static LastRun fromJson(Map j) => LastRun((j['years'] as List).map((e) => (e as num).toInt()).toList(),
       {for (final e in (j['picks'] as Map).entries) int.parse(e.key as String): [for (final p in (e.value as List)) LastPick((p as Map)['id'] as String, p['obj'] as String?, (p['at'] as num?)?.toInt())]});
 }
 
@@ -135,11 +134,7 @@ class ScanCache {
   void dropRank(String id) => _ranks.remove(id);
 
   RankRec? rank(String id, String promptKey) { final r = _ranks[id]; return (r != null && r.p == promptKey) ? r : null; }
-  void putRank(String id, RankRec r) {
-    final old = _ranks[id];
-    if (old != null && old.p == r.p) { _ranks[id] = RankRec(p: r.p, score: r.score, faces: r.faces, smile: r.smile, eyes: r.eyes, scene: r.scene, caption: r.caption, reason: r.reason, match: {...old.match, ...r.match}); }
-    else { _ranks[id] = r; }
-  }
+  void putRank(String id, RankRec r) => _ranks[id] = r;
 
   void prune(Set<String> liveIds) {
     _shots.removeWhere((k, _) => !liveIds.contains(k));
@@ -164,12 +159,5 @@ List<String> planScan({required List<PhotoRef> year, required Set<String> analyz
 int countNew({required List<PhotoRef> photos, required Set<String> analyzed, required int since}) =>
     since == 0 ? 0 : photos.where((p) => p.created > since && !analyzed.contains(p.id)).length;
 
-/// Indices of ids with no rank under promptKey, or (with a person) no match for that person.
-List<int> missingRanks(List<String> ids, ScanCache c, String promptKey, String? person) {
-  final out = <int>[];
-  for (var i = 0; i < ids.length; i++) {
-    final r = c.rank(ids[i], promptKey);
-    if (r == null || (person != null && !r.match.containsKey(person))) out.add(i);
-  }
-  return out;
-}
+/// Indices of ids with no rank under promptKey.
+List<int> missingRanks(List<String> ids, ScanCache c, String promptKey) => [for (var i = 0; i < ids.length; i++) if (c.rank(ids[i], promptKey) == null) i];

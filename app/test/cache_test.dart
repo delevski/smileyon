@@ -12,9 +12,9 @@ void main() {
   ScanCache filled() {
     final c = ScanCache(path);
     c.putShot('a', const ShotRec(m: 5, sharp: 70, expo: 60, faces: 2, hash: 123, smile: null, eyes: 0.8, faceArea: 0.1, fb: [0.1, 0.2, 0.5, 0.6]));
-    c.putRank('a', RankRec(p: 'k', score: 90, faces: 2, smile: null, eyes: 70, caption: 'כיתוב הדגמה', match: {'p1': 80}));
+    c.putRank('a', RankRec(p: 'k', score: 90, faces: 2, smile: null, eyes: 70, caption: 'כיתוב הדגמה'));
     c.since = 1000;
-    c.last = LastRun([2024], 'p1', {2024: [LastPick('a', 'u/x/1.jpg', 5000)]});
+    c.last = LastRun([2024], {2024: [LastPick('a', 'u/x/1.jpg', 5000)]});
     return c;
   }
 
@@ -25,19 +25,22 @@ void main() {
     expect([s.m, s.sharp, s.expo, s.faces, s.hash, s.eyes, s.faceArea, s.fb], [5, 70, 60, 2, 123, 0.8, 0.1, [0.1, 0.2, 0.5, 0.6]]);
     expect(s.smile, isNull);
     final r = c.rank('a', 'k')!;
-    expect([r.score, r.faces, r.eyes, r.caption, r.match], [90, 2, 70, 'כיתוב הדגמה', {'p1': 80}]);
+    expect([r.score, r.faces, r.eyes, r.caption], [90, 2, 70, 'כיתוב הדגמה']);
     expect(r.smile, isNull);
     expect(c.since, 1000);
-    expect(c.last!.years, [2024]); expect(c.last!.person, 'p1');
+    expect(c.last!.years, [2024]);
     expect(c.last!.picks[2024]!.single.id, 'a'); expect(c.last!.picks[2024]!.single.obj, 'u/x/1.jpg'); expect(c.last!.picks[2024]!.single.at, 5000);
   });
   test('shot is null when modified differs', () { final c = filled(); expect(c.shot('a', 6), isNull); expect(c.shot('a', 5), isNotNull); });
   test('rank is keyed by prompt', () { final c = filled(); expect(c.rank('a', 'other'), isNull); expect(c.rank('a', 'k')!.score, 90); });
-  test('putRank merges match for the same prompt key', () {
-    final c = ScanCache(path);
-    c.putRank('a', RankRec(p: 'k', score: 1, faces: 0, match: {'p1': 80}));
-    c.putRank('a', RankRec(p: 'k', score: 1, faces: 0, match: {'p2': 30}));
-    expect(c.rank('a', 'k')!.match, {'p1': 80, 'p2': 30});
+  test('a file from 0.10 with a person in last and match scores in a rank loads; both are ignored', () async {
+    File(path).writeAsStringSync(jsonEncode({'v': 1, 'an': kAnalysisVersion, 't': 7, 'shots': {}, 'ranks': {'a': {'p': 'k', 's': 88, 'f': 1, 'sm': 70, 'ey': 90, 'sc': '', 'c': 'כיתוב הדגמה', 'r': '', 'mt': {'x': 80}}},
+        'last': {'years': [2024], 'person': 'x', 'picks': {'2024': [{'id': 'a', 'obj': null}]}}}));
+    final c = ScanCache(path); await c.load();
+    expect(c.rank('a', 'k')!.score, 88); expect(c.last!.years, [2024]); expect(c.last!.picks[2024]!.single.id, 'a');
+    expect(missingRanks(['a', 'b'], c, 'k'), [1]);
+    await c.save(); final j = jsonDecode(File(path).readAsStringSync()) as Map;
+    expect((j['ranks'] as Map)['a'], isNot(contains('mt'))); expect(j['last'] as Map, isNot(contains('person')));
   });
   test('older analysis version drops shots but keeps ranks and last', () async {
     await filled().save();
@@ -47,7 +50,7 @@ void main() {
   });
   test('prune drops gone ids and last', () { final c = filled(); c.prune({'b'}); expect(c.shot('a', 5), isNull); expect(c.rank('a', 'k'), isNull); expect(c.last, isNull); });
   test('LastRun.filter drops gone picks but keeps every year of the run', () {
-    LastRun mk() => LastRun([2024, 2023, 2022], null, {2024: [LastPick('a'), LastPick('b')], 2023: [LastPick('c')]});
+    LastRun mk() => LastRun([2024, 2023, 2022], {2024: [LastPick('a'), LastPick('b')], 2023: [LastPick('c')]});
     final f = mk().filter({'a'})!;
     expect(f.years, [2024, 2023, 2022], reason: 'years without picks (agent 429) stay so a later update retries them'); expect(f.picks.keys, [2024]); expect(f.picks[2024]!.length, 1);
     expect(mk().filter({}), isNull);
@@ -105,8 +108,7 @@ void main() {
   test('planScan small year takes all', () { expect(planScan(year: photos().take(50).toList(), analyzed: {}, since: 0, perYear: 120).length, 50); });
   test('countNew', () { expect(countNew(photos: photos(), analyzed: {'p1000'}, since: 990), 9); expect(countNew(photos: photos(), analyzed: {'p1000'}, since: 0), 0); });
   test('missingRanks', () {
-    final c = ScanCache(path); c.putRank('a', RankRec(p: 'k', score: 1, faces: 0, match: {'p1': 5}));
-    expect(missingRanks(['a', 'b', 'c'], c, 'k', null), [1, 2]);
-    expect(missingRanks(['a', 'b', 'c'], c, 'k', 'p2'), [0, 1, 2]);
+    final c = ScanCache(path); c.putRank('a', RankRec(p: 'k', score: 1, faces: 0));
+    expect(missingRanks(['a', 'b', 'c'], c, 'k'), [1, 2]); expect(missingRanks(['a', 'b', 'c'], c, 'other'), [0, 1, 2]);
   });
 }

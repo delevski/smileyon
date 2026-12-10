@@ -75,8 +75,8 @@ void main() {
 
   testWidgets('stage switch animates both stages for 400ms, then settles cleanly', (t) async {
     phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st)); await t.pumpAndSettle();
-    st..stage = Stage.faces..faceOptions = st.all.take(6).toList(); st.setTab(0); await t.pump(); await t.pump(const Duration(milliseconds: 200));
-    expect(find.text('בחרו שנים'), findsOneWidget); expect(find.text('מי האדם שמחפשים?'), findsOneWidget);
+    st.stage = Stage.faces; st.setTab(0); await t.pump(); await t.pump(const Duration(milliseconds: 200));
+    expect(find.text('בחרו שנים'), findsOneWidget); expect(find.text('מי יהיה באלבום?'), findsOneWidget);
     await t.pumpAndSettle(); expect(find.text('בחרו שנים'), findsNothing); expect(t.takeException(), isNull);
   });
 
@@ -215,11 +215,15 @@ void main() {
     expect(t.widget<ColoredBox>(find.byKey(const ValueKey('cover-2024'))).color, kSun2);
   });
 
-  testWidgets('years: person filter keeps its conditions', (t) async {
-    phoneView(t); final st = demo(Stage.years)..usePerson = true..target = null; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
-    expect(find.text('בחרו את הפנים'), findsOneWidget); expect(find.text('החליפו'), findsNothing);
+  testWidgets('years: the people toggle keeps its conditions', (t) async {
+    phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('החליפו'), findsNothing); expect(find.text('כבוי: נבחרות הטובות ביותר מכולם'), findsOneWidget);
     await t.drag(find.text('2023'), const Offset(0, -600)); await t.pumpAndSettle();
-    await t.tap(find.text('בחרו את הפנים')); expect(st.calls, contains('discover'));
+    await t.tap(find.byType(Switch)); await t.pumpAndSettle(); expect(st.calls, contains('setUsePeople')); expect(st.usePeople, isTrue);
+    st.people.choose({st.people.shown().first.id}); st.notifyListeners(); await t.pumpAndSettle();
+    await t.tap(find.text('החליפו')); expect(st.calls, contains('openPeople'));
+    st..stage = Stage.years..peopleReady = false..notifyListeners(); await t.pumpAndSettle();
+    expect(find.text('זיהוי אנשים לא זמין במכשיר הזה'), findsOneWidget); expect(t.widget<Switch>(find.byType(Switch)).onChanged, isNull); expect(t.widget<Switch>(find.byType(Switch)).value, isFalse);
     await t.tap(find.text('התחל ניתוח ידני')); expect(st.calls, contains('scan'));
     st..all = []..notifyListeners(); await t.pumpAndSettle(); await t.tap(find.text('טען שוב / בקשת הרשאה')); expect(st.calls, contains('loadYears'));
   });
@@ -268,12 +272,14 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('faces: tap picks, skip passes null', (t) async {
+  testWidgets('people: taps mark people, the button confirms the marked ones', (t) async {
     phoneView(t); final st = demo(Stage.faces); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
-    expect(find.byType(ClipOval), findsNWidgets(6));
-    await t.tap(find.byKey(const ValueKey('face-0'))); await t.pumpAndSettle();
-    expect(st.calls, contains('pickTarget')); expect(st.target, isNotNull); expect(t.widget<AnimatedScale>(find.byKey(const ValueKey('ring-0'))).scale, 1);
-    await t.tap(find.text('דלגו: בלי סינון לפי אדם')); await t.pumpAndSettle(); expect(st.target, isNull);
+    final ps = st.people.shown(); expect(ps.length, greaterThanOrEqualTo(2)); expect(find.byKey(ValueKey('face-${ps.length - 1}')), findsOneWidget);
+    expect(t.widget<BrandButton>(find.widgetWithText(BrandButton, 'המשך עם 0 אנשים')).onTap, isNull);
+    await t.tap(find.byKey(const ValueKey('face-0'))); await t.pumpAndSettle(); expect(find.text('המשך עם אדם אחד'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('face-1'))); await t.pumpAndSettle();
+    await t.tap(find.text('המשך עם 2 אנשים')); await t.pumpAndSettle();
+    expect(st.calls, contains('confirmPeople')); expect(st.people.chosenIds(), {ps[0].id, ps[1].id}); expect(st.usePeople, isTrue);
   });
 
   testWidgets('a very long msg stays on one or two lines without overflow', (t) async {
@@ -300,7 +306,7 @@ void main() {
   testWidgets('results: the person row, upload card and messages keep their conditions', (t) async {
     phoneView(t); final st = demo(Stage.results)..msg = 'מגבלת הסוכן הושגה, נסו שוב בעוד דקה או מחר'; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
     expect(find.text('ללא סינון לפי אדם'), findsOneWidget); expect(find.text(st.msg), findsOneWidget);
-    await t.tap(find.text('סמנו אדם')); await t.pumpAndSettle(); expect(st.stage, Stage.faces);
+    await t.tap(find.text('בחרו אנשים')); await t.pumpAndSettle(); expect(st.calls, contains('openPeople')); expect(st.stage, Stage.faces);
     final s2 = demo(Stage.results)..upOk = 6..upMsg = 'הועלו 6 תמונות. הן ממתינות בענן הפרטי שלכם.'; await t.pumpWidget(host(s2, reduce: true)); await t.pumpAndSettle();
     expect(find.text('העלו שוב'), findsOneWidget); await t.drag(find.byKey(const ValueKey('hero-2024')), const Offset(0, -3000)); await t.pumpAndSettle();
     await t.tap(find.text('צפו באלבום באפליקציה')); await t.pumpAndSettle(); expect(s2.tab, 1);
@@ -467,14 +473,14 @@ void main() {
 
   test('restorePicks: keeps order and obj, recomputes the score, skips picks without a rank and empty years', () async {
     final c = ScanCache(''), pk = shortKey('demo-prompt'), s = [for (int i = 0; i < 4; i++) demoShot(i, 2024)], byId = {for (final x in s) x.a.id: x};
-    c.putRank('demo-0', RankRec(p: pk, score: 80, faces: 1, smile: 90, eyes: 70, caption: 'כיתוב לדוגמה', match: {'demo-3': 77}));
+    c.putRank('demo-0', RankRec(p: pk, score: 80, faces: 1, smile: 90, eyes: 70, caption: 'כיתוב לדוגמה'));
     c.putRank('demo-1', RankRec(p: pk, score: 60, faces: 0));
-    final last = LastRun([2024, 2023], 'demo-3', {2024: [LastPick('demo-1', 'u/demo/1.jpg', 1000), LastPick('demo-0'), LastPick('demo-2')], 2023: [LastPick('demo-2')]});
+    final last = LastRun([2024, 2023], {2024: [LastPick('demo-1', 'u/demo/1.jpg', 1000), LastPick('demo-0'), LastPick('demo-2')], 2023: [LastPick('demo-2')]});
     final r = await restorePicks(last, byId, c, pk, (x) async => demoPng(1), now: 2000);
     expect(r.keys, [2024]); expect([for (final p in r[2024]!) p.s.a.id], ['demo-1', 'demo-0']);
-    expect(r[2024]![0].obj, 'u/demo/1.jpg'); expect(r[2024]![1].obj, isNull); expect(r[2024]![1].r.caption, 'כיתוב לדוגמה'); expect(r[2024]![1].r.match, 77);
-    expect(r[2024]![1].score, finalScore(agentScore: 80, agentSmile: 90, agentEyes: 70, devSmile: s[0].smile, devEyes: s[0].eyes, hasFaces: true, match: 77));
-    expect(r[2024]![0].score, finalScore(agentScore: 60, agentSmile: null, agentEyes: null, devSmile: s[1].smile, devEyes: s[1].eyes, hasFaces: true, match: null));
+    expect(r[2024]![0].obj, 'u/demo/1.jpg'); expect(r[2024]![1].obj, isNull); expect(r[2024]![1].r.caption, 'כיתוב לדוגמה'); expect(r[2024]![1].r.match, 0);
+    expect(r[2024]![1].score, finalScore(agentScore: 80, agentSmile: 90, agentEyes: 70, devSmile: s[0].smile, devEyes: s[0].eyes, hasFaces: true));
+    expect(r[2024]![0].score, finalScore(agentScore: 60, agentSmile: null, agentEyes: null, devSmile: s[1].smile, devEyes: s[1].eyes, hasFaces: true));
   });
 
   // Whole-app checks: every stage x tab at the smallest and a common phone, at text scale 1 and 1.3.
@@ -541,12 +547,12 @@ void main() {
   });
 
   testWidgets('fix 4: years content fades out above the pinned buttons and scrolls clear of the fade', (t) async {
-    phoneView(t); final st = demo(Stage.years)..usePerson = true..target = null; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
     final f = find.byKey(const ValueKey('years-fade')); expect(f, findsOneWidget);
     final g = (t.widget<DecoratedBox>(f).decoration as BoxDecoration).gradient as LinearGradient; expect(g.colors.first.a, 0); expect(g.colors.last, kInk);
     expect(t.getRect(f).bottom, lessThanOrEqualTo(t.getRect(find.text('סריקה אוטומטית של כל הגלריה')).top));
     await t.drag(find.text('2023'), const Offset(0, -3000)); await t.pumpAndSettle();
-    expect(t.getRect(find.ancestor(of: find.text('סינון לפי אדם'), matching: find.byType(Panel))).bottom, lessThanOrEqualTo(t.getRect(f).top));
+    expect(t.getRect(find.ancestor(of: find.text('סינון לפי אנשים'), matching: find.byType(Panel))).bottom, lessThanOrEqualTo(t.getRect(f).top));
   });
 
   testWidgets('fix 5: the progress track follows the surface', (t) async {

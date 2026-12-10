@@ -26,7 +26,6 @@ class DemoState extends AppState {
   @override Future<void> logout() async => calls.add('logout');
   @override Future<void> loadYears() async => calls.add('loadYears');
   @override Future<void> scan() async => calls.add('scan');
-  @override Future<void> discover() async => calls.add('discover');
   @override Future<void> scanAll() async => calls.add('scanAll');
   @override Future<void> autoRun() async => calls.add('autoRun');
   @override Future<void> rank() async => calls.add('rank');
@@ -36,8 +35,19 @@ class DemoState extends AppState {
   @override Future<void> setPicks(int n) async { calls.add('setPicks'); picksPerYear = n; notifyListeners(); }
   @override Future<bool> restore() async { calls.add('restore'); return false; }
   @override Future<void> resetCache() async => calls.add('resetCache');
-  @override Future<void> pickTarget(Uint8List? t, {String? id}) async { calls.add('pickTarget'); target = t; targetId = t == null ? null : id; notifyListeners(); }
+  @override Future<void> scanMore() async => calls.add('scanMore');
+  @override void openPeople() { calls.add('openPeople'); super.openPeople(); }
+  @override Future<void> setUsePeople(bool v) async { calls.add('setUsePeople'); people.on = v; notifyListeners(); }
+  @override Future<void> confirmPeople(Set<int> ids) async { calls.add('confirmPeople'); people..choose(ids)..on = ids.isNotEmpty; notifyListeners(); }
+  @override Future<void> mergePeople(Set<int> ids) async { calls.add('mergePeople'); people.merge(ids); notifyListeners(); }
+  @override Future<void> hidePeople(Set<int> ids) async { calls.add('hidePeople'); people.hide(ids); notifyListeners(); }
+  @override Future<void> unhidePeople() async { calls.add('unhidePeople'); people.unhideAll(); notifyListeners(); }
+  @override Future<void> setSens(int s) async { calls.add('setSens'); people.sens = s; people.recluster(); notifyListeners(); }
+  @override Future<Map<int, Uint8List>> personCovers(List<Person> ps) async { calls.add('personCovers'); return {for (final p in ps) p.id: demoPng(p.id + 3, w: 40, h: 40)}; }
 }
+
+/// Fictional demo people: the synthetic faces of [shots] grouped (see demoVector). Never saved: the store has no path.
+FaceStore demoFaces(List<Shot> shots) { final f = FaceStore(''); for (final s in shots) { f.people.add(s.a.id, s.faceRecs!); } f.people.finish(); return f; }
 
 const _palette = [Color(0xFFE9A23B), Color(0xFF3E7CB1), Color(0xFF7FB069), Color(0xFFD9724B), Color(0xFF8E6C8A), Color(0xFF4F9D9A), Color(0xFFC9B37E), Color(0xFF6B7FD7), Color(0xFFB5555B), Color(0xFF5C8A5A)];
 
@@ -78,7 +88,7 @@ DemoState demo(Stage s, {int tab = 0}) {
   int n = 0;
   st.all = [for (final y in [2024, 2023, 2022]) for (int i = 0; i < 4; i++) demoShot(n++, y)];
   if (s != Stage.login && s != Stage.years) { st.analyzed = st.all.where((x) => st.chosenYears.contains(x.year)).toList(); st.facesSeen = st.analyzed.where((x) => x.faces > 0).length; }
-  if (s == Stage.faces || s == Stage.results) st.faceOptions = st.all.take(6).toList();
+  st..faceStore = demoFaces(st.all)..peopleReady = true;
   if (s == Stage.results) {
     const scores = [96, 91, 89];
     for (final y in [2024, 2023]) {

@@ -258,6 +258,9 @@ class People {
     finish();
   }
 
+  /// The face behind a face key (for example a person's cover), or null.
+  FaceRec? face(String key) => _face(key);
+
   Set<int> peopleIn(String assetId) => {for (final f in _faces[assetId] ?? const <FaceRec>[]) if (_groups.containsKey(f.p)) f.p};
 
   List<FaceRec> chosenFacesIn(String assetId) {

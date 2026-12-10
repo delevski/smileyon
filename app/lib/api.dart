@@ -20,13 +20,13 @@ class RankRow {
 
 class Api {
   /// Same guarded Gemini selection agent as the web app. Returns (httpStatus, rows).
-  static Future<(int, List<RankRow>)> rank(List<Uint8List> images, Uint8List? ref, String prompt) async {
+  /// No reference face is ever sent: people are recognised on the device only.
+  static Future<(int, List<RankRow>)> rank(List<Uint8List> images, String prompt) async {
     final body = <String, dynamic>{
       'images': images.map(base64Encode).toList(),
       'prompt': prompt,
       'lang': 'he',
       'person': false,
-      if (ref != null) 'ref': base64Encode(ref),
     };
     final r = await http.post(Uri.parse('$kBase/api/rank'), headers: {'content-type': 'application/json'}, body: jsonEncode(body)).timeout(const Duration(seconds: 90));
     if (r.statusCode != 200) return (r.statusCode, <RankRow>[]);
