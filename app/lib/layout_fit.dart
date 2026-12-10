@@ -30,37 +30,28 @@ Future<bool> prepInfos(List<Uint8List?> bs) async {
   return any;
 }
 
-class Fit { final Rect rect; final double ax, ay, crop, boxFrac; const Fit(this.rect, this.ax, this.ay, this.crop, this.boxFrac); }
+class Fit { final Rect rect; final double ax, ay, crop; final bool cut; const Fit(this.rect, this.ax, this.ay, this.crop, this.cut); }
 
-const double kMaxCrop = 0.20;
+/// Added to the cost of a placement that cuts a face. A page has at most 4 photos and the flow compares cost / n plus bonuses below 0.2, so one cut face always loses to a candidate that cuts none.
+const double kCutPenalty = 8.0;
 
-/// Places a photo of aspect [a] into [slot]. Tries to fill the whole slot with a crop of at most 20% that keeps every face inside.
-/// When that is impossible the box shrinks toward the photo's own shape (centered), so nothing important is cut and no grey gap is drawn.
+/// Places a photo of aspect [a] into [slot]. The photo always fills the whole slot (cover); only the visible window moves.
+/// The window is centred on the faces and clamped to the photo. [Fit.cut] is true when the faces do not fit inside it.
 Fit fitBox(Rect slot, PhotoInfo info) {
-  final a = info.aspect, s = slot.width / slot.height;
+  if (!(slot.width > 0) || !(slot.height > 0)) return Fit(slot, 0, 0, 0, false);
+  final a = info.aspect.isFinite && info.aspect > 0 ? info.aspect : kUnknown.aspect, s = slot.width / slot.height;
   Rect? f = info.focus; if (f != null) { final m = 0.04; f = Rect.fromLTRB((f.left - m).clamp(0.0, 1.0), (f.top - m).clamp(0.0, 1.0), (f.right + m).clamp(0.0, 1.0), (f.bottom + m).clamp(0.0, 1.0)); }
-  Fit? last;
-  for (final t in const [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]) {
-    final b = s + (a - s) * t;
-    final double bw, bh;
-    if (b >= s) { bw = slot.width; bh = slot.width / b; } else { bh = slot.height; bw = slot.height * b; }
-    final box = Rect.fromCenter(center: slot.center, width: bw, height: bh);
-    double vw = 1, vh = 1; if (a > b) { vw = b / a; } else { vh = a / b; }
-    final crop = 1 - vw * vh;
-    double ox = (1 - vw) / 2, oy = (1 - vh) / 2; bool ok = true;
-    if (f != null) {
-      if (vw < 1) { ox = (f.center.dx - vw / 2).clamp(0.0, 1 - vw); if (f.left < ox - 1e-6 || f.right > ox + vw + 1e-6) ok = false; }
-      if (vh < 1) { oy = (f.center.dy - vh / 2).clamp(0.0, 1 - vh); if (f.top < oy - 1e-6 || f.bottom > oy + vh + 1e-6) ok = false; }
-    }
-    final ax = vw < 1 ? (ox / (1 - vw)) * 2 - 1 : 0.0, ay = vh < 1 ? (oy / (1 - vh)) * 2 - 1 : 0.0;
-    final fit = Fit(box, ax, ay, crop, (bw * bh) / (slot.width * slot.height));
-    last = fit;
-    if (ok && crop <= kMaxCrop) return fit;
+  double vw = 1, vh = 1; if (a > s) { vw = s / a; } else { vh = a / s; }
+  double ox = (1 - vw) / 2, oy = (1 - vh) / 2; bool cut = false;
+  if (f != null) {
+    if (vw < 1) { ox = (f.center.dx - vw / 2).clamp(0.0, 1 - vw); if (f.left < ox - 1e-6 || f.right > ox + vw + 1e-6) cut = true; }
+    if (vh < 1) { oy = (f.center.dy - vh / 2).clamp(0.0, 1 - vh); if (f.top < oy - 1e-6 || f.bottom > oy + vh + 1e-6) cut = true; }
   }
-  return last!;
+  final ax = vw < 1 ? (ox / (1 - vw)) * 2 - 1 : 0.0, ay = vh < 1 ? (oy / (1 - vh)) * 2 - 1 : 0.0;
+  return Fit(slot, ax, ay, 1 - vw * vh, cut);
 }
 
-/// Lower is better: unused slot area plus cropped area.
-double fitCost(Fit f) => (1 - f.boxFrac) + f.crop;
+/// Lower is better: cropped area, plus [kCutPenalty] when a face is cut.
+double fitCost(Fit f) => f.crop + (f.cut ? kCutPenalty : 0);
 
 void seedInfo(Uint8List b, double aspect) { _cache[b] = PhotoInfo(aspect, null); }
