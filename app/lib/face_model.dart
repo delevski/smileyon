@@ -27,8 +27,10 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_litert/flutter_litert.dart';
 
 /// Identity of the stored vectors (model and alignment), compared by FaceStore.load: another id drops the stored faces.
-/// '-a2' (0.11.1): alignment without the nose point; 0.11.0 stored 'qc-mobilefacenet-0.68.0-float' (nose-based), never mixed with these.
-const String kFaceModelId = 'qc-mobilefacenet-0.68.0-float-a2';
+/// '-a3' (0.11.2): landmarks and aligned crops from the large detection image (kDetectPx, accurate mode), so other faces qualify and face keys
+/// ('asset#index') of the same photo name other faces; '-a2' (0.11.1): alignment without the nose point on the 640px thumbnail;
+/// 0.11.0 stored 'qc-mobilefacenet-0.68.0-float' (nose-based). Never mixed.
+const String kFaceModelId = 'qc-mobilefacenet-0.68.0-float-a3';
 const int kFaceIn = 112, kFaceDim = 128;
 const String _kAsset = 'assets/models/mobile_facenet.tflite';
 const Duration _kRunTimeout = Duration(seconds: 30);

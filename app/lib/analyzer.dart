@@ -16,13 +16,16 @@ import 'score.dart';
 class Shot {
   final AssetEntity a; final int year; final DateTime date;
   int sharp = 0, expo = 0, faces = 0; int hash = 0; double? smile, eyes; double tech = 0, faceArea = 0; List<double>? fb; // smile/eyes null = not measured; fb = largest face [l,t,r,b] 0..1
+  int dw = 0, dh = 0, detFails = 0; String? detErr; // face detection: size of the image it ran on (0 = unknown); detErr = short error text when it failed (then faces 0 = not measured); detFails see detRetry (cache.dart)
   bool dup = false; Uint8List? faceCrop; Uint8List? thumb;
   List<FaceRec>? faceRecs; // eligible faces, largest first, with embeddings. null = not measured (no model, or detection failed); empty = measured, none eligible
   Shot(this.a, this.date) : year = date.year;
   bool get big => a.width * a.height > 3000000;
   void score() => tech = techScore(sharp: sharp, expo: expo, faces: faces, smile: smile, eyes: eyes, big: big);
-  ShotRec toRec() => ShotRec(m: a.modifiedDateSecond ?? 0, sharp: sharp, expo: expo, faces: faces, hash: hash, smile: smile, eyes: eyes, faceArea: faceArea, fb: fb);
-  void apply(ShotRec r) { sharp = r.sharp; expo = r.expo; faces = r.faces; hash = r.hash; smile = r.smile; eyes = r.eyes; faceArea = r.faceArea; fb = r.fb == null ? null : [...r.fb!]; score(); }
+  /// Faces were measured: detection ran (false when it failed, see [detErr]).
+  bool get facesMeasured => detErr == null;
+  ShotRec toRec() => ShotRec(m: a.modifiedDateSecond ?? 0, sharp: sharp, expo: expo, faces: faces, hash: hash, smile: smile, eyes: eyes, faceArea: faceArea, fb: fb, dw: dw, dh: dh, de: detErr, dn: detFails);
+  void apply(ShotRec r) { sharp = r.sharp; expo = r.expo; faces = r.faces; hash = r.hash; smile = r.smile; eyes = r.eyes; faceArea = r.faceArea; fb = r.fb == null ? null : [...r.fb!]; dw = r.dw; dh = r.dh; detErr = r.de; detFails = r.dn; score(); }
 }
 
 /// Sharpness (Laplacian variance) and exposure on a 160px gray copy, dHash 9x8, and the decoded size. Pure: runs inside Isolate.run.
@@ -41,6 +44,64 @@ class Shot {
   return (sharp: sharp, expo: expo, hash: bits, w: im.width, h: im.height);
 }
 
+/// Face detection runs on a gallery thumbnail whose short side is this many pixels (photo_manager on Android asks Glide for [px] x [px] without a
+/// transform, so the short side comes out at [px]; capped by the original's short side, see [capPx]). On a 4:3 photo that is 2731x2048: a face 3% of
+/// the picture's width is about 82 px wide in landscape and 61 px in portrait (ML Kit's guidance is about 100x100 px for reliable detection; it adds
+/// that the minimum face size is not a hard limit). The pixel statistics stay on the 640px thumbnail.
+const int kDetectPx = 2048;
+/// ML Kit minFaceSize: smallest head width searched, as a fraction of the image width (ML Kit's default is 0.1; 0.11.1 used 0.08, which skipped every face
+/// of a group photo where each face is about 3% of the width).
+const double kDetectMinFace = 0.02;
+/// JPEG quality of the detection image: high, so small faces keep their detail.
+const int kDetectQ = 90;
+
+/// The thumbnail size to request: [want], but not more than the short side of the original ([w] x [h]; unknown sizes, 0, leave [want]), so a small
+/// original is never upscaled. At least 64.
+int capPx(int want, int w, int h) => math.max(64, (w > 0 && h > 0) ? math.min(want, math.min(w, h)) : want);
+
+/// Width and height from a JPEG's frame header (SOF0..SOF15 except DHT/JPG/DAC), without decoding the pixels; null when [b] is not a JPEG or has no frame header. Pure.
+({int w, int h})? jpegSize(Uint8List b) {
+  if (b.length < 4 || b[0] != 0xFF || b[1] != 0xD8) return null;
+  var i = 2;
+  while (i + 3 < b.length) {
+    if (b[i] != 0xFF) { i++; continue; }
+    final m = b[i + 1];
+    if (m == 0xFF) { i++; continue; }
+    if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; } // markers without a length
+    if (m == 0xD9 || m == 0xDA) return null; // end of image, or start of scan before any frame header
+    final len = (b[i + 2] << 8) | b[i + 3];
+    if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+      if (i + 8 >= b.length) return null;
+      final h = (b[i + 5] << 8) | b[i + 6], w = (b[i + 7] << 8) | b[i + 8];
+      return w > 0 && h > 0 ? (w: w, h: h) : null;
+    }
+    i += 2 + len;
+  }
+  return null;
+}
+
+/// A box in pixels of a [w] x [h] image as [l,t,r,b] normalised 0..1 (clamped). Normalised boxes are the same on every thumbnail of the photo
+/// (they all keep its aspect ratio), so a box measured on the detection image crops the 640px thumbnail ([cropFaceBytes]) at the same place.
+List<double> normBox(double l, double t, double r, double b, int w, int h) => [(l / w).clamp(0.0, 1.0), (t / h).clamp(0.0, 1.0), (r / w).clamp(0.0, 1.0), (b / h).clamp(0.0, 1.0)];
+
+/// What a Shot keeps from detection on a [w] x [h] image: the face count, smile and eyes of the prominent faces ([prominent]), the largest face's
+/// area as a share of the image and its normalised box. No face: 0, null, null, 0, null. Pure.
+({int faces, double? smile, double? eyes, double faceArea, List<double>? fb}) faceSummary(List<RawFace> fs, int w, int h) {
+  if (fs.isEmpty) return (faces: 0, smile: null, eyes: null, faceArea: 0, fb: null);
+  final pr = prominent([for (final f in fs) (area: (f.r - f.l) * (f.b - f.t), smile: f.smile, eyes: f.eyes)]);
+  final big = fs.reduce((a, b) => (a.r - a.l) * (a.b - a.t) >= (b.r - b.l) * (b.b - b.t) ? a : b);
+  return (faces: fs.length, smile: pr.smile, eyes: pr.eyes, faceArea: (big.r - big.l) * (big.b - big.t) / (w * h), fb: normBox(big.l, big.t, big.r, big.b, w, h));
+}
+
+/// Short technical text of a detection error for the reason screen: its type and the first 120 characters of its text, on one line.
+String errText(Object e) {
+  final t = '$e'.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return '${e.runtimeType}: ${t.length > 120 ? t.substring(0, 120) : t}';
+}
+
+/// Thumbnail size for a face crop of box [fb] (normalised): large enough that the face is about 120 px wide, from 640 up to [kDetectPx].
+int cropPx(List<double> fb) { final fw = fb.length < 4 ? 0.0 : fb[2] - fb[0]; return fw <= 0 || !fw.isFinite ? 640 : (120 / fw).ceil().clamp(640, kDetectPx); }
+
 /// Face crop for the face screen: box [fb] (normalised l,t,r,b) padded by 35% of its larger side, 192px wide JPEG. Null when the bytes do not decode or the box is too small. Pure: runs inside Isolate.run.
 Uint8List? cropFaceBytes(Uint8List jpeg, List<double> fb) {
   img.Image? im; try { im = img.decodeJpg(jpeg) ?? img.decodeImage(jpeg); } catch (_) { im = null; } if (im == null || fb.length < 4) return null;
@@ -53,15 +114,18 @@ Uint8List? cropFaceBytes(Uint8List jpeg, List<double> fb) {
   return Uint8List.fromList(img.encodeJpg(img.copyResize(c, width: 192), quality: 80));
 }
 
-/// A detected face in pixels of the analysed thumbnail. Landmarks are named by side in the image (eyeL = the eye with the smaller x), not by ML Kit's names.
+/// A detected face in pixels of the detection image ([kDetectPx]). Landmarks are named by side in the image (eyeL = the eye with the smaller x), not by ML Kit's names.
 typedef RawFace = ({double l, double t, double r, double b, double? yaw, Pt? eyeL, Pt? eyeR, Pt? nose, Pt? mouthL, Pt? mouthR, double? smile, double? eyes});
 
-/// Eligibility for recognition (opening values): box width in thumbnail pixels, |head yaw| in degrees.
-const double kFaceMinWidth = 56, kFaceMaxYaw = 35;
+/// Eligibility for recognition: box width in pixels of the image the face was detected and aligned on (the detection image, never an upscaled
+/// thumbnail), |head yaw| in degrees. 40 px: the eyes are then about 15 px apart and the aligned crop puts them 35 px apart in 112x112, an upscale
+/// of about 2.3; below that the crop is mostly interpolation. On a 2048 px short side this is 2% of it, so faces of about 3% of the width qualify.
+/// 0.11.1 used 56 px on the 640px thumbnail (about 9% of its width). Opening values, not tuned on real photos.
+const double kFaceMinPx = 40, kFaceMaxYaw = 35;
 
-/// Faces usable for recognition: wide enough, not turned too far (null yaw passes), both eyes found. Largest first, at most [max].
-List<RawFace> eligibleFaces(List<RawFace> faces, {int max = 6}) =>
-    ([for (final f in faces) if (f.r - f.l >= kFaceMinWidth && (f.yaw == null || f.yaw!.abs() <= kFaceMaxYaw) && f.eyeL != null && f.eyeR != null) f]..sort((a, b) => (b.r - b.l).compareTo(a.r - a.l))).take(max).toList();
+/// Faces usable for recognition: at least [minW] px wide, not turned too far (null yaw passes), both eyes found. Largest first, at most [max].
+List<RawFace> eligibleFaces(List<RawFace> faces, {int max = 6, double minW = kFaceMinPx}) =>
+    ([for (final f in faces) if (f.r - f.l >= minW && (f.yaw == null || f.yaw!.abs() <= kFaceMaxYaw) && f.eyeL != null && f.eyeR != null) f]..sort((a, b) => (b.r - b.l).compareTo(a.r - a.l))).take(max).toList();
 
 /// The five template slots of face_align (image-left eye, image-right eye, nose, image-left mouth corner, image-right mouth corner) from two eyes and two mouth corners in any order.
 /// Sides are decided by x only (ML Kit names are the subject's and differ between cameras). Non-finite points are dropped. A lone mouth corner is placed by x against the eyes' middle, or dropped with fewer than two eyes.
@@ -88,13 +152,14 @@ Uint8List? _alignOne(img.Image? im, List<Pt?> m) {
 }
 
 /// Face records of the eligible faces [el] whose aligned crops (indexes [idx] into [el]) were embedded as [vs] (parallel to [idx]). A face whose embedding failed is skipped.
-/// Null (not measured) when there were crops and every embedding failed: a run that fails means "not measured", never "no faces". Box normalised by [w] x [h]; q = box width * [sharp]. Pure.
+/// Null (not measured) when there were crops and every embedding failed: a run that fails means "not measured", never "no faces". Box normalised by [w] x [h]
+/// (the detection image the boxes are in); q = box width in those pixels * [sharp]. Pure.
 List<FaceRec>? faceRecsOf(List<RawFace> el, List<int> idx, List<Float32List?> vs, int w, int h, int sharp) {
   if (idx.isNotEmpty && vs.every((v) => v == null)) return null;
   final out = <FaceRec>[];
   for (int k = 0; k < idx.length && k < vs.length; k++) {
     final v = vs[k], f = el[idx[k]]; if (v == null) continue;
-    out.add(FaceRec(b: [(f.l / w).clamp(0.0, 1.0), (f.t / h).clamp(0.0, 1.0), (f.r / w).clamp(0.0, 1.0), (f.b / h).clamp(0.0, 1.0)], e: quantize(v), smile: f.smile, eyes: f.eyes, q: (f.r - f.l) * sharp));
+    out.add(FaceRec(b: normBox(f.l, f.t, f.r, f.b, w, h), e: quantize(v), smile: f.smile, eyes: f.eyes, q: (f.r - f.l) * sharp));
   }
   return out;
 }
@@ -104,7 +169,12 @@ double? _eyesOf(double? l, double? r) => (l != null && r != null) ? math.min(l, 
 class Analyzer {
   /// The face embedding model, set once by the app. Null or not ok: no embeddings (faceRecs stays null).
   static FaceModel? model;
-  static final FaceDetector _det = FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08));
+  /// Photo analysis: accurate mode (ML Kit: "tends to detect more faces"; Euler Y is guaranteed only in it), small faces searched ([kDetectMinFace]).
+  static final FaceDetector _det = FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.accurate, minFaceSize: kDetectMinFace));
+  /// Book layout focus ([faceUnion]) only: the 0.11.1 settings, fast, on page images.
+  static final FaceDetector _detFast = FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08));
+  /// Longest wait for one detection; a hang then counts as a failed detection, not as "no faces".
+  static const Duration _detTimeout = Duration(seconds: 30);
   static Directory? _tmp;
 
   /// Metadata only: all gallery photos newest first (screenshots and tiny images skipped).
@@ -152,7 +222,8 @@ class Analyzer {
     return (l: bb.left, t: bb.top, r: bb.right, b: bb.bottom, yaw: e.headEulerAngleY, eyeL: s[0], eyeR: s[1], nose: s[2], mouthL: s[3], mouthR: s[4], smile: e.smilingProbability, eyes: _eyesOf(e.leftEyeOpenProbability, e.rightEyeOpenProbability));
   }
 
-  /// Eligible faces aligned (one isolate run) and embedded (two per model run). A face whose alignment or embedding fails is skipped; null when the model stops working meanwhile. Box normalised by the thumbnail size [w] x [h]; q = box width in thumbnail pixels * sharpness.
+  /// Eligible faces aligned (one isolate run, on the detection image [data] the landmarks are in) and embedded (two per model run). A face whose alignment or embedding
+  /// fails is skipped; null when the model stops working meanwhile. Box normalised by the detection image size [w] x [h]; q = box width in its pixels * sharpness.
   static Future<List<FaceRec>?> _recs(FaceModel m, Uint8List data, List<RawFace> raws, int w, int h, int sharp) async {
     final el = eligibleFaces(raws); if (el.isEmpty) return [];
     final crops = await _align(data, [for (final f in el) [f.eyeL, f.eyeR, f.nose, f.mouthL, f.mouthR]]);
@@ -162,32 +233,35 @@ class Analyzer {
     return faceRecsOf(el, idx, vs, w, h, sharp);
   }
 
-  /// Gallery thumbnail and ML Kit on this isolate (plugins); pixel maths through Isolate.run. Smile and eyes come from the prominent faces only.
+  /// Gallery thumbnails and ML Kit on this isolate (plugins); pixel maths through Isolate.run. Pixel statistics on the 640px thumbnail (false when it fails:
+  /// a failed analysis). Faces on a second thumbnail of [kDetectPx] short side ([capPx]), in accurate mode; smile and eyes come from the prominent faces only.
+  /// A detection that fails (no image, an ML Kit error, a hang) leaves the faces not measured and keeps [errText] in [Shot.detErr]: never "0 faces".
   /// With a working [model], also the eligible faces with their embeddings ([Shot.faceRecs]); a failure there leaves the other measurements as they are.
+  /// The detection image stays inside this method (the agent gets its own small thumbnails, see _rankThumb in main.dart).
   static Future<bool> analyze(Shot s) async {
     final data = await thumb(s.a, 640); if (data == null) return false;
     final p = await _stats(data); if (p == null) return false;
-    s.sharp = p.sharp; s.expo = p.expo; s.hash = p.hash; s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; s.faceRecs = null;
+    s.sharp = p.sharp; s.expo = p.expo; s.hash = p.hash; s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; s.faceRecs = null; s.dw = 0; s.dh = 0; s.detErr = null;
+    Uint8List? big; List<RawFace>? raws;
     try {
-      _tmp ??= await getTemporaryDirectory(); final f = File('${_tmp!.path}/a.jpg'); await f.writeAsBytes(data, flush: true);
-      final faces = await _det.processImage(InputImage.fromFilePath(f.path)); s.faces = faces.length;
-      if (faces.isNotEmpty) {
-        final pr = prominent([for (final e in faces) (area: e.boundingBox.width * e.boundingBox.height, smile: e.smilingProbability, eyes: _eyesOf(e.leftEyeOpenProbability, e.rightEyeOpenProbability))]);
-        s.smile = pr.smile; s.eyes = pr.eyes;
-        final r = faces.reduce((a, b) => a.boundingBox.width * a.boundingBox.height >= b.boundingBox.width * b.boundingBox.height ? a : b).boundingBox;
-        s.faceArea = r.width * r.height / (p.w * p.h);
-        s.fb = [(r.left / p.w).clamp(0.0, 1.0), (r.top / p.h).clamp(0.0, 1.0), (r.right / p.w).clamp(0.0, 1.0), (r.bottom / p.h).clamp(0.0, 1.0)];
-      }
-      final m = model;
-      if (m != null && m.ok) { try { s.faceRecs = await _recs(m, data, [for (final e in faces) _raw(e)], p.w, p.h, s.sharp); } catch (_) {} }
-    } catch (_) {}
+      big = await thumb(s.a, capPx(kDetectPx, s.a.width, s.a.height), q: kDetectQ); if (big == null) throw StateError('no detection image from the gallery');
+      final sz = jpegSize(big); if (sz == null) throw StateError('detection image is not a readable JPEG (${big.length} bytes)');
+      s.dw = sz.w; s.dh = sz.h;
+      _tmp ??= await getTemporaryDirectory(); final f = File('${_tmp!.path}/a.jpg'); await f.writeAsBytes(big, flush: true);
+      final faces = await _det.processImage(InputImage.fromFilePath(f.path)).timeout(_detTimeout);
+      raws = [for (final e in faces) _raw(e)];
+      final fs = faceSummary(raws, sz.w, sz.h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb;
+    } catch (e) { s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null; }
+    final m = model;
+    if (raws != null && big != null && m != null && m.ok) { try { s.faceRecs = await _recs(m, big, raws, s.dw, s.dh, s.sharp); } catch (_) {} }
     s.score();
     return true;
   }
 
-  /// Face crop for the face screen only: the 640px thumbnail (same as analysis), cropped off the UI isolate.
+  /// Face crop for the face screen only: a gallery thumbnail big enough for the face ([cropPx], capped by the original), cropped off the UI isolate.
+  /// [fb] is normalised, so it lands on the same place on any thumbnail of the photo.
   static Future<Uint8List?> cropFace(AssetEntity a, List<double> fb) async {
-    final data = await thumb(a, 640); if (data == null) return null;
+    final data = await thumb(a, capPx(cropPx(fb), a.width, a.height)); if (data == null) return null;
     return _crop(data, fb);
   }
 
@@ -203,7 +277,7 @@ class Analyzer {
   /// Union of all faces in an image (PNG bytes, [w] x [h] pixels) as a normalised rect, or null.
   static Future<Rect?> faceUnion(Uint8List png, int w, int h) async {
     _tmp ??= await getTemporaryDirectory(); final f = File('${_tmp!.path}/f.png'); await f.writeAsBytes(png, flush: true);
-    final faces = await _det.processImage(InputImage.fromFilePath(f.path)); if (faces.isEmpty) return null;
+    final faces = await _detFast.processImage(InputImage.fromFilePath(f.path)); if (faces.isEmpty) return null;
     double l = 1e9, t = 1e9, r = -1, b = -1;
     for (final fc in faces) { final bb = fc.boundingBox; l = math.min(l, bb.left); t = math.min(t, bb.top); r = math.max(r, bb.right); b = math.max(b, bb.bottom); }
     // heads are taller than the detector box: add room above

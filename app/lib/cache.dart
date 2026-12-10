@@ -2,7 +2,8 @@
 import 'dart:convert';
 import 'dart:io';
 
-const int kAnalysisVersion = 3;
+/// 4 (0.11.2): faces measured on the large detection image (kDetectPx in analyzer.dart) in accurate mode, and the detection outcome kept per photo.
+const int kAnalysisVersion = 4;
 
 /// FNV-1a 32-bit over the UTF-8 bytes, 8 hex chars. Stable across runs (unlike String.hashCode).
 String shortKey(String s) {
@@ -16,15 +17,19 @@ class ShotRec {
   final double? smile, eyes;
   final double faceArea;
   final List<double>? fb; // [l,t,r,b] normalised 0..1
-  const ShotRec({required this.m, required this.sharp, required this.expo, required this.faces, required this.hash, this.smile, this.eyes, this.faceArea = 0, this.fb});
+  /// Face detection: [dw] x [dh] = pixels of the image it ran on (0 = unknown); [de] = short error text when it failed (null = it ran; then [faces] 0 means "no face found",
+  /// with [de] it means "not measured"); [dn] = scans in a row in which it failed for this photo at this modified time (see [detRetry]).
+  final int dw, dh, dn;
+  final String? de;
+  const ShotRec({required this.m, required this.sharp, required this.expo, required this.faces, required this.hash, this.smile, this.eyes, this.faceArea = 0, this.fb, this.dw = 0, this.dh = 0, this.de, this.dn = 0});
 
-  Map<String, dynamic> toJson() => {'m': m, 'sh': sharp, 'ex': expo, 'f': faces, 'h': hash, 'sm': smile, 'ey': eyes, 'fa': faceArea, 'fb': fb};
+  Map<String, dynamic> toJson() => {'m': m, 'sh': sharp, 'ex': expo, 'f': faces, 'h': hash, 'sm': smile, 'ey': eyes, 'fa': faceArea, 'fb': fb, 'dw': dw, 'dh': dh, if (de != null) 'de': de, if (dn > 0) 'dn': dn};
 
   static ShotRec fromJson(Map j) {
     final fb = j['fb'];
     return ShotRec(m: (j['m'] as num).toInt(), sharp: (j['sh'] as num).toInt(), expo: (j['ex'] as num).toInt(), faces: (j['f'] as num).toInt(), hash: (j['h'] as num).toInt(),
         smile: (j['sm'] as num?)?.toDouble(), eyes: (j['ey'] as num?)?.toDouble(), faceArea: (j['fa'] as num?)?.toDouble() ?? 0,
-        fb: fb is List ? fb.map((e) => (e as num).toDouble()).toList() : null);
+        fb: fb is List ? fb.map((e) => (e as num).toDouble()).toList() : null, dw: (j['dw'] as num?)?.toInt() ?? 0, dh: (j['dh'] as num?)?.toInt() ?? 0, de: j['de'] as String?, dn: (j['dn'] as num?)?.toInt() ?? 0);
   }
 }
 
@@ -162,6 +167,14 @@ class ScanCache {
 
 /// Failed scans after which a photo whose analysis keeps failing is given up: the scan where it first failed plus 2 later scans.
 const int kFailTries = 3;
+
+/// Face detection failed for a photo ([err] set) in [fails] scans so far: it is analysed again in a later session while [fails] < [kFailTries]
+/// ([detRetry]); after that it counts as scanned ([detGaveUp]) until it changes, a full rescan or an analysis-version change. Counted in every
+/// scan that stored the photo's record, also when detection failed for every photo (a device where it never works must not be rescanned forever).
+bool detRetry(String? err, int fails) => err != null && fails < kFailTries;
+bool detGaveUp(String? err, int fails) => err != null && fails >= kFailTries;
+/// Failed scans of detection after this one: 0 when it ran ([err] null), otherwise one more than the photo's earlier record [prev] holds.
+int detFailCount(ShotRec? prev, String? err) => err == null ? 0 : (prev?.de != null ? prev!.dn : 0) + 1;
 
 /// Prune guard over [cached] ids against [live]: [gone] = how many would be dropped; not [ok] when that is more than half of them and more than 50
 /// (a listing that suddenly lacks most known photos, such as limited access reported as full or a broken listing, must not wipe the stores),

@@ -26,11 +26,22 @@ RawFace face(double w, {double l = 0, double? yaw = 0, bool eyes = true, bool on
 }
 
 void main() {
-  test('kAnalysisVersion is 3', () { expect(kAnalysisVersion, 3); });
+  test('kAnalysisVersion is 4', () { expect(kAnalysisVersion, 4); });
 
-  test('eligibleFaces: width 56 kept, 55 dropped', () {
-    expect(eligibleFaces([face(55)]), isEmpty);
-    expect(eligibleFaces([face(56)]).length, 1);
+  test('eligibleFaces: width 40 px of the detection image kept, 39 dropped', () {
+    expect(kFaceMinPx, 40);
+    expect(eligibleFaces([face(39)]), isEmpty);
+    expect(eligibleFaces([face(40)]).length, 1);
+  });
+
+  test('eligibleFaces at the new scale: six faces each 3% of a 2731x2048 landscape (82 px) or a 2048x2731 portrait (61 px) all qualify; 2% of a portrait (41 px) too, 1.5% (31 px) not', () {
+    for (final w in [2731, 2048]) {
+      final fs = [for (int i = 0; i < 6; i++) face(w * 0.03, l: i * w * 0.1)];
+      expect(eligibleFaces(fs).length, 6, reason: 'width $w');
+    }
+    expect(eligibleFaces([face(2048 * 0.02)]).length, 1);
+    expect(eligibleFaces([face(2048 * 0.015)]), isEmpty);
+    expect(eligibleFaces([face(30)], minW: 30).length, 1);
   });
 
   test('eligibleFaces: |yaw| up to 35 kept, 36 dropped, null yaw kept', () {

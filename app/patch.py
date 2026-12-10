@@ -17,6 +17,12 @@ for g in ['android/app/build.gradle', 'android/app/build.gradle.kts']:
               if g.endswith('.kts') else
               "signingConfigs { debug { def ks = System.getenv('SMY_KEYSTORE'); if (ks && file(ks).exists()) { storeFile file(ks); storePassword 'android'; keyAlias 'androiddebugkey'; keyPassword 'android' } } }")
         t = re.sub(r'(\n[ \t]*)buildTypes \{', lambda m: m.group(1) + sc + m.group(1) + 'buildTypes {', t, count=1)
+    # No R8 minification and no resource shrinking in release (Flutter's Gradle plugin turns both on for every release build). 0.11.1 reported no face on any photo and nobody
+    # could see why; ML Kit's AARs ship their own keep rules, but whether they cover everything its bundled face detector needs was not established, so this rules shrinking out.
+    # The plugin sets both when it is applied, before the android block is evaluated, so the values set here win. Added once.
+    if 'isMinifyEnabled = false' not in t and 'minifyEnabled false' not in t:
+        off = 'isMinifyEnabled = false; isShrinkResources = false' if g.endswith('.kts') else 'minifyEnabled false; shrinkResources false'
+        t = re.sub(r'(buildTypes \{\s*\n([ \t]*)release \{[^\n]*\n)', lambda m: m.group(1) + m.group(2) + '    ' + off + '\n', t, count=1)
     open(g, 'w').write(t)
 p = 'ios/Runner/Info.plist'
 t = open(p).read()

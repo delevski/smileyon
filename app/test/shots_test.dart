@@ -95,7 +95,7 @@ void main() {
   s('07_results', () => painted(Stage.results));
   s('07a_results_people', () => _chosen(painted(Stage.results)..demoScanned = 240..demoTotal = 1459));
   s('08_results_2023', () => painted(Stage.results), act: (t) async { await t.drag(find.byKey(const ValueKey('hero-2024')), const Offset(0, -560)); });
-  s('09_why', () => painted(Stage.results), act: (t) async { await t.tap(find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text))); });
+  s('09_why', () => painted(Stage.results)..results[2024]!.first.s.dw = 2731..results[2024]!.first.s.dh = 2048, act: (t) async { await t.tap(find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text))); });
   s('10_album', () => painted(Stage.results, tab: 1));
   s('11_book', () => painted(Stage.results, tab: 2));
   s('12_cover_editor', () => painted(Stage.results, tab: 2), act: (t) async { await t.tap(find.text('עיצוב כריכה')); });
@@ -105,5 +105,8 @@ void main() {
   s('16_results_new_photos', () => painted(Stage.results)..newCount = 7);
   s('02b_years_people_choose', () => painted(Stage.years)..people.on = true, act: (t) async { await t.drag(find.text('תמונות לשנה:'), const Offset(0, -300)); });
   s('02a_years_people', () => _chosen(painted(Stage.years)), act: (t) async { await t.drag(find.text('תמונות לשנה:'), const Offset(0, -300)); });
+  s('18_why_detect_failed', () => painted(Stage.results)..results[2024]!.first.s.smile = null..results[2024]!.first.s.eyes = null..results[2024]!.first.s.dw = 2731..results[2024]!.first.s.dh = 2048
+      ..results[2024]!.first.s.detErr = 'PlatformException: PlatformException(FaceDetectorError, demo error text (fictional), null, null)', act: (t) async { await t.tap(find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text))); for (int i = 0; i < 10; i++) { await t.pump(const Duration(milliseconds: 100)); } await t.drag(find.text('למה נבחרה?'), const Offset(0, -600)); for (int i = 0; i < 10; i++) { await t.pump(const Duration(milliseconds: 100)); } });
+  s('19_results_detect_failed', () => painted(Stage.results)..msg = 'זיהוי הפנים נכשל ב-37 תמונות');
   s('17_why_not_measured', () => painted(Stage.results)..results[2024]!.first.s.smile = null..results[2024]!.first.s.eyes = null, act: (t) async { await t.tap(find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text))); });
 }

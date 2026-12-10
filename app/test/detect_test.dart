@@ -1,0 +1,149 @@
+// Face detection on the large image (0.11.2): the pure rules around it, the failed-versus-zero distinction through the cache, the Hebrew scene labels
+// and the reason screen footnote. ML Kit and the gallery cannot run here. Demo data only: fictional ids, images generated in code, made-up error texts.
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
+import 'package:smileyon_app/analyzer.dart';
+import 'package:smileyon_app/api.dart';
+import 'package:smileyon_app/cache.dart';
+import 'package:smileyon_app/face_align.dart';
+import 'package:smileyon_app/main.dart';
+import 'package:smileyon_app/ui.dart';
+import 'demo.dart';
+
+Uint8List jpg(int w, int h) => Uint8List.fromList(img.encodeJpg(img.Image(width: w, height: h), quality: 80));
+
+RawFace rf(double l, double t, double r, double b, {double? smile, double? eyes}) {
+  final Pt e1 = (x: l + (r - l) * 0.3, y: t + (b - t) * 0.4), e2 = (x: l + (r - l) * 0.7, y: t + (b - t) * 0.4);
+  return (l: l, t: t, r: r, b: b, yaw: 0, eyeL: e1, eyeR: e2, nose: null, mouthL: null, mouthR: null, smile: smile, eyes: eyes);
+}
+
+Finder badge() => find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text));
+
+void main() {
+  setUpAll(loadFonts);
+  test('kDetectPx 2048, accurate-mode minFaceSize 0.02', () { expect(kDetectPx, 2048); expect(kDetectMinFace, 0.02); });
+
+  test('capPx: the wanted size, never above the original short side (no upscaling); unknown sizes keep the wanted size', () {
+    expect(capPx(2048, 4000, 3000), 2048); expect(capPx(2048, 3000, 4000), 2048);
+    expect(capPx(2048, 1600, 1200), 1200); expect(capPx(2048, 0, 0), 2048); expect(capPx(2048, 10, 10), 64);
+  });
+
+  test('jpegSize reads the frame header without decoding; non-JPEG or truncated bytes give null', () {
+    expect(jpegSize(jpg(273, 205)), (w: 273, h: 205));
+    expect(jpegSize(jpg(205, 273)), (w: 205, h: 273));
+    expect(jpegSize(Uint8List.fromList(img.encodePng(img.Image(width: 4, height: 4)))), isNull);
+    expect(jpegSize(Uint8List.fromList([0xFF, 0xD8, 0xFF])), isNull);
+    final b = jpg(64, 48); expect(jpegSize(Uint8List.sublistView(b, 0, 20)), isNull);
+  });
+
+  test('faceSummary: no face gives 0 / null / null / 0 / null; with faces the count, prominent smile and eyes, and the largest box normalised by the detection image', () {
+    final z = faceSummary(const [], 2731, 2048);
+    expect([z.faces, z.smile, z.eyes, z.faceArea, z.fb], [0, null, null, 0, null]);
+    final fs = [for (int i = 0; i < 6; i++) rf(200.0 + i * 400, 900, 282.0 + i * 400, 1000, smile: 0.8, eyes: 0.9)] + [rf(2300, 400, 2400, 520, smile: 0.2, eyes: 0.4)];
+    final s = faceSummary(fs, 2731, 2048);
+    expect(s.faces, 7);
+    expect(s.fb, [2300 / 2731, 400 / 2048, 2400 / 2731, 520 / 2048]); expect(s.faceArea, closeTo(100 * 120 / (2731 * 2048), 1e-12));
+    expect(s.smile, closeTo((0.8 * 6 + 0.2) / 7, 1e-9)); expect(s.eyes, 0.4); // every face is at least 40% of the largest: all are prominent
+  });
+
+  test('coordinates: a box found on the detection image crops the same place on the 640px thumbnail (normalised boxes, same aspect)', () {
+    // a 2731x2048 "detection image" and an 853x640 "thumbnail" of the same fictional scene: a red square at the same relative place
+    img.Image scene(int w, int h) { final im = img.Image(width: w, height: h); img.fill(im, color: img.ColorRgb8(20, 20, 200)); img.fillRect(im, x1: (w * 0.60).round(), y1: (h * 0.40).round(), x2: (w * 0.63).round(), y2: (h * 0.44).round(), color: img.ColorRgb8(230, 10, 10)); return im; }
+    final big = scene(2731, 2048), fb = faceSummary([rf(2731 * 0.60, 2048 * 0.40, 2731 * 0.63, 2048 * 0.44)], big.width, big.height).fb!;
+    final crop = img.decodeJpg(cropFaceBytes(Uint8List.fromList(img.encodeJpg(scene(853, 640), quality: 95)), fb)!)!;
+    final c = crop.getPixel(crop.width ~/ 2, crop.height ~/ 2); expect(c.r, greaterThan(150)); expect(c.b, lessThan(100)); // the centre of the crop is the square
+    final e = crop.getPixel(1, 1); expect(e.b, greaterThan(150)); // padding around it is background
+  });
+
+  test('cropPx: big enough for a face about 120 px wide, between 640 and kDetectPx', () {
+    expect(cropPx([0.1, 0.1, 0.4, 0.4]), 640); expect(cropPx([0.5, 0.5, 0.53, 0.55]), 2048); expect(cropPx([0.5, 0.5, 0.625, 0.6]), 960); expect(cropPx(const []), 640);
+  });
+
+  test('faceRecsOf: boxes normalised by the detection image, q in its pixels', () {
+    final v = demoVector(0, 1), recs = faceRecsOf([rf(1000, 800, 1060, 870)], [0], [v], 2731, 2048, 50)!;
+    expect(recs.single.b, [1000 / 2731, 800 / 2048, 1060 / 2731, 870 / 2048]); expect(recs.single.q, 60 * 50);
+  });
+
+  test('errText: type and the first 120 characters on one line', () {
+    final t = errText(StateError('demo\n  failure ${'x' * 200}'));
+    expect(t.startsWith('StateError: Bad state: demo failure xxx'), isTrue); expect(t.length, 'StateError: '.length + 120); expect(t.contains('\n'), isFalse);
+  });
+
+  group('failed versus zero through the cache', () {
+    late Directory dir; late String path;
+    setUp(() { dir = Directory.systemTemp.createTempSync(); path = '${dir.path}/scan_cache.json'; });
+    tearDown(() { dir.deleteSync(recursive: true); });
+
+    test('a photo whose detection failed comes back not measured with its error; one where it ran and found nobody comes back as 0 measured faces', () async {
+      final c = ScanCache(path);
+      final failed = demoShot(1, 2024)..faces = 0..smile = null..eyes = null..fb = null..dw = 2731..dh = 2048..detErr = 'PlatformException: PlatformException(FaceDetectorError, demo error text, null, null)'..detFails = 2;
+      final none = demoShot(2, 2024)..faces = 0..smile = null..eyes = null..fb = null..dw = 2048..dh = 2731..detErr = null..detFails = 0;
+      c.putShot('f', failed.toRec()); c.putShot('n', none.toRec()); await c.save();
+      final d = ScanCache(path); await d.load();
+      final f2 = demoShot(3, 2023)..apply(d.shot('f', failed.a.modifiedDateSecond ?? 0)!), n2 = demoShot(4, 2023)..apply(d.shot('n', none.a.modifiedDateSecond ?? 0)!);
+      expect(f2.facesMeasured, isFalse); expect(f2.detErr, failed.detErr); expect(f2.detFails, 2); expect([f2.dw, f2.dh], [2731, 2048]);
+      expect(n2.facesMeasured, isTrue); expect(n2.faces, 0); expect(n2.detFails, 0); expect([n2.dw, n2.dh], [2048, 2731]);
+      final j = jsonDecode(File(path).readAsStringSync()) as Map; expect((j['shots'] as Map)['n'].containsKey('de'), isFalse); expect(j['an'], 4);
+    });
+
+    test('a 0.11.1 cache (analysis version 3) loads without throwing: records go, so every photo is analysed again; rankings, picks and the time stay', () async {
+      File(path).writeAsStringSync(jsonEncode({'v': 1, 'an': 3, 't': 7, 'shots': {'a': {'m': 5, 'sh': 1, 'ex': 1, 'f': 0, 'h': 1, 'sm': null, 'ey': null, 'fa': 0, 'fb': null}}, 'fails': {'b': [5, 1]},
+        'ranks': {'a': {'p': 'k', 's': 88, 'f': 1, 'sm': 70, 'ey': 90, 'sc': 'park', 'c': 'כיתוב הדגמה', 'r': ''}}, 'last': {'years': [2024], 'picks': {'2024': [{'id': 'a', 'obj': null}]}}}));
+      final c = ScanCache(path); await c.load();
+      expect(c.shotCount, 0); expect(c.fails('b', 5), 0); expect(c.rank('a', 'k')!.score, 88); expect(c.last!.years, [2024]); expect(c.since, 7);
+    });
+  });
+
+  test('sceneHe: Hebrew for the contract words, nothing for unknown English, Hebrew passes through', () {
+    expect([for (final w in ['beach', 'park', 'home', 'party', 'portrait', 'food', 'street']) sceneHe(w)], ['חוף', 'פארק', 'בית', 'מסיבה', 'דיוקן', 'אוכל', 'רחוב']);
+    expect(sceneHe(' Park '), 'פארק'); expect(sceneHe('zoo-ish'), ''); expect(sceneHe(''), ''); expect(sceneHe('חוץ'), 'חוץ');
+    for (final v in kSceneHe.values) { expect(RegExp(r'[A-Za-z]').hasMatch(v), isFalse, reason: v); }
+  });
+
+  test('detFailLine: nothing for 0, Hebrew for one and for many', () {
+    expect(detFailLine(0), ''); expect(detFailLine(1), 'זיהוי הפנים נכשל בתמונה אחת'); expect(detFailLine(7), 'זיהוי הפנים נכשל ב-7 תמונות');
+  });
+
+  group('reason screen footnote', () {
+    Future<Shot> open(WidgetTester t, void Function(Shot s, Pick p) set) async {
+      phoneView(t); final st = demo(Stage.results); final p = st.results[2024]!.first; set(p.s, p);
+      await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle(); await t.tap(badge()); await t.pumpAndSettle();
+      return p.s;
+    }
+
+    testWidgets('detection ran: device and agent counts and the detection image size, no failure lines', (t) async {
+      await open(t, (s, _) { s..faces = 0..dw = 2731..dh = 2048..detErr = null; });
+      expect(find.textContaining('פנים שזוהו: 0 (מכשיר), 2 (סוכן)'), findsOneWidget);
+      expect(find.text('זיהוי הפנים במכשיר רץ על תמונה ברוחב 2731 ובגובה 2048 פיקסלים'), findsOneWidget);
+      expect(find.text('זיהוי הפנים במכשיר נכשל'), findsNothing); expect(find.text('פרטים טכניים:'), findsNothing);
+    });
+
+    testWidgets('detection failed: not measured, the Hebrew failure line and the labelled technical text', (t) async {
+      const e = 'PlatformException: PlatformException(FaceDetectorError, demo error text for the test, null, null)';
+      await open(t, (s, _) { s..faces = 0..smile = null..eyes = null..dw = 2731..dh = 2048..detErr = e; });
+      expect(find.textContaining('פנים שזוהו: לא נמדד (מכשיר), 2 (סוכן)'), findsOneWidget);
+      expect(find.text('זיהוי הפנים במכשיר נכשל'), findsOneWidget); expect(find.text('פרטים טכניים:'), findsOneWidget);
+      expect(find.byKey(const ValueKey('why-det-err')), findsOneWidget); expect(find.text(e), findsOneWidget);
+      expect(find.text('זיהוי הפנים במכשיר רץ על תמונה ברוחב 2731 ובגובה 2048 פיקסלים'), findsOneWidget);
+    });
+
+    testWidgets('detection failed before an image was read: no size line, still the failure', (t) async {
+      await open(t, (s, _) { s..dw = 0..dh = 0..detErr = 'StateError: Bad state: no detection image from the gallery'; });
+      expect(find.byKey(const ValueKey('why-det-size')), findsNothing); expect(find.text('זיהוי הפנים במכשיר נכשל'), findsOneWidget);
+    });
+
+    testWidgets('the scene shows in Hebrew next to the year; an unknown English word shows nothing', (t) async {
+      for (final (sc, line) in [('park', 'שנה 2024 · פארק'), ('zoo', 'שנה 2024')]) {
+        final st = demo(Stage.results); phoneView(t); final p = st.results[2024]!.first;
+        st.results[2024]![0] = Pick(p.s, RankRow(p.r.i, p.r.score, 0, p.r.faces, p.r.smile, p.r.eyes, sc, p.r.caption, p.r.reason), p.thumb, p.score);
+        await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle(); await t.tap(badge()); await t.pumpAndSettle();
+        expect(find.text(line), findsOneWidget); expect(find.textContaining(sc), findsNothing);
+        await t.binding.handlePopRoute(); await t.pumpAndSettle();
+      }
+    });
+  });
+}

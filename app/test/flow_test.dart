@@ -170,7 +170,22 @@ void main() {
   });
 
   group('scan planning', () {
-    bool sc(String id, {bool faces = true, Set<String> has = const {}, Set<String> tried = const {}, bool failed = false}) => isScanned(id, done: {'demo-a', 'demo-b', 'demo-c'}, faces: faces, hasFaces: has.contains, tried: tried, failed: failed);
+    bool sc(String id, {bool faces = true, Set<String> has = const {}, Set<String> tried = const {}, bool failed = false, bool retry = false}) => isScanned(id, done: {'demo-a', 'demo-b', 'demo-c'}, faces: faces, hasFaces: has.contains, tried: tried, failed: failed, retry: retry);
+    test('a record whose face detection failed and may be retried is analysed again in a later session, not again in the session that tried it', () {
+      expect(sc('demo-a', faces: false, retry: true), isFalse); expect(sc('demo-a', has: {'demo-a'}, retry: true), isFalse);
+      expect(sc('demo-a', retry: true, tried: {'demo-a'}), isTrue); expect(sc('demo-x', retry: true, tried: {'demo-x'}), isFalse);
+    });
+    test('face detection: retried while it failed in fewer than kFailTries scans, then given up (counts as scanned) - planning converges', () {
+      bool plan(String? err, int n, {bool tried = false}) => sc('demo-a', faces: false, tried: tried ? {'demo-a'} : const {}, failed: detGaveUp(err, n), retry: detRetry(err, n));
+      expect(plan(null, 0), isTrue); expect(plan('PlatformException: demo', 1), isFalse); expect(plan('PlatformException: demo', 2), isFalse); expect(plan('PlatformException: demo', 3), isTrue);
+      const e = 'PlatformException: demo'; // a device where detection always fails: each later session's scan stores one more failure, until it is given up
+      ShotRec rec(ShotRec? prev) => ShotRec(m: 1, sharp: 1, expo: 1, faces: 0, hash: 1, de: e, dn: detFailCount(prev, e));
+      var r = rec(null), scans = 1;
+      while (!plan(r.de, r.dn) && scans < 10) { scans++; r = rec(r); }
+      expect(scans, kFailTries); expect(r.dn, kFailTries);
+      final rec0 = r;
+      expect(detFailCount(rec0, null), 0); expect(detFailCount(const ShotRec(m: 1, sharp: 1, expo: 1, faces: 0, hash: 1), 'x'), 1);
+    });
     test('a photo whose analysis failed (this session, or given up) counts as scanned, with or without faces', () {
       expect(sc('demo-x', failed: true), isTrue); expect(sc('demo-x', faces: false, failed: true), isTrue); expect(sc('demo-b', failed: true), isTrue);
       expect(sc('demo-x'), isFalse);

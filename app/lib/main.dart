@@ -113,8 +113,29 @@ class OneRun {
 
 /// Analysed for scan planning: a valid scan record ([done]) and, while faces are measured ([faces]), a face entry ([hasFaces]) or an attempt this session ([tried]).
 /// A photo analysed without the model, or whose faces were dropped, is analysed again; one whose faces could not be measured this session is not retried until the next session.
-/// [failed]: the analysis of the photo failed this session, or failed in [kFailTries] scans ([ScanCache.gaveUp]): it counts as scanned, so it is not planned again and does not keep the coverage row up.
-bool isScanned(String id, {required Set<String> done, required bool faces, required bool Function(String) hasFaces, required Set<String> tried, bool failed = false}) => failed || (done.contains(id) && (!faces || tried.contains(id) || hasFaces(id)));
+/// [failed]: the analysis of the photo failed this session, or failed in [kFailTries] scans ([ScanCache.gaveUp]), or its face detection failed in [kFailTries] scans
+/// ([detGaveUp]): it counts as scanned, so it is not planned again and does not keep the coverage row up.
+/// [retry]: its record says face detection failed and may be tried again ([detRetry]): analysed again in a later session (not again in the one that tried it).
+bool isScanned(String id, {required Set<String> done, required bool faces, required bool Function(String) hasFaces, required Set<String> tried, bool failed = false, bool retry = false}) =>
+    failed || (done.contains(id) && (tried.contains(id) || (!retry && (!faces || hasFaces(id)))));
+
+/// Hebrew labels of the agent's scene words (server.js asks for "one lowercase word like beach/park/home/party/portrait/food/street"; the others are
+/// common answers). A word not listed shows nothing (English on screen is a bug); a value already in Hebrew letters is shown as it is.
+const Map<String, String> kSceneHe = {'beach': 'חוף', 'park': 'פארק', 'home': 'בית', 'party': 'מסיבה', 'portrait': 'דיוקן', 'food': 'אוכל', 'street': 'רחוב',
+  'nature': 'טבע', 'city': 'עיר', 'wedding': 'חתונה', 'birthday': 'יום הולדת', 'travel': 'טיול', 'trip': 'טיול', 'hike': 'טיול', 'pool': 'בריכה', 'sea': 'ים', 'snow': 'שלג',
+  'mountain': 'הרים', 'mountains': 'הרים', 'forest': 'יער', 'garden': 'גינה', 'restaurant': 'מסעדה', 'school': 'בית ספר', 'family': 'משפחה', 'holiday': 'חג', 'sport': 'ספורט',
+  'sports': 'ספורט', 'concert': 'הופעה', 'event': 'אירוע', 'landscape': 'נוף', 'indoor': 'בפנים', 'outdoor': 'בחוץ', 'playground': 'גן שעשועים', 'pet': 'חיית מחמד', 'dog': 'כלב', 'cat': 'חתול', 'kids': 'ילדים'};
+String sceneHe(String scene) { final k = scene.trim().toLowerCase(); final he = kSceneHe[k]; if (he != null) return he; return RegExp(r'^[\u0590-\u05FF ]+$').hasMatch(k) ? k.trim() : ''; }
+
+/// The scan's one line about photos whose face detection failed ('' when none).
+String detFailLine(int n) => n <= 0 ? '' : n == 1 ? 'זיהוי הפנים נכשל בתמונה אחת' : 'זיהוי הפנים נכשל ב-$n תמונות';
+
+/// The footnote lines of the reason screen about faces: found by the device (not measured when detection failed) and by the agent, the size of the
+/// detection image (when known), and when detection failed the Hebrew line and the technical error text ([err], the one non-Hebrew text on screen).
+({String counts, String? size, String? err}) whyFaceLines(Shot s, RankRow r) => (
+      counts: 'פנים שזוהו: ${s.facesMeasured ? '${s.faces}' : 'לא נמדד'} (מכשיר), ${r.faces} (סוכן). חיוך לפי הסוכן: ${r.smile ?? 'לא נמדד'}, עיניים: ${r.eyes ?? 'לא נמדד'}',
+      size: s.dw > 0 && s.dh > 0 ? 'זיהוי הפנים במכשיר רץ על תמונה ברוחב ${s.dw} ובגובה ${s.dh} פיקסלים' : null,
+      err: s.detErr);
 
 /// True when some of [years] has no analysed photo in [analyzed]: ranking alone would give that year nothing, a scan is needed first.
 bool needsScan(Iterable<int> years, List<Shot> analyzed) { final have = {for (final s in analyzed) s.year}; return years.any((y) => !have.contains(y)); }
@@ -320,6 +341,7 @@ class AppState extends ChangeNotifier {
   }
   /// After a successful analysis: no NaN/Infinity into the record, then mark it analysed and store it. Measured faces (an empty list too) go to the people.
   void _store(Shot s) {
+    s.detFails = detFailCount(cache?.shot(s.a.id, s.a.modifiedDateSecond ?? 0), s.detErr); // the earlier record of this photo, before it is replaced
     if (!s.faceArea.isFinite) s.faceArea = 0; if (s.fb != null && s.fb!.any((v) => !v.isFinite)) s.fb = null;
     if (s.smile != null && !s.smile!.isFinite) s.smile = null; if (s.eyes != null && !s.eyes!.isFinite) s.eyes = null; s.score();
     _done.add(s.a.id); _tried.add(s.a.id); cache?.putShot(s.a.id, s.toRec());
@@ -328,8 +350,9 @@ class AppState extends ChangeNotifier {
   final Set<String> _tried = {}; // analysed this session: a photo whose faces could not be measured is not planned again until the next session
   final Set<String> _failed = {}; // analysis failed this session (false or a throw): not planned again until the next session
   /// Scanned for planning, see [isScanned].
-  bool _scanned(Shot s) => isScanned(s.a.id, done: _done, faces: peopleReady && (Analyzer.model?.ok ?? false), hasFaces: people.has, tried: _tried,
-      failed: _failed.contains(s.a.id) || (cache?.gaveUp(s.a.id, s.a.modifiedDateSecond ?? 0) ?? false));
+  /// The detection fields of a Shot count only with a record ([_done]): a Shot keeps them after its record went (full rescan, prune).
+  bool _scanned(Shot s) { final d = _done.contains(s.a.id); return isScanned(s.a.id, done: _done, faces: peopleReady && (Analyzer.model?.ok ?? false), hasFaces: people.has, tried: _tried,
+      failed: _failed.contains(s.a.id) || (cache?.gaveUp(s.a.id, s.a.modifiedDateSecond ?? 0) ?? false) || (d && detGaveUp(s.detErr, s.detFails)), retry: d && detRetry(s.detErr, s.detFails)); }
   /// Ids of every scanned photo: the set planning, [scannedCount] and the new-photos count all use.
   Set<String> _plan() => {for (final s in all) if (_scanned(s)) s.a.id};
   /// Scanned photos of the chosen years, as counted for planning.
@@ -370,10 +393,10 @@ class AppState extends ChangeNotifier {
   /// A throw before ranking (a cache save, planning) ends on the picks if there are any, otherwise on the years, with an error line; never on the scan screen, which has no way out.
   /// False only for that failure.
   Future<bool> _scanAll() async {
-    stage = Stage.scanning; fYear = null; prog = 0; _rescore = false; notifyListeners();
+    stage = Stage.scanning; fYear = null; prog = 0; _rescore = false; _detNote = ''; notifyListeners();
     try {
       _recount(); await _peopleUp();
-      final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = _plan(), failed = <Shot>[];
+      final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = _plan(), failed = <Shot>[]; var detFailed = 0;
       for (final y in chosenYears) {
         final ys = {for (final s in all) if (s.year == y) s.a.id: s}, refs = _refs(y);
         for (final id in planScan(year: refs, analyzed: plan, since: yearSince(refs, plan), perYear: per)) { todo.add(ys[id]!); }
@@ -381,10 +404,11 @@ class AppState extends ChangeNotifier {
       for (int i = 0; i < todo.length; i++) {
         msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
         // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [_fail], [isScanned])
-        try { if (await Analyzer.analyze(todo[i])) { final had = _done.contains(todo[i].a.id); _store(todo[i]); if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } else { _failed.add(todo[i].a.id); failed.add(todo[i]); } } catch (_) { _failed.add(todo[i].a.id); failed.add(todo[i]); }
+        try { if (await Analyzer.analyze(todo[i])) { final had = _done.contains(todo[i].a.id); _store(todo[i]); if (!todo[i].facesMeasured) detFailed++; if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } else { _failed.add(todo[i].a.id); failed.add(todo[i]); } } catch (_) { _failed.add(todo[i].a.id); failed.add(todo[i]); }
         if (c != null && (i + 1) % 50 == 0) await c.save();
         if (fs != null && peopleReady && (i + 1) % 200 == 0) unawaited(fs.save(kFaceModelId)); // faces of a long scan survive a killed process; not awaited (saves run in order), so the loop does not wait for the file
       }
+      _detNote = detFailLine(detFailed); // shown under the picks after the ranking (the photos themselves are analysed and can be picked; their faces are not measured)
       if (c != null && keepFailures(_tried.length)) { for (final s in failed) { c.putFail(s.a.id, s.a.modifiedDateSecond ?? 0); } } // counted towards giving up only when this session analysed something (_tried: successes only, see _store)
       if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
       if (fs != null && peopleReady) { msg = 'מקבץ את האנשים שזוהו...'; notifyListeners(); try { fs.people = await peopleOff(fs.people, 0); } catch (_) {} await fs.save(kFaceModelId); }
@@ -468,7 +492,7 @@ class AppState extends ChangeNotifier {
     catch (_) { fs.people.sens = old; }
     finally { busy = false; msg = ''; rescorePicks(); notifyListeners(); }
   }
-  /// Face crops (192px) of the people's covers by cover face key (two people may share an id across regroupings, never a cover key), from the 640px gallery thumbnail;
+  /// Face crops (192px) of the people's covers by cover face key (two people may share an id across regroupings, never a cover key), from a gallery thumbnail big enough for the face (Analyzer.cropFace, 640 to 2048px);
   /// a cover that fails is left out. Crops are kept for the session by face key.
   Future<Map<String, Uint8List>> personCovers(List<Person> ps) async {
     final byId = {for (final s in all) s.a.id: s}, out = <String, Uint8List>{};
@@ -483,6 +507,7 @@ class AppState extends ChangeNotifier {
   @visibleForTesting Future<Uint8List?> coverCrop(Shot s, List<double> b) => Analyzer.cropFace(s.a, b);
   final Map<String, Uint8List> _crops = {};
   String _note = ''; // shown after the next ranking when it has no error of its own
+  String _detNote = ''; // [detFailLine] of the last scan, shown after its ranking below any other line
 
 
   /// Small JPEG for ranking: about 38KB at most, so a whole call stays far below the server body limit.
@@ -524,7 +549,8 @@ class AppState extends ChangeNotifier {
   Future<void> _rank() async {
     // obj (and upload time) of picks already uploaded and still live (this session or a restored/earlier run), so a rerun never uploads a photo twice; an expired obj is uploaded again
     final now = nowSec(), up = <String, LastPick>{for (final l in cache?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) if (liveObj(l.obj, l.at, now) != null) l.id: l, for (final p in results.values.expand((e) => e)) if (liveObj(p.obj, p.at, now) != null) p.s.a.id: LastPick(p.s.a.id, p.obj, p.at)};
-    stage = Stage.ranking; results.clear(); fYear = null; _rescore = false; notifyListeners(); int done = 0; var err = ''; final note = _note; _note = '';
+    stage = Stage.ranking; results.clear(); fYear = null; _rescore = false; notifyListeners(); int done = 0; var err = ''; final note = _note, dn = _detNote; _note = ''; _detNote = '';
+    String withDet(String m) => [m, dn].where((x) => x.isNotEmpty).join('\n');
     final c = cache ?? ScanCache(''), pk = shortKey(kPromptHe), pp = _filtering ? people : null; // null cache: an in-memory one for this run, never saved
     picksFiltered = pp != null && pp.chosenIds().isNotEmpty;
     final years = chosenYears.toList()..sort((a, b) => b.compareTo(a));
@@ -546,10 +572,10 @@ class AppState extends ChangeNotifier {
         results[y] = [for (final p in buildPicks(cands, thumbs, c, pk, people: pp, keep: picksPerYear)) p..obj = up[p.s.a.id]?.obj..at = up[p.s.a.id]?.at];
       }
       final any = results.values.any((l) => l.isNotEmpty);
-      msg = err.isNotEmpty ? err : picksFiltered && !any ? 'לא נמצאו תמונות של האנשים שנבחרו בשנים האלה' : note; // the progress line is not left on the picks
+      msg = withDet(err.isNotEmpty ? err : picksFiltered && !any ? 'לא נמצאו תמונות של האנשים שנבחרו בשנים האלה' : note); // the progress line is not left on the picks
       final cc = cache;
       if (cc != null && any) { cc.last = LastRun(years, {for (final e in results.entries) e.key: [for (final p in e.value) LastPick(p.s.a.id, p.obj, p.at)]}, filtered: picksFiltered); await cc.save(); }
-    } catch (_) { msg = err.isNotEmpty ? err : 'הבחירה נכשלה, נסו שוב'; }
+    } catch (_) { msg = withDet(err.isNotEmpty ? err : 'הבחירה נכשלה, נסו שוב'); }
     finally { stage = Stage.results; prog = 1; notifyListeners(); }
   }
 
@@ -1151,7 +1177,7 @@ class _HomeState extends State<Home> {
     final peers = st.analyzed.where((s) => s.year == y && !identical(s, p.s)).toList();
     int minD = 64; for (final o in peers) { final d = Analyzer.hd(o.hash, p.s.hash); if (d < minD) minD = d; }
     final uniq = peers.isEmpty ? 100 : (minD * 100 / 12).clamp(0, 100);
-    final s = p.s; final r = p.r, inPic = st.people.peopleIn(s.a.id), who = [for (final x in st.people.shown()) if (inPic.contains(x.id)) x]; // who: the shown people in the photo
+    final s = p.s; final r = p.r, fl = whyFaceLines(s, r), inPic = st.people.peopleIn(s.a.id), who = [for (final x in st.people.shown()) if (inPic.contains(x.id)) x]; // who: the shown people in the photo
     final d = reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 420);
     Navigator.of(context).push(PageRouteBuilder<void>(opaque: false, barrierDismissible: true, barrierColor: kInk.withValues(alpha: 0.55), barrierLabel: 'סגור', transitionDuration: d, reverseTransitionDuration: d,
       transitionsBuilder: (_, a, __, ch) => SlideTransition(position: Tween(begin: const Offset(0, 1), end: Offset.zero).animate(CurvedAnimation(parent: a, curve: kOut, reverseCurve: kOut.flipped)), child: ch),
@@ -1164,7 +1190,7 @@ class _HomeState extends State<Home> {
             Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
               Directionality(textDirection: TextDirection.ltr, child: Row(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [CountUp(p.score.round(), style: dx(44, color: kInk, h: 1)), Text(' / 100', style: tx(14, color: kMut))])),
               const SizedBox(width: 14),
-              Expanded(child: Padding(padding: const EdgeInsets.only(bottom: 3), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(r.caption, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(16, w: 700, h: 1.25)), Text('שנה $y${r.scene.isNotEmpty ? ' · ${r.scene}' : ''}', style: tx(12.5, color: kMut))]))),
+              Expanded(child: Padding(padding: const EdgeInsets.only(bottom: 3), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(r.caption, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(16, w: 700, h: 1.25)), Text('שנה $y${sceneHe(r.scene).isNotEmpty ? ' · ${sceneHe(r.scene)}' : ''}', style: tx(12.5, color: kMut))]))),
             ]),
             if (who.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 16), child: Row(children: [
               Text('מי בתמונה', style: tx(13, w: 700, color: kMut)), const SizedBox(width: 10),
@@ -1187,7 +1213,13 @@ class _HomeState extends State<Home> {
               _bar('ציון סופי', p.score, i: 7),
             ])),
             const SizedBox(height: 12),
-            Text('פנים שזוהו: ${s.faces} (מכשיר), ${r.faces} (סוכן). חיוך לפי הסוכן: ${r.smile ?? 'לא נמדד'}, עיניים: ${r.eyes ?? 'לא נמדד'}', style: tx(12.5, color: kMut, h: 1.45)),
+            Text(fl.counts, key: const ValueKey('why-faces'), style: tx(12.5, color: kMut, h: 1.45)),
+            if (fl.size != null) Text(fl.size!, key: const ValueKey('why-det-size'), style: tx(12.5, color: kMut, h: 1.45)),
+            if (fl.err != null) ...[
+              Text('זיהוי הפנים במכשיר נכשל', key: const ValueKey('why-det-failed'), style: tx(12.5, w: 700, color: kBad, h: 1.45)),
+              Text('פרטים טכניים:', style: tx(11, color: kMut, h: 1.4)),
+              Directionality(textDirection: TextDirection.ltr, child: Text(fl.err!, key: const ValueKey('why-det-err'), textAlign: TextAlign.left, style: tx(10.5, color: kMut, h: 1.35))), // the only non-Hebrew text: the diagnostic from the phone
+            ],
             const SizedBox(height: 4),
             Text('הציון הסופי = ציון הסוכן. הנתונים מהמכשיר נשלחו לסינון המועמדות בלבד.', style: tx(12.5, color: kMut, h: 1.45)),
           ])),
