@@ -839,6 +839,23 @@ class _HomeState extends State<Home> {
     ]))));
   }
 
+  /// Caption editor for the photo uploaded as [obj], whose caption is printed in [slot]. Saving is blocked while the text would not be printed whole.
+  void _editCaption(String obj, Slot slot) {
+    final b = st.book; final ctl = TextEditingController(text: st.captionFor(obj));
+    showModalBottomSheet(context: context, isScrollControlled: true, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: StatefulBuilder(builder: (ctx, setS) {
+      final ok = captionFits(ctl.text, slot, b.aspect);
+      return Padding(padding: EdgeInsets.fromLTRB(20, 0, 20, 20 + MediaQuery.viewInsetsOf(ctx).bottom), child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Text('כיתוב לתמונה', style: dx(24, w: 600)),
+        const SizedBox(height: 12),
+        TextField(key: const ValueKey('cap-field'), controller: ctl, minLines: 2, maxLines: 4, maxLength: 200, autofocus: true, onChanged: (_) => setS(() {})),
+        if (!ok) Padding(padding: const EdgeInsets.only(top: 4), child: Text('הטקסט ארוך מדי למקום הזה', style: tx(13, w: 600, color: kBad))),
+        const SizedBox(height: 12),
+        BrandButton('שמירה', icon: Icons.check_rounded, onTap: ok ? () { st.setCaption(obj, ctl.text); Navigator.pop(ctx); } : null),
+        if (b.caps.containsKey(obj)) TextButton(onPressed: () { st.setCaption(obj, null); Navigator.pop(ctx); }, child: Text('חזרה לכיתוב המקורי', style: tx(14, w: 700))),
+      ]));
+    })));
+  }
+
   // Book (cream): the two actions, the status line in Fredoka, then a page carousel: cover first, pages on white with a soft shadow, caption and 'סידור עמוד' under each page.
   Widget _book() {
     if (st.token == null) return _signedOut(Icons.menu_book_outlined, 'הספר ריק', 'הוסיפו תמונות מהאלבום.');
@@ -862,7 +879,7 @@ class _HomeState extends State<Home> {
         if (i == 0) return _coverPreview();
         final k = i - 1;
         return Padding(padding: const EdgeInsets.fromLTRB(8, 14, 8, 10), child: Column(children: [
-          Expanded(child: Center(child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(2), boxShadow: _soft), child: BookPageView(page: flow[k], photos: photos, caps: caps, aspect: b.aspect)))),
+          Expanded(child: Center(child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(2), boxShadow: _soft), child: BookPageView(page: flow[k], photos: photos, caps: caps, aspect: b.aspect, onEditCaption: (i, s) { if (i < objs.length) _editCaption(objs[i], s); })))),
           const SizedBox(height: 14),
           Row(children: [
             Expanded(child: Text('עמוד ${k + 1} מתוך ${flow.length} · ${flow[k].layout.name}', style: tx(13, w: 600, color: kMut), overflow: TextOverflow.ellipsis)),

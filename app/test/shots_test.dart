@@ -98,6 +98,10 @@ void main() {
   s('09_why', () => painted(Stage.results)..results[2024]!.first.s.dw = 2731..results[2024]!.first.s.dh = 2048, act: (t) async { await t.tap(find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text))); });
   s('10_album', () => painted(Stage.results, tab: 1));
   s('11_book', () => painted(Stage.results, tab: 2));
+  // Book page with a caption layout: the photo fills its slot, the pencil sits by the caption; then the caption editor.
+  DemoState capBook() { final st = painted(Stage.results, tab: 2); for (int i = 0; i < 2; i++) { st.results[2024]![i].obj = st.album[i]; } st.book.pageLayouts = ['pp-02-photo-cap-bottom', 'pp-02-photo-cap-bottom']; return st; }
+  s('11a_book_caption', capBook, act: (t) async { await t.drag(find.byType(PageView), const Offset(320, 0)); });
+  s('11b_caption_sheet', capBook, act: (t) async { await t.drag(find.byType(PageView), const Offset(320, 0)); await settle(t); await t.tap(find.byKey(const ValueKey('cap-edit-0'))); });
   s('12_cover_editor', () => painted(Stage.results, tab: 2), act: (t) async { await t.tap(find.text('עיצוב כריכה')); });
   s('13_layout_picker', () => painted(Stage.results, tab: 2), act: (t) async { await t.drag(find.byType(PageView), const Offset(320, 0)); for (int i = 0; i < 40; i++) { await t.pump(const Duration(milliseconds: 100)); } await t.tap(find.text('סידור עמוד').hitTestable().first); });
   s('14_cart', () => painted(Stage.results, tab: 3));

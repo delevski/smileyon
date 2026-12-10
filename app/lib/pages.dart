@@ -69,7 +69,9 @@ Rect slotRect(Slot s, double w, double h) {
 /// Preview of one book page with its layout.
 class BookPageView extends StatelessWidget {
   final PageData page; final List<Uint8List?> photos; final List<String> caps; final double aspect;
-  const BookPageView({super.key, required this.page, required this.photos, required this.caps, required this.aspect});
+  /// When set, every caption slot shows a pencil and a tap calls it with the photo index the caption belongs to and the caption's slot. Null: a plain page, as printed.
+  final void Function(int photoIdx, Slot slot)? onEditCaption;
+  const BookPageView({super.key, required this.page, required this.photos, required this.caps, required this.aspect, this.onEditCaption});
   @override
   Widget build(BuildContext context) => AspectRatio(aspectRatio: aspect, child: LayoutBuilder(builder: (c, bc) {
         final w = bc.maxWidth, h = bc.maxHeight; int pi = 0, ci = 0; final kids = <Widget>[];
@@ -81,9 +83,13 @@ class BookPageView extends StatelessWidget {
             if (b != null) { final f = fitBox(r, infoOf(b) ?? kUnknown); kids.add(Positioned.fromRect(rect: f.rect, child: ClipRect(child: Image.memory(b, fit: BoxFit.cover, alignment: Alignment(f.ax, f.ay), width: f.rect.width, height: f.rect.height, gaplessPlayback: true)))); }
             else { kids.add(Positioned.fromRect(rect: r, child: const ColoredBox(color: Color(0xFFEEEEEE)))); }
           } else {
-            final idx = page.assign.isEmpty ? -1 : page.assign[ci < page.assign.length ? ci : page.assign.length - 1]; ci++;
-            final t = idx >= 0 && idx < caps.length ? caps[idx] : '';
-            kids.add(Positioned.fromRect(rect: r, child: Center(child: Text(t, textDirection: TextDirection.rtl, textAlign: TextAlign.center, maxLines: 4, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: w * 0.034, color: const Color(0xFF333333), height: 1.25)))));
+            final own = ci < page.assign.length; final idx = page.assign.isEmpty ? -1 : page.assign[own ? ci : page.assign.length - 1]; ci++;
+            final t = idx >= 0 && idx < caps.length ? caps[idx] : ''; final edit = onEditCaption;
+            // The text is painted by the PDF's own painter, so the lines break on screen exactly as in print. Pencil and placeholder exist only here.
+            final Widget cap = t.isEmpty && edit != null && idx >= 0 ? Center(child: Text('הוסיפו כיתוב', textAlign: TextAlign.center, style: tx(w * 0.034, color: kMut))) : CustomPaint(size: r.size, painter: CaptionPainter(t, w * 0.034));
+            kids.add(Positioned.fromRect(rect: r, child: edit == null || idx < 0 ? cap : Semantics(button: true, label: 'עריכת כיתוב', child: GestureDetector(key: own ? ValueKey('cap-edit-$idx') : null, behavior: HitTestBehavior.opaque, onTap: () => edit(idx, s), child: Stack(fit: StackFit.expand, children: [
+              cap, PositionedDirectional(top: 0, start: 0, child: Icon(Icons.edit_rounded, size: (w * 0.05).clamp(12.0, 22.0), color: kMut)),
+            ])))));
           }
         }
         return ColoredBox(color: Colors.white, child: Stack(children: kids));
@@ -108,12 +114,26 @@ class LayoutThumb extends StatelessWidget {
       ])));
 }
 
+/// The one caption style, on screen and in the PDF: the bundled Heebo, so the lines break the same way in both and Hebrew never depends on the phone's own font.
+TextStyle captionStyle(double fs) => tx(fs, w: 400, color: const Color(0xFF333333), h: 1.25);
+
+/// True when [text] can be printed whole in caption [slot]: at most 4 lines and no taller than the slot, measured with the print caption's own metrics on a page 1000 wide.
+bool captionFits(String text, Slot slot, double pageAspect) {
+  if (text.isEmpty) return true;
+  final r = slotRect(slot, 1000, 1000 / pageAspect);
+  final tp = TextPainter(
+    text: TextSpan(text: text, style: captionStyle(34)),
+    textDirection: TextDirection.rtl, textAlign: TextAlign.center, maxLines: 4, ellipsis: '...',
+  )..layout(minWidth: r.width, maxWidth: r.width);
+  final ok = !tp.didExceedMaxLines && tp.height <= r.height + 0.5; tp.dispose(); return ok;
+}
+
 class CaptionPainter extends CustomPainter {
   final String text; final double fs; CaptionPainter(this.text, this.fs);
   @override
   void paint(Canvas canvas, Size size) {
     final tp = TextPainter(
-      text: TextSpan(text: text, style: TextStyle(fontSize: fs, color: const Color(0xFF333333), height: 1.25)),
+      text: TextSpan(text: text, style: captionStyle(fs)),
       textDirection: TextDirection.rtl, textAlign: TextAlign.center, maxLines: 4, ellipsis: '...',
     )..layout(minWidth: size.width, maxWidth: size.width);
     tp.paint(canvas, Offset(0, (size.height - tp.height) / 2 < 0 ? 0 : (size.height - tp.height) / 2));
