@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -186,6 +187,91 @@ void main() {
     expect(o.sens, 2); expect(o.on, isTrue);
   });
 
+  test('re-adding a photo keeps chosen, hidden and merge keys', () {
+    final p = People();
+    addGroup(p, 'a', base(0), 4); addGroup(p, 'b', base(1), 4); addGroup(p, 'c', base(2), 3); addGroup(p, 'd', base(3), 3, k: 5);
+    p.finish();
+    p.choose({idOf(p, 'a0')}); p.hide({idOf(p, 'b0')}); p.merge({idOf(p, 'c0'), idOf(p, 'd0')});
+    // Same analysis again (as after an edited photo or a scan-cache version bump).
+    for (final t in ['a', 'b', 'c']) { p.add('${t}0', [rec(near(t == 'a' ? base(0) : t == 'b' ? base(1) : base(2), 0), q: t == 'a' ? 4 : t == 'b' ? 4 : 3)]); }
+    p.add('d0', [rec(near(base(3), 5), q: 3)]);
+    final j = p.toJson('m1');
+    expect((j['chosen'] as List), contains('a0#0')); expect((j['hidden'] as List), contains('b0#0')); expect((j['merges'] as List).length, 1);
+    expect(p.chosenIds(), {idOf(p, 'a0')});
+    expect(p.shown(hidden: true).map((x) => x.id), [idOf(p, 'b0')]);
+    p.recluster();
+    expect(p.chosenIds(), {idOf(p, 'a0')});
+    expect(p.shown(hidden: true).map((x) => x.id), [idOf(p, 'b0')]);
+    expect(idOf(p, 'c0'), idOf(p, 'd0'));
+    expect(p.shown().firstWhere((x) => x.id == idOf(p, 'c0')).faces, 6);
+  });
+
+  test('re-adding a photo with fewer faces updates faces, photos and photosOf', () {
+    final p = People();
+    addGroup(p, 'a', base(0), 3);
+    p.add('m', [rec(near(base(0), 10), q: 10), rec(near(base(0), 11), q: 9)]);
+    p.finish();
+    final a = idOf(p, 'a0');
+    p.choose({a}); // kept keys: m#0, m#1, a0#0
+    expect(p.shown().single.faces, 5); expect(p.shown().single.photos, 4);
+    p.add('m', [rec(near(base(0), 10), q: 10)]); // m#1 now points past the end
+    expect(p.shown().single.faces, 4); expect(p.shown().single.photos, 4); expect(p.photosOf(a), {'a0', 'a1', 'a2', 'm'});
+    expect(p.chosenIds(), {a}); expect(p.chosenFacesIn('m').single.q, 10);
+    p.add('m', []);
+    expect(p.has('m'), isTrue); expect(p.peopleIn('m'), isEmpty);
+    expect(p.shown().single.faces, 3); expect(p.shown().single.photos, 3); expect(p.photosOf(a), {'a0', 'a1', 'a2'});
+    expect(p.chosenIds(), {a}); // a0#0 still holds the choice
+    expect(p.shown().single.cover, 'a0#0');
+    p.add('m', [rec(near(base(1), 12))]);
+    expect(p.peopleIn('m').single, isNot(a)); expect(p.photosOf(a), {'a0', 'a1', 'a2'});
+  });
+
+  test('non-finite numbers are cleaned so saving works', () {
+    final p = People();
+    p.add('n', [FaceRec(b: [double.nan, 0.1, double.infinity, 0.4], e: quantize(base(0)), smile: double.infinity, eyes: double.nan, q: double.nan)]);
+    expect(p.peopleIn('n').length, 1);
+    final j = jsonDecode(jsonEncode(p.toJson('m1'))) as Map;
+    final m = (j['faces']['n'] as List).single as Map;
+    expect(m['b'], [0, 0.1, 0, 0.4]); expect(m['sm'], isNull); expect(m['ey'], isNull); expect(m['q'], 0);
+    expect(People.fromJson(j, 'm1').has('n'), isTrue);
+  });
+
+  test('a face with a wrong embedding size is skipped in add and in fromJson', () {
+    final p = People();
+    p.add('x', [rec(near(base(1), 5)), FaceRec(b: const [0, 0, 1, 1], e: Int8List(64), q: 50), rec(near(base(0), 6), q: 9)]);
+    addGroup(p, 'a', base(0), 3);
+    p.finish();
+    expect(p.peopleIn('x').length, 2);
+    final a = idOf(p, 'a0');
+    p.choose({a}); // x#1 (the third input face, second kept) is the best face of a
+    expect(p.toJson('m1')['chosen'], contains('x#1'));
+    expect(p.chosenFacesIn('x').single.q, 9);
+    // A file where x's first face is broken: only that face goes; x#1 becomes x#0.
+    final j = jsonDecode(jsonEncode(p.toJson('m1'))) as Map;
+    (j['faces']['x'] as List)[0]['e'] = base64Encode(Uint8List(64));
+    final q = People.fromJson(j, 'm1');
+    expect(q.has('x'), isTrue); expect(q.has('a0'), isTrue);
+    expect(q.chosenFacesIn('x').single.q, 9);
+    expect(q.toJson('m1')['chosen'], contains('x#0'));
+    expect(q.shown().single.faces, 4); expect(q.chosenIds(), {q.shown().single.id});
+  });
+
+  test('merge pairs are stored once', () {
+    final p = People();
+    addGroup(p, 'a', base(0), 4); addGroup(p, 'b', base(1), 3);
+    p.finish();
+    p.merge({idOf(p, 'a0'), idOf(p, 'b0')});
+    final j = jsonDecode(jsonEncode(p.toJson('m1'))) as Map;
+    final pair = (j['merges'] as List).single as List;
+    j['merges'] = [pair, pair, [pair[1], pair[0]]];
+    final q = People.fromJson(j, 'm1');
+    expect((q.toJson('m1')['merges'] as List).length, 1);
+    q.sens = 0; q.recluster(); q.sens = 1; q.recluster();
+    expect(q.shown().single.faces, 7);
+    q.merge({q.shown().single.id});
+    expect((q.toJson('m1')['merges'] as List).length, 1);
+  });
+
   group('FaceStore', () {
     late Directory dir; late String path;
     setUp(() { dir = Directory.systemTemp.createTempSync(); path = '${dir.path}/faces.json'; });
@@ -215,9 +301,11 @@ void main() {
       final f1 = s.save('m1');
       s.people.add('late', [rec(near(base(0), 10))]);
       final f2 = s.save('m1');
+      s.people.add('later', [rec(near(base(1), 11))]); s.people.on = true; // after both calls: only a save that reads the data at its turn writes this
       await Future.wait([f1, f2]);
+      expect(File('$path.tmp').existsSync(), isFalse);
       final t = FaceStore(path); await t.load('m1');
-      expect(t.people.has('a2'), isTrue); expect(t.people.has('late'), isTrue);
+      expect(t.people.has('a2'), isTrue); expect(t.people.has('late'), isTrue); expect(t.people.has('later'), isTrue); expect(t.people.on, isTrue);
     });
 
     test('clear deletes the file', () async {

@@ -91,11 +91,27 @@ class People {
   static String _asset(String key) => key.substring(0, max(0, key.lastIndexOf('#')));
 
   /// Records the photo's faces (replacing an earlier entry) and assigns each to the closest person, or opens a new one.
+  /// A face whose embedding is not 128 long is skipped; the index in a face key is the position among the kept faces, so the
+  /// same analysis gives the same keys. Re-adding keeps chosen, hidden and merge keys: with the same model they name the same faces,
+  /// and a key past the end of a shorter list simply points at nothing.
   void add(String assetId, List<FaceRec> recs) {
-    if (_faces.containsKey(assetId)) { _drop(assetId); _forget((a) => a == assetId); }
-    final l = List<FaceRec>.of(recs);
+    if (_faces.containsKey(assetId)) _drop(assetId);
+    final l = [for (final f in recs) if (f.e.length == _dim) _clean(f)];
     _faces[assetId] = l;
     for (var i = 0; i < l.length; i++) { _place(assetId, i, l[i]); }
+  }
+
+  /// Non-finite numbers would make jsonEncode throw: box and q become 0, smile and eyes become unknown.
+  static FaceRec _clean(FaceRec f) {
+    bool ok(double? x) => x == null || x.isFinite;
+    if (ok(f.q) && ok(f.smile) && ok(f.eyes) && f.b.every((x) => x.isFinite)) return f;
+    return FaceRec(b: [for (final x in f.b) x.isFinite ? x : 0.0], e: f.e, smile: ok(f.smile) ? f.smile : null, eyes: ok(f.eyes) ? f.eyes : null, q: f.q.isFinite ? f.q : 0, p: f.p);
+  }
+
+  /// Stores a user merge pair once, in either order.
+  void _addMerge(String a, String b) {
+    if (a == b || _merges.any((m) => (m[0] == a && m[1] == b) || (m[0] == b && m[1] == a))) return;
+    _merges.add([a, b]);
   }
 
   void _place(String a, int i, FaceRec f) {
@@ -238,7 +254,7 @@ class People {
     final gs = [for (final id in ids) if (_groups[id] != null) _groups[id]!]..sort(_bigFirst);
     if (gs.length < 2) return;
     final to = _bestKeys(gs.first).first;
-    for (final g in gs.skip(1)) { _merges.add([_bestKeys(g).first, to]); }
+    for (final g in gs.skip(1)) { _addMerge(_bestKeys(g).first, to); }
     finish();
   }
 
@@ -270,19 +286,36 @@ class People {
         'hidden': [..._hidden], 'merges': [for (final m in _merges) [...m]], 'chosen': [..._chosen], 'on': on,
       };
 
-  /// Rebuilds from [toJson] output. With another model id only sens and on are kept. Throws on a malformed map.
+  /// Rebuilds from [toJson] output. With another model id only sens and on are kept. A bad face is skipped; a malformed map throws.
   static People fromJson(Map j, String modelId) {
     final p = People();
     if (j['v'] != 1) return p;
     p.sens = ((j['sens'] as num?)?.toInt() ?? 1).clamp(0, kSensAssign.length - 1);
     p.on = j['on'] == true;
     if (j['model'] != modelId) return p;
+    // A face that does not parse (bad embedding size, bad field) is skipped alone. Later faces of that photo move down one
+    // index, so its stored keys are renumbered the same way (old index -> new index) and keys of skipped faces dropped.
+    final renum = <String, List<int?>>{};
     for (final e in ((j['faces'] as Map?) ?? const {}).entries) {
-      p._faces[e.key as String] = [
-        for (final m in (e.value as List).cast<Map>())
-          FaceRec(b: [for (final x in m['b'] as List) (x as num).toDouble()], e: _bytes(m['e'] as String), smile: (m['sm'] as num?)?.toDouble(), eyes: (m['ey'] as num?)?.toDouble(),
-              q: (m['q'] as num).toDouble(), p: (m['p'] as num?)?.toInt() ?? -1),
-      ];
+      final a = e.key as String, l = <FaceRec>[], idx = <int?>[];
+      for (final m in e.value as List) {
+        FaceRec? f;
+        try {
+          m as Map;
+          f = _clean(FaceRec(b: [for (final x in m['b'] as List) (x as num).toDouble()], e: _bytes(m['e'] as String), smile: (m['sm'] as num?)?.toDouble(), eyes: (m['ey'] as num?)?.toDouble(),
+              q: (m['q'] as num).toDouble(), p: (m['p'] as num?)?.toInt() ?? -1));
+        } catch (_) {}
+        idx.add(f == null ? null : l.length);
+        if (f != null) l.add(f);
+      }
+      p._faces[a] = l;
+      if (l.length != idx.length) renum[a] = idx;
+    }
+    String? key(String k) {
+      final a = _asset(k), r = renum[a];
+      if (r == null) return k;
+      final i = int.tryParse(k.substring(a.length + 1)), n = i == null || i < 0 || i >= r.length ? null : r[i];
+      return n == null ? null : faceKey(a, n);
     }
     final loose = <(String, int)>[];
     for (final e in p._faces.entries) {
@@ -294,9 +327,14 @@ class People {
       }
     }
     for (final (a, i) in loose) { p._place(a, i, p._faces[a]![i]); }
-    p._chosen.addAll((j['chosen'] as List? ?? const []).cast<String>());
-    p._hidden.addAll((j['hidden'] as List? ?? const []).cast<String>());
-    for (final m in (j['merges'] as List? ?? const [])) { final l = (m as List).cast<String>(); if (l.length == 2) p._merges.add([...l]); }
+    p._chosen.addAll((j['chosen'] as List? ?? const []).cast<String>().map(key).whereType<String>());
+    p._hidden.addAll((j['hidden'] as List? ?? const []).cast<String>().map(key).whereType<String>());
+    for (final m in (j['merges'] as List? ?? const [])) {
+      final l = (m as List).cast<String>();
+      if (l.length != 2) continue;
+      final a = key(l[0]), b = key(l[1]);
+      if (a != null && b != null) p._addMerge(a, b);
+    }
     return p;
   }
 

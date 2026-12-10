@@ -40,9 +40,9 @@ List<T> dropAgentBlinks<T>(List<T> byScore, bool Function(T) agentBlink, int kee
   return out;
 }
 
-/// One item from each list in turn, skipping items already taken (by identity), until [take] items or every list is used up.
+/// One item from each list in turn, skipping items equal to one already taken, until [take] items or every list is used up.
 List<T> roundRobin<T>(List<List<T>> lists, int take) {
-  final out = <T>[], seen = Set<T>.identity(), pos = List.filled(lists.length, 0);
+  final out = <T>[], seen = <T>{}, pos = List.filled(lists.length, 0);
   var more = true;
   while (more && out.length < take) {
     more = false;

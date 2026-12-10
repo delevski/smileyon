@@ -43,4 +43,11 @@ void main() {
     expect(roundRobin<int>([], 3), isEmpty);
     expect(roundRobin<int>([[1, 2, 3], [4, 5]], 3), [1, 4, 2]);
   });
+  test('roundRobin skips equal items, not only identical ones', () {
+    final ab = String.fromCharCodes([97, 98]);
+    expect(identical(ab, 'ab'), isFalse);
+    expect(roundRobin<String>([['ab', 'c'], [ab, 'd']], 4), ['ab', 'd', 'c']);
+    final x = Object(), y = Object();
+    expect(roundRobin<Object>([[x, y], [x]], 3), [x, y]);
+  });
 }
