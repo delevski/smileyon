@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
+import 'package:photo_manager/photo_manager.dart' show AssetEntity;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:smileyon_app/analyzer.dart';
 import 'package:smileyon_app/api.dart';
@@ -15,6 +16,7 @@ import 'package:smileyon_app/layouts_data.dart';
 import 'package:smileyon_app/main.dart';
 import 'package:smileyon_app/pages.dart';
 import 'package:smileyon_app/people.dart';
+import 'package:smileyon_app/prompt.dart';
 import 'package:smileyon_app/score.dart';
 import 'package:smileyon_app/ui.dart';
 import 'demo.dart';
@@ -43,7 +45,7 @@ void main() {
 
   testWidgets('header shows the new version label', (t) async {
     await t.pumpWidget(host(demo(Stage.years), reduce: true)); await t.pumpAndSettle();
-    expect(find.text('v0.11.0 (14)'), findsOneWidget);
+    expect(find.text('v0.11.1 (15)'), findsOneWidget);
   });
 
   testWidgets('StoryBars fills earlier bars and the active one to value', (t) async {
@@ -487,6 +489,65 @@ void main() {
     b.gate.complete(); await fb; expect(b.busy, isFalse); expect(b.calls, ['setUsePeople', 'rank']);
   });
 
+  testWidgets('people: system back goes where "חזרה" goes (results, years), returns to the years as a step of a scan, does nothing while busy, never closes the app', (t) async {
+    final pops = <String>[], mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    mm.setMockMethodCallHandler(SystemChannels.platform, (c) async { if (c.method == 'SystemNavigator.pop') pops.add(c.method); return null; }); addTearDown(() => mm.setMockMethodCallHandler(SystemChannels.platform, null));
+    phoneView(t); final st = demo(Stage.faces); st.people..on = true..choose({st.people.shown().first.id}); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(cell(1)); await t.pump(); // a mark on screen only
+    st..busy = true..notifyListeners(); await t.pump(); await t.binding.handlePopRoute(); await t.pumpAndSettle(); expect(st.stage, Stage.faces, reason: 'busy: nothing');
+    st..busy = false..notifyListeners(); await t.pump(); await t.binding.handlePopRoute(); await t.pumpAndSettle();
+    expect(st.stage, Stage.years); expect(st.calls.where((c) => c != 'personCovers'), isEmpty, reason: 'no ranking, no confirm'); expect(st.people.chosenIds().length, 1); expect(st.usePeople, isTrue);
+    final r = demo(Stage.results); await t.pumpWidget(host(r, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.text('בחרו אנשים')); await t.pumpAndSettle(); expect(r.stage, Stage.faces);
+    await t.binding.handlePopRoute(); await t.pumpAndSettle(); expect(r.stage, Stage.results); expect(r.results.keys, [2024, 2023]); expect(r.peopleFrom, isNull);
+    final y = demo(Stage.years); y.people.on = true; await t.pumpWidget(host(y, reduce: true)); await t.pumpAndSettle();
+    await tapText(t, 'בחרו אנשים'); expect(y.stage, Stage.faces); await t.binding.handlePopRoute(); await t.pumpAndSettle(); expect(y.stage, Stage.years);
+    expect(pops, isEmpty, reason: 'the app was never closed from the people screen');
+  });
+
+  testWidgets('restore: the people row follows the run that made the picks, not the filter as it is now', (t) async {
+    final mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger, ch = const MethodChannel('com.fluttercandies/photo_manager');
+    mm.setMockMethodCallHandler(ch, (c) async => c.method == 'getThumb' ? demoPng(1) : null); addTearDown(() => mm.setMockMethodCallHandler(ch, null)); // demo thumbnails
+    final dir = Directory.systemTemp.createTempSync(); addTearDown(() => dir.deleteSync(recursive: true));
+    for (final f in [false, true]) {
+      final st = AppState(), d = demo(Stage.years), c = ScanCache('${dir.path}/c.json'), s = d.all.first;
+      c.putShot(s.a.id, s.toRec()); c.putRank(s.a.id, RankRec(p: shortKey(kPromptHe), score: 90, faces: 1, caption: 'כיתוב הדגמה')); c.last = LastRun([s.year], {s.year: [LastPick(s.a.id)]}, filtered: f);
+      st..all = d.all..yearCounts = d.yearCounts..faceStore = d.faceStore..peopleReady = true..cache = c; st.people..on = true..choose({st.people.shown().first.id});
+      expect(await st.restore(), isTrue); expect(st.stage, Stage.results); expect(st.picksFiltered, f, reason: 'run filtered: $f');
+    }
+  });
+
+  testWidgets('photos whose analysis fails count as scanned for the session, are retried on two later scans, then given up until they change', (t) async {
+    failingGallery(); final dir = Directory.systemTemp.createTempSync(); addTearDown(() => dir.deleteSync(recursive: true)); final path = '${dir.path}/c.json';
+    Future<AppState> session() async { final c = ScanCache(path); await c.load(); final st = AppState()..all = [for (int i = 0; i < 4; i++) demoShot(i, 2024)]..cache = c; st.chosenYears.add(2024); return st; }
+    await t.runAsync(() async { // real file I/O for the cache: one AppState per app session, reading what the last one saved
+      for (int n = 1; n <= kFailTries; n++) {
+        final st = await session(); expect(st.scannedCount, 0, reason: 'scan $n: tried again');
+        expect(await st.scanAll(), isTrue); expect(st.scannedCount, st.scanTotal, reason: 'the coverage row goes away'); expect(st.cache!.fails('demo-0', 0), n);
+        await st.scanAll(); expect(st.cache!.fails('demo-0', 0), n, reason: 'not planned again in the same session');
+      }
+      final st = await session(); expect(st.scannedCount, st.scanTotal, reason: 'given up after $kFailTries failed scans');
+      st.all = [Shot(AssetEntity(id: 'demo-0', typeInt: 1, width: 4000, height: 3000, modifiedDateSecond: 99), DateTime(2024, 3, 3)), ...st.all.skip(1)];
+      expect(st.scannedCount, st.scanTotal - 1, reason: 'a changed photo is tried again');
+    });
+  });
+
+  testWidgets('a scan whose tail throws (a cache save fails) ends on a usable stage with an error line, and the guard is free', (t) async {
+    final st = AppState()..cache = _BadSave();
+    expect(await st.scanAll(), isTrue); expect(st.stage, Stage.years); expect(st.msg, 'הסריקה נכשלה, נסו שוב');
+    st..cache = null..msg = ''; expect(await st.scanAll(), isTrue); expect(st.stage, Stage.results, reason: 'the guard is free again');
+    final r = AppState()..cache = _BadSave(); r.results.addAll(demo(Stage.results).results); await r.scanAll();
+    expect(r.stage, Stage.results, reason: 'picks on screen: back on them'); expect(r.msg, 'הסריקה נכשלה, נסו שוב');
+  });
+
+  testWidgets('resetCache holds busy with a line while it runs and releases both, also when it throws', (t) async {
+    final st = AppState()..stage = Stage.years; final f = st.resetCache();
+    expect(st.busy, isTrue); expect(st.msg, 'מאפס את הסריקה...'); await st.scan(); expect(st.stage, Stage.years, reason: 'a scan is refused meanwhile');
+    await f; expect(st.busy, isFalse); expect(st.msg, ''); expect(st.stage, Stage.years);
+    final b = AppState()..stage = Stage.years..cache = _BadClear();
+    await expectLater(b.resetCache(), throwsA(isA<FileSystemException>())); expect(b.busy, isFalse); expect(b.msg, ''); b.cache = null; expect(await b.scanAll(), isTrue, reason: 'the guard is free');
+  });
+
   testWidgets('results: the scan coverage row shows with the filter on, scans more, and hides while busy or with the filter off', (t) async {
     phoneView(t); final st = demo(Stage.results)..demoScanned = 240..demoTotal = 1459; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
     expect(find.textContaining('נסרקו'), findsNothing); expect(find.text('סרקו עוד'), findsNothing);
@@ -837,7 +898,7 @@ void main() {
   });
 
   test('no English UI strings were added', () {
-    const allow = ['ML Kit', 'Cloud Storage', 'v0.11.0 (14)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
+    const allow = ['ML Kit', 'Cloud Storage', 'v0.11.1 (15)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
     final ctx = RegExp(r'''\b(Text|TextSpan|text|label|tooltip|hintText|labelText|helperText|semanticsLabel|semanticLabel|barrierLabel|title)\s*[:(]\s*(const\s+)?(?=['"])''');
     // The literal starting at [i] with every interpolation (${...} and $name) removed.
     String lit(String s, int i) {
@@ -893,6 +954,12 @@ class _SlowToggle extends AppState {
   @override Future<void> setUsePeople(bool v) async { calls.add('setUsePeople'); people.on = v; await gate.future; }
   @override Future<void> rank() async => calls.add('rank');
 }
+
+/// A scan cache whose save fails (demo: as a full disk would).
+class _BadSave extends ScanCache { _BadSave() : super(''); @override Future<void> save() async => throw const FileSystemException('demo: disk full'); }
+
+/// A scan cache whose clear fails (demo).
+class _BadClear extends ScanCache { _BadClear() : super(''); @override Future<void> clear() async => throw const FileSystemException('demo: cannot delete'); }
 
 /// DEMO state whose face crops never load (a missing cover must show the neutral circle).
 class _NoCovers extends DemoState { @override Future<Map<String, Uint8List>> personCovers(List<Person> ps) async => const {}; }

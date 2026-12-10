@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:smileyon_app/face_model.dart' show kFaceModelId;
 import 'package:smileyon_app/people.dart';
 
 // Demo data only: synthetic vectors and fictional asset ids, no real faces.
@@ -333,6 +334,16 @@ void main() {
       expect(File('$path.tmp').existsSync(), isFalse);
       final t = FaceStore(path); await t.load('m1');
       expect(t.people.has('a2'), isTrue); expect(t.people.has('late'), isTrue); expect(t.people.has('later'), isTrue); expect(t.people.on, isTrue);
+    });
+
+    test('a faces.json of 0.11.0 (nose-based alignment) loads empty with its toggle and sensitivity; re-measured faces of the same photos then group without error', () async {
+      const old = 'qc-mobilefacenet-0.68.0-float'; expect(kFaceModelId, isNot(old));
+      final s = FaceStore(path); s.people..on = true..sens = 0; addGroup(s.people, 'a', base(0), 4); addGroup(s.people, 'b', base(1), 3); s.people.finish();
+      s.people.choose({idOf(s.people, 'a0')}); s.people.hide({idOf(s.people, 'b0')}); s.people.merge({idOf(s.people, 'a0'), idOf(s.people, 'b0')}); await s.save(old);
+      final t = FaceStore(path); await t.load(kFaceModelId);
+      expect(t.people.on, isTrue); expect(t.people.sens, 0); expect(t.people.has('a0'), isFalse, reason: 'so the planner measures the photo again'); expect(t.people.shown(), isEmpty); expect(t.people.chosenIds(), isEmpty);
+      addGroup(t.people, 'a', base(0), 4); t.people.finish(); expect(t.people.shown().single.chosen, isFalse, reason: 'old choices are not carried over'); await t.save(kFaceModelId);
+      final u = FaceStore(path); await u.load(kFaceModelId); expect(u.people.shown().single.faces, 4);
     });
 
     test('clear deletes the file', () async {

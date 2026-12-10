@@ -94,6 +94,38 @@ void main() {
   });
   test('save into a missing directory does not throw', () async { final c = ScanCache('${dir.path}/nope/x.json'); c.putShot('a', const ShotRec(m: 1, sharp: 1, expo: 1, faces: 0, hash: 1)); await c.save(); });
   test('clear deletes the file', () async { final c = filled(); await c.save(); expect(File(path).existsSync(), isTrue); await c.clear(); expect(File(path).existsSync(), isFalse); expect(c.shotCount, 0); });
+  test('the last run keeps whether its picks were ranked from chosen people; files without the flag load as not filtered', () async {
+    final c = filled(); c.last = LastRun([2024], {2024: [LastPick('a')]}, filtered: true); await c.save();
+    final d = ScanCache(path); await d.load(); expect(d.last!.filtered, isTrue); expect(d.last!.filter({'a'})!.filtered, isTrue, reason: 'filter keeps the flag');
+    await filled().save(); final e = ScanCache(path); await e.load(); expect(e.last!.filtered, isFalse);
+    expect(jsonDecode(File(path).readAsStringSync())['last'] as Map, isNot(contains('f')), reason: 'an unfiltered run writes the same json as 0.11.0');
+  });
+  test('failed analyses: counted per photo and modified time, given up after kFailTries, cleared by a good record, a version change, prune and clear', () async {
+    final c = filled();
+    expect(c.fails('x', 7), 0); c.putFail('x', 7); c.putFail('x', 7); expect(c.fails('x', 7), 2); expect(c.gaveUp('x', 7), isFalse);
+    c.putFail('x', 7); expect(c.fails('x', 7), kFailTries); expect(c.gaveUp('x', 7), isTrue);
+    expect(c.fails('x', 8), 0, reason: 'the photo changed'); expect(c.gaveUp('x', 8), isFalse);
+    c.putFail('x', 8); expect(c.fails('x', 8), 1, reason: 'a changed photo starts over');
+    c.putFail('y', 3); await c.save();
+    final d = ScanCache(path); await d.load(); expect(d.fails('x', 8), 1); expect(d.fails('y', 3), 1); expect(d.shot('a', 5), isNotNull);
+    d.putShot('y', const ShotRec(m: 3, sharp: 1, expo: 1, faces: 0, hash: 1)); expect(d.fails('y', 3), 0, reason: 'analysed after all');
+    d.prune({'a'}); expect(d.fails('x', 8), 0);
+    final j = jsonDecode(File(path).readAsStringSync()) as Map; j['an'] = 1; File(path).writeAsStringSync(jsonEncode(j));
+    final e = ScanCache(path); await e.load(); expect(e.fails('x', 8), 0, reason: 'another analysis version measures again'); expect(e.rank('a', 'k'), isNotNull);
+    final f = ScanCache(path)..putFail('z', 1); await f.clear(); expect(f.fails('z', 1), 0);
+  });
+  test('a cache file from 0.11.0 (no failures, no run flag) loads', () async {
+    File(path).writeAsStringSync(jsonEncode({'v': 1, 'an': kAnalysisVersion, 't': 7, 'shots': {'a': {'m': 5, 'sh': 1, 'ex': 1, 'f': 0, 'h': 1, 'sm': null, 'ey': null, 'fa': 0, 'fb': null}}, 'ranks': {}, 'last': {'years': [2024], 'picks': {'2024': [{'id': 'a', 'obj': null}]}}}));
+    final c = ScanCache(path); await c.load(); expect(c.shotCount, 1); expect(c.fails('a', 5), 0); expect(c.last!.filtered, isFalse);
+  });
+  test('pruneTooMuch: more than half and more than 50 records', () {
+    Set<String> ids(int n) => {for (var i = 0; i < n; i++) 'p$i'};
+    expect(pruneTooMuch(ids(200), ids(99)), isTrue); // 101 of 200 gone
+    expect(pruneTooMuch(ids(200), ids(100)), isFalse); // exactly half
+    expect(pruneTooMuch(ids(100), ids(0)), isTrue);
+    expect(pruneTooMuch(ids(50), {}), isFalse, reason: '50 is not more than 50'); expect(pruneTooMuch(ids(51), {}), isTrue);
+    expect(pruneTooMuch(const [], {}), isFalse); expect(pruneTooMuch(ids(1000), ids(900)), isFalse);
+  });
   test('shortKey', () { expect(shortKey('abc'), shortKey('abc')); expect(shortKey('abc'), isNot(shortKey('abd'))); expect(shortKey('abc'), '1a47e90b'); });
 
   List<PhotoRef> photos() => [for (var i = 1000; i >= 1; i--) (id: 'p$i', created: i)];

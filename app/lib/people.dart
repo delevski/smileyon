@@ -78,6 +78,8 @@ class People {
 
   /// An entry exists for the photo, even an empty one (no usable face).
   bool has(String assetId) => _faces.containsKey(assetId);
+  /// Asset ids with an entry (for the prune guard).
+  Iterable<String> get photoIds => _faces.keys;
 
   FaceRec? _face(String key) {
     final i = key.lastIndexOf('#');

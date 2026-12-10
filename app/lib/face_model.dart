@@ -16,8 +16,9 @@
 // only scales bytes to [0, 1]; no mean/std here. The export takes two faces per call (it was
 // built for verification pairs); embedAll() fills both slots with two crops (an odd last crop
 // with itself), embed() puts the same crop in both slots and reads row 0.
-// Expected crop: aligned by 5 landmarks (eyes, nose, mouth corners) as in the export's app.py
-// (warp_and_crop_face, inner_padding_factor 0.25, default_square), RGB order.
+// Expected crop: aligned to the 5-point template of the export's app.py (warp_and_crop_face,
+// inner_padding_factor 0.25, default_square), RGB order. The app fits it from the eyes and mouth
+// corners only (face_align.dart: ML Kit's nose landmark is the nose base, not the template's tip).
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -25,7 +26,9 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_litert/flutter_litert.dart';
 
-const String kFaceModelId = 'qc-mobilefacenet-0.68.0-float';
+/// Identity of the stored vectors (model and alignment), compared by FaceStore.load: another id drops the stored faces.
+/// '-a2' (0.11.1): alignment without the nose point; 0.11.0 stored 'qc-mobilefacenet-0.68.0-float' (nose-based), never mixed with these.
+const String kFaceModelId = 'qc-mobilefacenet-0.68.0-float-a2';
 const int kFaceIn = 112, kFaceDim = 128;
 const String _kAsset = 'assets/models/mobile_facenet.tflite';
 const Duration _kRunTimeout = Duration(seconds: 30);

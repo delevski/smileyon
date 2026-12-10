@@ -113,7 +113,8 @@ class OneRun {
 
 /// Analysed for scan planning: a valid scan record ([done]) and, while faces are measured ([faces]), a face entry ([hasFaces]) or an attempt this session ([tried]).
 /// A photo analysed without the model, or whose faces were dropped, is analysed again; one whose faces could not be measured this session is not retried until the next session.
-bool isScanned(String id, {required Set<String> done, required bool faces, required bool Function(String) hasFaces, required Set<String> tried}) => done.contains(id) && (!faces || tried.contains(id) || hasFaces(id));
+/// [failed]: the analysis of the photo failed this session, or failed in [kFailTries] scans ([ScanCache.gaveUp]): it counts as scanned, so it is not planned again and does not keep the coverage row up.
+bool isScanned(String id, {required Set<String> done, required bool faces, required bool Function(String) hasFaces, required Set<String> tried, bool failed = false}) => failed || (done.contains(id) && (!faces || tried.contains(id) || hasFaces(id)));
 
 /// True when some of [years] has no analysed photo in [analyzed]: ranking alone would give that year nothing, a scan is needed first.
 bool needsScan(Iterable<int> years, List<Shot> analyzed) { final have = {for (final s in analyzed) s.year}; return years.any((y) => !have.contains(y)); }
@@ -215,7 +216,8 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> loadYears() async {
-    msg = ''; final ps = await PhotoManager.requestPermissionExtend(); _full = ps.isAuth; // limited access lists only the photos the user shared: nothing may be pruned then
+    msg = ''; final ps = await PhotoManager.requestPermissionExtend(requestOption: const PermissionRequestOption(androidPermission: AndroidPermission(type: RequestType.image, mediaLocation: false))); _full = ps.isAuth; // limited access lists only the photos the user shared: nothing may be pruned then
+    // images only: the default (images and videos) needs READ_MEDIA_VIDEO, which the app does not declare; photo_manager then reports denied on Android 13 and limited on 14+ even with full access
     if (!ps.hasAccess) { msg = 'אין הרשאה לגלריה. אפשרו גישה לתמונות בהגדרות.'; notifyListeners(); return; }
     busy = true; notifyListeners(); all = await Analyzer.list(); _applyCache(); yearCounts = {};
     for (final s in all) { yearCounts[s.year] = (yearCounts[s.year] ?? 0) + 1; }
@@ -248,9 +250,9 @@ class AppState extends ChangeNotifier {
   Future<bool> restore() async {
     final c = cache, l = c?.last?.filter({for (final s in all) s.a.id}); if (c == null || l == null) return false;
     final byId = {for (final s in all) s.a.id: s};
-    final r = await restorePicks(l, byId, c, shortKey(kPromptHe), (s) => _rankThumb(s.a), now: nowSec(), people: usePeople ? people : null); if (r.isEmpty) return false;
+    final r = await restorePicks(l, byId, c, shortKey(kPromptHe), (s) => _rankThumb(s.a), now: nowSec(), people: l.filtered && usePeople ? people : null); if (r.isEmpty) return false; // scored as the run that made them
     // every year of the last run that the gallery still has, also those that got no picks (agent out of quota), so "עדכנו" retries them
-    chosenYears..clear()..addAll(l.years.where(yearCounts.containsKey))..addAll(r.keys); results..clear()..addAll(r); fYear = null; msg = ''; picksFiltered = usePeople && people.chosenIds().isNotEmpty; // not stored with the run: the filter as it is now
+    chosenYears..clear()..addAll(l.years.where(yearCounts.containsKey))..addAll(r.keys); results..clear()..addAll(r); fYear = null; msg = ''; picksFiltered = l.filtered; // as stored with the run that made the picks (the people row also needs the filter on now)
     if (token != null) { for (final p in r.values.expand((e) => e)) { final o = p.obj; if (o != null) { cart.add(o); imgs[o] = p.thumb; } } }
     _recount(); _markDups(); newCount = _countNew(); stage = Stage.results; prog = 1; notifyListeners();
     return true;
@@ -259,10 +261,14 @@ class AppState extends ChangeNotifier {
   /// Deletes the scan cache and the faces (after the user confirms) and starts over from the years screen; the next scan analyses from scratch.
   /// The people toggle and the sensitivity stay; chosen, hidden and merged people go with the faces.
   /// A people load still running is waited for first (bounded); without a store (no model, or the load was given up on), faces.json is cleared through a store of its own.
-  /// Runs under the run guard, so no scan or ranking can start while the files are deleted; refused while one runs.
-  Future<void> resetCache() async { await _job.run(_resetCache); }
+  /// Runs under the run guard, so no scan or ranking can start while the files are deleted; refused while one runs or while busy.
+  /// Holds busy with a line for its whole run (it may wait for the people load), so the scan buttons and the toggle show as disabled; both are released on every exit.
+  Future<void> resetCache() async {
+    if (busy) return;
+    await _job.run(() async { busy = true; msg = 'מאפס את הסריקה...'; notifyListeners(); try { await _resetCache(); } finally { busy = false; msg = ''; notifyListeners(); } });
+  }
   Future<void> _resetCache() async {
-    await cache?.clear(); _done.clear(); _tried.clear(); analyzed = []; facesSeen = 0; newCount = 0; _crops.clear();
+    await cache?.clear(); _done.clear(); _tried.clear(); _failed.clear(); analyzed = []; facesSeen = 0; newCount = 0; _crops.clear();
     await _peopleUp();
     try {
       await (() async {
@@ -276,8 +282,8 @@ class AppState extends ChangeNotifier {
   }
 
   List<PhotoRef> _refs(int y) => [for (final s in all) if (s.year == y) (id: s.a.id, created: s.a.createDateSecond ?? 0)];
-  /// Photos of the chosen years that are newer than the newest analysed photo of their year (see [yearSince]).
-  int _countNew() { var n = 0; for (final y in chosenYears) { final ps = _refs(y); n += countNew(photos: ps, analyzed: _done, since: yearSince(ps, _done)); } return n; }
+  /// Photos of the chosen years that are newer than the newest scanned photo of their year (see [yearSince]) and not scanned: the same set and rule the scan plans with ([_plan]).
+  int _countNew() { final plan = _plan(); var n = 0; for (final y in chosenYears) { final ps = _refs(y); n += countNew(photos: ps, analyzed: plan, since: yearSince(ps, plan)); } return n; }
 
   /// Drops records of photos no longer in the gallery and fills every Shot that has a valid record.
   void _applyCache() {
@@ -285,9 +291,11 @@ class AppState extends ChangeNotifier {
     for (final s in all) { final r = c.shot(s.a.id, s.a.modifiedDateSecond ?? 0); if (r != null) { s.apply(r); _done.add(s.a.id); } }
   }
   /// Drops cached records and faces of photos no longer in the gallery. Only with full gallery access and a non-empty listing: an empty or limited listing does not mean the photos are gone.
+  /// Safety net: when this pass would drop more than half of the cached records or of the photos with faces, and more than 50 ([pruneTooMuch]), nothing is pruned in either store.
   void _prune() {
-    if (!_full || all.isEmpty) return; final ids = {for (final s in all) s.a.id};
-    cache?.prune(ids); if (peopleReady) people.prune(ids);
+    if (!_full || all.isEmpty) return; final ids = {for (final s in all) s.a.id}, c = cache;
+    if ((c != null && pruneTooMuch(c.shotIds, ids)) || (peopleReady && pruneTooMuch(people.photoIds, ids))) return;
+    c?.prune(ids); if (peopleReady) people.prune(ids);
   }
   /// After a successful analysis: no NaN/Infinity into the record, then mark it analysed and store it. Measured faces (an empty list too) go to the people.
   void _store(Shot s) {
@@ -297,10 +305,16 @@ class AppState extends ChangeNotifier {
     final fr = s.faceRecs; if (fr != null && peopleReady) people.add(s.a.id, fr);
   }
   final Set<String> _tried = {}; // analysed this session: a photo whose faces could not be measured is not planned again until the next session
-  /// Analysed for scan planning, see [isScanned].
-  bool _scanned(String id) => isScanned(id, done: _done, faces: peopleReady && (Analyzer.model?.ok ?? false), hasFaces: people.has, tried: _tried);
-  /// Analysed photos of the chosen years, as counted for planning.
-  int get scannedCount => all.where((s) => chosenYears.contains(s.year) && _scanned(s.a.id)).length;
+  final Set<String> _failed = {}; // analysis failed this session (false or a throw): not planned again until the next session
+  /// A failed analysis: tried for this session, and one more failed scan in the cache (see [ScanCache.gaveUp]).
+  void _fail(Shot s) { _failed.add(s.a.id); cache?.putFail(s.a.id, s.a.modifiedDateSecond ?? 0); }
+  /// Scanned for planning, see [isScanned].
+  bool _scanned(Shot s) => isScanned(s.a.id, done: _done, faces: peopleReady && (Analyzer.model?.ok ?? false), hasFaces: people.has, tried: _tried,
+      failed: _failed.contains(s.a.id) || (cache?.gaveUp(s.a.id, s.a.modifiedDateSecond ?? 0) ?? false));
+  /// Ids of every scanned photo: the set planning, [scannedCount] and the new-photos count all use.
+  Set<String> _plan() => {for (final s in all) if (_scanned(s)) s.a.id};
+  /// Scanned photos of the chosen years, as counted for planning.
+  int get scannedCount => all.where((s) => chosenYears.contains(s.year) && _scanned(s)).length;
   /// All photos of the chosen years.
   int get scanTotal => all.where((s) => chosenYears.contains(s.year)).length;
   /// Duplicates among the analysed photos of each chosen year (a rank without them would treat every photo as unique).
@@ -334,28 +348,32 @@ class AppState extends ChangeNotifier {
   /// With the filter on and nobody chosen yet: the people screen opens (ranking waits for [confirmPeople]), or, when no person is shown, ranking runs unfiltered with a note.
   /// Refused while another scan or ranking runs: then false.
   Future<bool> scanAll() => _job.run(_scanAll);
+  /// A throw before ranking (a cache save, planning) ends on the picks if there are any, otherwise on the years, with an error line; never on the scan screen, which has no way out.
   Future<void> _scanAll() async {
-    stage = Stage.scanning; fYear = null; prog = 0; _recount(); notifyListeners();
-    await _peopleUp();
-    final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = {for (final s in all) if (_scanned(s.a.id)) s.a.id};
-    for (final y in chosenYears) {
-      final ys = {for (final s in all) if (s.year == y) s.a.id: s}, refs = _refs(y);
-      for (final id in planScan(year: refs, analyzed: plan, since: yearSince(refs, plan), perYear: per)) { todo.add(ys[id]!); }
-    }
-    for (int i = 0; i < todo.length; i++) {
-      msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
-      try { if (await Analyzer.analyze(todo[i])) { final had = _done.contains(todo[i].a.id); _store(todo[i]); if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } } catch (_) {}
-      if (c != null && (i + 1) % 50 == 0) await c.save();
-      if (fs != null && peopleReady && (i + 1) % 200 == 0) unawaited(fs.save(kFaceModelId)); // faces of a long scan survive a killed process; not awaited (saves run in order), so the loop does not wait for the file
-    }
-    if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
-    if (fs != null && peopleReady) { msg = 'מקבץ את האנשים שזוהו...'; notifyListeners(); try { fs.people = await peopleOff(fs.people, 0); } catch (_) {} await fs.save(kFaceModelId); }
-    newCount = _countNew();
-    _markDups(); msg = '';
-    if (_filtering && people.chosenIds().isEmpty) {
-      if (people.shown().isNotEmpty) { peopleFrom = null; stage = Stage.faces; notifyListeners(); return; }
-      _note = 'לא נמצאו אנשים שמופיעים בכמה תמונות. הבחירה תיעשה מכל התמונות.';
-    }
+    stage = Stage.scanning; fYear = null; prog = 0; notifyListeners();
+    try {
+      _recount(); await _peopleUp();
+      final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = _plan();
+      for (final y in chosenYears) {
+        final ys = {for (final s in all) if (s.year == y) s.a.id: s}, refs = _refs(y);
+        for (final id in planScan(year: refs, analyzed: plan, since: yearSince(refs, plan), perYear: per)) { todo.add(ys[id]!); }
+      }
+      for (int i = 0; i < todo.length; i++) {
+        msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
+        // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [_fail], [isScanned])
+        try { if (await Analyzer.analyze(todo[i])) { final had = _done.contains(todo[i].a.id); _store(todo[i]); if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } else { _fail(todo[i]); } } catch (_) { _fail(todo[i]); }
+        if (c != null && (i + 1) % 50 == 0) await c.save();
+        if (fs != null && peopleReady && (i + 1) % 200 == 0) unawaited(fs.save(kFaceModelId)); // faces of a long scan survive a killed process; not awaited (saves run in order), so the loop does not wait for the file
+      }
+      if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
+      if (fs != null && peopleReady) { msg = 'מקבץ את האנשים שזוהו...'; notifyListeners(); try { fs.people = await peopleOff(fs.people, 0); } catch (_) {} await fs.save(kFaceModelId); }
+      newCount = _countNew();
+      _markDups(); msg = '';
+      if (_filtering && people.chosenIds().isEmpty) {
+        if (people.shown().isNotEmpty) { peopleFrom = null; stage = Stage.faces; notifyListeners(); return; }
+        _note = 'לא נמצאו אנשים שמופיעים בכמה תמונות. הבחירה תיעשה מכל התמונות.';
+      }
+    } catch (_) { msg = 'הסריקה נכשלה, נסו שוב'; stage = results.isNotEmpty ? Stage.results : Stage.years; prog = 0; notifyListeners(); return; }
     stage = Stage.ranking; notifyListeners();
     await _rank();
   }
@@ -384,6 +402,13 @@ class AppState extends ChangeNotifier {
   void openPeople() { if (stage != Stage.faces) peopleFrom = stage; stage = Stage.faces; notifyListeners(); }
   /// Back from the people screen to where it was opened from, changing nothing. Not as a step of a scan (no [peopleFrom]), nor while something runs.
   void closePeople() { final f = peopleFrom; if (stage != Stage.faces || f == null || busy || _job.on) return; stage = f; peopleFrom = null; notifyListeners(); }
+  /// System back on the people screen: like "חזרה" when it was opened from the years or the picks; as a step of a scan, to the years screen with no ranking and no change to the choices
+  /// (the analysed photos stay; a later scan or "המשך" goes on from there). Nothing while busy or while a run holds the guard.
+  void backFromPeople() {
+    if (stage != Stage.faces || busy || _job.on) return;
+    if (peopleFrom != null) { closePeople(); return; }
+    stage = Stage.years; notifyListeners();
+  }
   /// "המשיכו בלי סינון": the filter turns off (the chosen set is kept). As a step of a scan, or from picks that were filtered, the picks are ranked without it; otherwise back to where the screen was opened from.
   /// The branch is decided before anything is awaited: going back leaves the people screen at once; ranking holds busy while the toggle is saved
   /// (so no other scan, ranking or people action starts in that gap) and releases it right before the guarded ranking starts.
@@ -501,7 +526,7 @@ class AppState extends ChangeNotifier {
       final any = results.values.any((l) => l.isNotEmpty);
       msg = err.isNotEmpty ? err : picksFiltered && !any ? 'לא נמצאו תמונות של האנשים שנבחרו בשנים האלה' : note; // the progress line is not left on the picks
       final cc = cache;
-      if (cc != null && any) { cc.last = LastRun(years, {for (final e in results.entries) e.key: [for (final p in e.value) LastPick(p.s.a.id, p.obj, p.at)]}); await cc.save(); }
+      if (cc != null && any) { cc.last = LastRun(years, {for (final e in results.entries) e.key: [for (final p in e.value) LastPick(p.s.a.id, p.obj, p.at)]}, filtered: picksFiltered); await cc.save(); }
     } catch (_) { msg = err.isNotEmpty ? err : 'הבחירה נכשלה, נסו שוב'; }
     finally { stage = Stage.results; prog = 1; notifyListeners(); }
   }
@@ -644,7 +669,7 @@ class _HomeState extends State<Home> {
   Widget _header(BuildContext c) { final fg = fgOf(c); return Padding(padding: const EdgeInsets.fromLTRB(20, 4, 12, 0), child: Row(children: [
         const Wordmark(size: 20),
         const SizedBox(width: 10),
-        Text('v0.11.0 (14)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
+        Text('v0.11.1 (15)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
         const Spacer(),
         if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), child: Text('יציאה', style: tx(14, w: 600, color: fg.withValues(alpha: 0.72))))),
       ])); }
@@ -1053,7 +1078,8 @@ class _HomeState extends State<Home> {
     _wantFaces(ps);
     void mark(Person p) => setState(() { if (on.contains(p.id)) { sel.removeWhere((k) => idOf(k) == p.id); } else { sel.add(p.cover); } });
     const sens = ['מפריד יותר', 'רגיל', 'מאחד יותר'];
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+    // System back never leaves the app from here: it goes where [AppState.backFromPeople] says (nothing while busy).
+    return PopScope(canPop: false, onPopInvokedWithResult: (did, _) { if (!did) st.backFromPeople(); }, child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Expanded(child: ListView(key: const ValueKey('people-list'), padding: const EdgeInsets.only(top: 4, bottom: 16), children: [
         if (st.peopleFrom != null) Align(alignment: AlignmentDirectional.centerStart, child: TextButton.icon(onPressed: busy ? null : st.closePeople, style: TextButton.styleFrom(foregroundColor: kPaper.withValues(alpha: 0.8)), icon: const Icon(Icons.arrow_back_rounded, size: 20), label: Text('חזרה', style: tx(14, w: 600)))),
         _title('מי יהיה באלבום?', sub: 'הזיהוי נעשה במכשיר בלבד'),
@@ -1083,7 +1109,7 @@ class _HomeState extends State<Home> {
       ])),
       Padding(padding: const EdgeInsets.only(top: 8), child: BrandButton(n == 0 ? 'המשך' : n == 1 ? 'המשך עם אדם אחד' : 'המשך עם $n אנשים', key: const ValueKey('people-go'), onTap: n == 0 || busy ? null : () => st.confirmPeople({...on}))),
       Center(child: TextButton(onPressed: busy ? null : st.skipPeople, style: TextButton.styleFrom(foregroundColor: kPaper.withValues(alpha: 0.72)), child: Text('המשיכו בלי סינון', style: tx(14, w: 600)))),
-    ]);
+    ]));
   }
 
   /// Asks before merging the marked people into one.

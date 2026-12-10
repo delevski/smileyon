@@ -146,7 +146,8 @@ class Analyzer {
 
   static RawFace _raw(Face e) {
     Pt? pt(FaceLandmarkType t) { final p = e.landmarks[t]?.position; return p == null ? null : (x: p.x.toDouble(), y: p.y.toDouble()); }
-    final s = faceSlots(eyeA: pt(FaceLandmarkType.leftEye), eyeB: pt(FaceLandmarkType.rightEye), nose: pt(FaceLandmarkType.noseBase), mouthA: pt(FaceLandmarkType.leftMouth), mouthB: pt(FaceLandmarkType.rightMouth));
+    // no nose: ML Kit's noseBase is the base of the nose, not the template's nose tip, and alignment fits eyes and mouth corners only (face_align.dart)
+    final s = faceSlots(eyeA: pt(FaceLandmarkType.leftEye), eyeB: pt(FaceLandmarkType.rightEye), mouthA: pt(FaceLandmarkType.leftMouth), mouthB: pt(FaceLandmarkType.rightMouth));
     final bb = e.boundingBox;
     return (l: bb.left, t: bb.top, r: bb.right, b: bb.bottom, yaw: e.headEulerAngleY, eyeL: s[0], eyeR: s[1], nose: s[2], mouthL: s[3], mouthR: s[4], smile: e.smilingProbability, eyes: _eyesOf(e.leftEyeOpenProbability, e.rightEyeOpenProbability));
   }

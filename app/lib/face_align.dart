@@ -8,14 +8,15 @@ typedef Pt = ({double x, double y});
 // order: eye on the image's left, eye on the image's right, nose, mouth corner on the image's left, mouth corner on the image's right
 const List<Pt> kTemplate112 = [(x: 38.2946, y: 51.6963), (x: 73.5318, y: 51.5014), (x: 56.0252, y: 71.7366), (x: 41.5493, y: 92.3655), (x: 70.7299, y: 92.2041)];
 
-/// Least-squares similarity src -> template over the non-null points: x' = a*x - b*y + tx, y' = b*x + a*y + ty.
+/// Least-squares similarity src -> template over the non-null eyes and mouth corners: x' = a*x - b*y + tx, y' = b*x + a*y + ty.
+/// The nose slot (index 2) is never used: ML Kit gives the base of the nose, the template holds the nose tip, so it would bias every crop.
 /// Null when either eye is missing or the eyes coincide.
 ({double a, double b, double tx, double ty})? similarity(List<Pt?> src) {
   if (src.length < 2 || src[0] == null || src[1] == null) return null;
   final e0 = src[0]!, e1 = src[1]!;
   if ((e0.x - e1.x).abs() < 1e-9 && (e0.y - e1.y).abs() < 1e-9) return null;
   final s = <Pt>[], t = <Pt>[];
-  for (int i = 0; i < src.length && i < kTemplate112.length; i++) { final p = src[i]; if (p != null) { s.add(p); t.add(kTemplate112[i]); } }
+  for (int i = 0; i < src.length && i < kTemplate112.length; i++) { final p = src[i]; if (p != null && i != 2) { s.add(p); t.add(kTemplate112[i]); } }
   final n = s.length; double msx = 0, msy = 0, mtx = 0, mty = 0;
   for (int i = 0; i < n; i++) { msx += s[i].x; msy += s[i].y; mtx += t[i].x; mty += t[i].y; }
   msx /= n; msy /= n; mtx /= n; mty /= n;

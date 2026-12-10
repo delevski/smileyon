@@ -55,11 +55,13 @@ const int kObjDays = 13;
 /// [obj] when it was uploaded at [at] less than [kObjDays] days before [now] (seconds); null when it is missing, has no time, or is older.
 String? liveObj(String? obj, int? at, int now) => (obj != null && at != null && now - at < kObjDays * 86400) ? obj : null;
 
-/// The last picks. Files from 0.10 may carry "person" (the single marked person): ignored, so such picks come back unfiltered.
+/// The last picks. [filtered]: they were ranked from a chosen set of people ("f" in the file, written only when true; files without it, from 0.11.0 and older, load as not filtered).
+/// Files from 0.10 may carry "person" (the single marked person): ignored, so such picks come back unfiltered.
 class LastRun {
   final List<int> years;
   final Map<int, List<LastPick>> picks;
-  LastRun(this.years, this.picks);
+  final bool filtered;
+  LastRun(this.years, this.picks, {this.filtered = false});
 
   /// Drops picks whose id is gone; null when no pick is left. [years] stays whole: a year that got no picks (the agent was out of quota) is still part of the run.
   LastRun? filter(Set<String> liveIds) {
@@ -69,13 +71,13 @@ class LastRun {
       if (l.isNotEmpty) np[y] = l;
     }
     if (np.isEmpty) return null;
-    return LastRun([...years], np);
+    return LastRun([...years], np, filtered: filtered);
   }
 
-  Map<String, dynamic> toJson() => {'years': years, 'picks': {for (final e in picks.entries) '${e.key}': [for (final p in e.value) {'id': p.id, 'obj': p.obj, if (p.at != null) 'at': p.at}]}};
+  Map<String, dynamic> toJson() => {'years': years, if (filtered) 'f': true, 'picks': {for (final e in picks.entries) '${e.key}': [for (final p in e.value) {'id': p.id, 'obj': p.obj, if (p.at != null) 'at': p.at}]}};
 
   static LastRun fromJson(Map j) => LastRun((j['years'] as List).map((e) => (e as num).toInt()).toList(),
-      {for (final e in (j['picks'] as Map).entries) int.parse(e.key as String): [for (final p in (e.value as List)) LastPick((p as Map)['id'] as String, p['obj'] as String?, (p['at'] as num?)?.toInt())]});
+      {for (final e in (j['picks'] as Map).entries) int.parse(e.key as String): [for (final p in (e.value as List)) LastPick((p as Map)['id'] as String, p['obj'] as String?, (p['at'] as num?)?.toInt())]}, filtered: j['f'] == true);
 }
 
 class ScanCache {
@@ -85,10 +87,13 @@ class ScanCache {
   LastRun? last;
   final Map<String, ShotRec> _shots = {};
   final Map<String, RankRec> _ranks = {};
+  final Map<String, (int, int)> _fails = {}; // id -> (modified seconds, failed scans): photos whose analysis failed ("fails" in the file, [m, n])
 
   int get shotCount => _shots.length;
+  /// Ids of the photos with an analysis record (for the prune guard, see [pruneTooMuch]).
+  Iterable<String> get shotIds => _shots.keys;
 
-  void _reset() { _shots.clear(); _ranks.clear(); since = 0; last = null; }
+  void _reset() { _shots.clear(); _ranks.clear(); _fails.clear(); since = 0; last = null; }
 
   Future<void> load() async {
     _reset();
@@ -97,14 +102,15 @@ class ScanCache {
       if (!await f.exists()) return;
       final j = jsonDecode(await f.readAsString());
       if (j is! Map || j['v'] != 1) return;
-      final shots = <String, ShotRec>{}, ranks = <String, RankRec>{};
+      final shots = <String, ShotRec>{}, ranks = <String, RankRec>{}, fails = <String, (int, int)>{};
       if (j['an'] == kAnalysisVersion) {
         for (final e in ((j['shots'] as Map?) ?? const {}).entries) { shots[e.key as String] = ShotRec.fromJson(e.value as Map); }
+        for (final e in ((j['fails'] as Map?) ?? const {}).entries) { final l = e.value as List; fails[e.key as String] = ((l[0] as num).toInt(), (l[1] as num).toInt()); } // absent in 0.10 and 0.11.0 files
       }
       for (final e in ((j['ranks'] as Map?) ?? const {}).entries) { ranks[e.key as String] = RankRec.fromJson(e.value as Map); }
       final lr = j['last'] is Map ? LastRun.fromJson(j['last'] as Map) : null;
       since = (j['t'] as num?)?.toInt() ?? 0;
-      _shots.addAll(shots); _ranks.addAll(ranks); last = lr;
+      _shots.addAll(shots); _ranks.addAll(ranks); _fails.addAll(fails); last = lr;
     } catch (_) { _reset(); }
   }
 
@@ -115,7 +121,7 @@ class ScanCache {
 
   Future<void> _write() async {
     try {
-      final data = jsonEncode({'v': 1, 'an': kAnalysisVersion, 't': since, 'shots': {for (final e in _shots.entries) e.key: e.value.toJson()}, 'ranks': {for (final e in _ranks.entries) e.key: e.value.toJson()}, 'last': last?.toJson()});
+      final data = jsonEncode({'v': 1, 'an': kAnalysisVersion, 't': since, 'shots': {for (final e in _shots.entries) e.key: e.value.toJson()}, 'ranks': {for (final e in _ranks.entries) e.key: e.value.toJson()}, 'fails': {for (final e in _fails.entries) e.key: [e.value.$1, e.value.$2]}, 'last': last?.toJson()});
       final tmp = File('$path.tmp');
       await tmp.writeAsString(data, flush: true);
       await tmp.rename(path);
@@ -130,7 +136,15 @@ class ScanCache {
 
   ShotRec? shot(String id, int modified) { final r = _shots[id]; return (r != null && r.m == modified) ? r : null; }
   /// Stores [r]. When it replaces a record with another modified time (the photo was edited), the photo's cached rank goes too.
-  void putShot(String id, ShotRec r) { final old = _shots[id]; if (old != null && old.m != r.m) dropRank(id); _shots[id] = r; }
+  /// A failure record of the photo goes too (it was analysed after all).
+  void putShot(String id, ShotRec r) { final old = _shots[id]; if (old != null && old.m != r.m) dropRank(id); _shots[id] = r; _fails.remove(id); }
+
+  /// Scans in which the analysis of this photo (at this modified time) failed; 0 when none, or when the photo changed since.
+  int fails(String id, int modified) { final f = _fails[id]; return f != null && f.$1 == modified ? f.$2 : 0; }
+  /// One more failed scan of the photo (a changed photo starts again from 1).
+  void putFail(String id, int modified) => _fails[id] = (modified, fails(id, modified) + 1);
+  /// After [kFailTries] failed scans the photo is not tried again (it counts as scanned) until it changes, a full rescan or an analysis-version change.
+  bool gaveUp(String id, int modified) => fails(id, modified) >= kFailTries;
   void dropRank(String id) => _ranks.remove(id);
 
   RankRec? rank(String id, String promptKey) { final r = _ranks[id]; return (r != null && r.p == promptKey) ? r : null; }
@@ -139,8 +153,20 @@ class ScanCache {
   void prune(Set<String> liveIds) {
     _shots.removeWhere((k, _) => !liveIds.contains(k));
     _ranks.removeWhere((k, _) => !liveIds.contains(k));
+    _fails.removeWhere((k, _) => !liveIds.contains(k));
     last = last?.filter(liveIds);
   }
+}
+
+/// Failed scans after which a photo whose analysis keeps failing is given up: the scan where it first failed plus 2 later scans.
+const int kFailTries = 3;
+
+/// Prune guard: true when pruning [cached] ids against [live] would drop more than half of them and more than 50. Such a pass is skipped:
+/// a listing that suddenly lacks most known photos (limited gallery access reported as full, a broken listing) must not wipe the cache.
+bool pruneTooMuch(Iterable<String> cached, Set<String> live) {
+  var n = 0, d = 0;
+  for (final k in cached) { n++; if (!live.contains(k)) d++; }
+  return d > 50 && d * 2 > n;
 }
 
 typedef PhotoRef = ({String id, int created}); // created = seconds the photo entered the gallery

@@ -2,6 +2,9 @@ import re, glob, os
 m = 'android/app/src/main/AndroidManifest.xml'
 s = open(m).read()
 s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>\n    <application', 1)
+# Android 14+: with READ_MEDIA_VISUAL_USER_SELECTED declared, "selected photos" is reported by photo_manager as limited (not full), so nothing is pruned; added once
+if 'READ_MEDIA_VISUAL_USER_SELECTED' not in s:
+    s = s.replace('<application', '<uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>\n    <application', 1)
 s = re.sub(r'android:label="[^"]*"', 'android:label="SmileyON"', s, count=1)
 s = s.replace('</activity>', '<intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="smileyon" android:host="auth"/></intent-filter>\n        </activity>', 1)
 open(m, 'w').write(s)

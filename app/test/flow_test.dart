@@ -170,7 +170,11 @@ void main() {
   });
 
   group('scan planning', () {
-    bool sc(String id, {bool faces = true, Set<String> has = const {}, Set<String> tried = const {}}) => isScanned(id, done: {'demo-a', 'demo-b', 'demo-c'}, faces: faces, hasFaces: has.contains, tried: tried);
+    bool sc(String id, {bool faces = true, Set<String> has = const {}, Set<String> tried = const {}, bool failed = false}) => isScanned(id, done: {'demo-a', 'demo-b', 'demo-c'}, faces: faces, hasFaces: has.contains, tried: tried, failed: failed);
+    test('a photo whose analysis failed (this session, or given up) counts as scanned, with or without faces', () {
+      expect(sc('demo-x', failed: true), isTrue); expect(sc('demo-x', faces: false, failed: true), isTrue); expect(sc('demo-b', failed: true), isTrue);
+      expect(sc('demo-x'), isFalse);
+    });
     test('without face measuring a scan record is enough', () { expect(sc('demo-a', faces: false), isTrue); expect(sc('demo-x', faces: false), isFalse); });
     test('with face measuring a face entry is needed, or an attempt this session', () {
       expect(sc('demo-a', has: {'demo-a'}), isTrue);
