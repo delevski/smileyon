@@ -26,7 +26,7 @@ class DemoState extends AppState {
   @override Future<void> logout() async => calls.add('logout');
   @override Future<void> loadYears() async => calls.add('loadYears');
   @override Future<void> scan() async => calls.add('scan');
-  @override Future<void> scanAll() async => calls.add('scanAll');
+  @override Future<bool> scanAll() async { calls.add('scanAll'); return true; }
   @override Future<void> autoRun() async => calls.add('autoRun');
   @override Future<void> rank() async => calls.add('rank');
   @override Future<void> uploadPicks() async => calls.add('uploadPicks');
@@ -43,7 +43,12 @@ class DemoState extends AppState {
   @override Future<void> hidePeople(Set<int> ids) async { calls.add('hidePeople'); people.hide(ids); notifyListeners(); }
   @override Future<void> unhidePeople() async { calls.add('unhidePeople'); people.unhideAll(); notifyListeners(); }
   @override Future<void> setSens(int s) async { calls.add('setSens'); people.sens = s; people.recluster(); notifyListeners(); }
-  @override Future<Map<int, Uint8List>> personCovers(List<Person> ps) async { calls.add('personCovers'); return {for (final p in ps) p.id: demoPng(p.id + 3, w: 40, h: 40)}; }
+  /// Sizes of the personCovers batches, in order.
+  final List<int> coverBatches = [];
+  @override Future<Map<String, Uint8List>> personCovers(List<Person> ps) async { calls.add('personCovers'); coverBatches.add(ps.length); return {for (final p in ps) p.cover: demoPng(p.id + 3, w: 40, h: 40)}; }
+  /// Demo: the people load is still running (the real state has a load future for this).
+  bool demoLoading = false;
+  @override bool get peopleDone => !demoLoading;
   /// Demo values for the scan coverage row of the results (null: the real count from the gallery).
   int? demoScanned, demoTotal;
   @override int get scannedCount => demoScanned ?? super.scannedCount;

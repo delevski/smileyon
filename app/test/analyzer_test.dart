@@ -73,6 +73,16 @@ void main() {
     expect(alignFaces(Uint8List.fromList([1, 2, 3]), [good]), [null]);
   });
 
+  test('faceRecsOf: a failed embedding skips its face; every embedding failed means not measured (null), no crop means no faces', () {
+    final el = [face(100), face(80, l: 200)], v = demoVector(0, 1);
+    final one = faceRecsOf(el, [0, 1], [null, v], 640, 480, 50)!;
+    expect(one.length, 1); expect(one.single.b, [200 / 640, 0, 280 / 640, 80 / 480]); expect(one.single.q, 80 * 50);
+    expect(faceRecsOf(el, [0, 1], [null, null], 640, 480, 50), isNull);
+    expect(faceRecsOf(el, [1], [null], 640, 480, 50), isNull);
+    expect(faceRecsOf(el, const [], const [], 640, 480, 50), isEmpty);
+    expect(faceRecsOf(el, [0, 1], [v, v], 640, 480, 50)!.length, 2);
+  });
+
   test('demo shots (fictional) carry face records that cluster into five people with different photo counts', () {
     final shots = [for (int n = 0; n < 12; n++) demoShot(n, 2024)], p = People();
     for (final x in shots) { expect(x.faceRecs!.length, x.faces); p.add(x.a.id, x.faceRecs!); }

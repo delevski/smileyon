@@ -21,6 +21,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_litert/flutter_litert.dart';
 
@@ -36,21 +37,37 @@ class FaceModel {
   Future<void> _tail = Future.value();
   bool _closed = false, _hung = false;
 
-  /// Loads the model from the asset, or from [bytes] when given (tests). Never throws:
-  /// on any failure the returned model has ok == false.
-  static Future<FaceModel> load({Uint8List? bytes}) async {
+  /// Loads the model from the asset, or from [bytes] when given (tests), then runs one self-test
+  /// [embed] on a generated crop ([probe] replaces it in tests). Never throws and never hangs (the
+  /// self-test run is bounded by the run timeout): on any failure, a self-test included, the returned
+  /// model has ok == false, so a model that loads but cannot run is treated like one that did not load.
+  static Future<FaceModel> load({Uint8List? bytes, @visibleForTesting Uint8List? probe}) async {
     Interpreter? interp;
+    FaceModel m;
     try {
       final b = bytes ?? (await rootBundle.load(_kAsset)).buffer.asUint8List();
       interp = Interpreter.fromBuffer(b);
       interp.allocateTensors();
       if (!_shapesOk(interp)) { interp.close(); return FaceModel._(null, null); }
       final iso = await IsolateInterpreter.create(address: interp.address, debugName: 'FaceModel');
-      return FaceModel._(interp, iso);
+      m = FaceModel._(interp, iso);
     } catch (_) {
       try { interp?.close(); } catch (_) {}
       return FaceModel._(null, null);
     }
+    Float32List? v;
+    try { v = await m.embed(probe ?? _probe()); } catch (_) { v = null; }
+    if (v == null) m.close(); // after a hang close() leaves the interpreter alone (see close)
+    return m;
+  }
+
+  /// Self-test crop: a 112x112 RGB gradient (generated, not a face).
+  static Uint8List _probe() {
+    final b = Uint8List(kFaceIn * kFaceIn * 3);
+    for (int y = 0, i = 0; y < kFaceIn; y++) {
+      for (int x = 0; x < kFaceIn; x++, i += 3) { b[i] = x * 2; b[i + 1] = y * 2; b[i + 2] = x + y; }
+    }
+    return b;
   }
 
   static bool _shapesOk(Interpreter it) {

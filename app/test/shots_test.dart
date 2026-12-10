@@ -57,7 +57,7 @@ DemoState painted(Stage s, {int tab = 0}) {
 }
 
 /// Two demo people chosen and the filter on.
-DemoState _chosen(DemoState st) { final ps = st.people.shown(); st.people..on = true..choose({ps[0].id, ps[2].id}); return st; }
+DemoState _chosen(DemoState st) { final ps = st.people.shown(); st.people..on = true..choose({ps[0].id, ps[2].id}); st.picksFiltered = true; return st; }
 
 void main() {
   const ch = MethodChannel('com.fluttercandies/photo_manager');
@@ -103,6 +103,7 @@ void main() {
   s('14_cart', () => painted(Stage.results, tab: 3));
   s('15_signin_sheet', () => painted(Stage.results)..token = null, act: (t) async { await t.tap(find.text('העלו את הנבחרות')); });
   s('16_results_new_photos', () => painted(Stage.results)..newCount = 7);
+  s('02b_years_people_choose', () => painted(Stage.years)..people.on = true, act: (t) async { await t.drag(find.text('תמונות לשנה:'), const Offset(0, -300)); });
   s('02a_years_people', () => _chosen(painted(Stage.years)), act: (t) async { await t.drag(find.text('תמונות לשנה:'), const Offset(0, -300)); });
   s('17_why_not_measured', () => painted(Stage.results)..results[2024]!.first.s.smile = null..results[2024]!.first.s.eyes = null, act: (t) async { await t.tap(find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text))); });
 }

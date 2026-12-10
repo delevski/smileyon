@@ -222,8 +222,9 @@ class People {
     return ks.take(kKeepKeys).toList();
   }
 
-  /// People whose faces include a chosen key. A merged chosen+unchosen person is chosen.
-  Set<int> chosenIds() => {for (final k in _chosen) _personOf(k)}..remove(-1);
+  /// People whose faces include a chosen key and who are big enough to be shown ([kMinFaces] faces). A merged chosen+unchosen person is chosen.
+  /// The stored keys of a person that shrank below [kMinFaces] stay, so the person is chosen again when it grows back.
+  Set<int> chosenIds() => {for (final k in _chosen) _personOf(k)}..removeWhere((id) => (_groups[id]?.keys.length ?? 0) < kMinFaces);
 
   /// People whose faces include a hidden key and no chosen key (chosen wins).
   Set<int> _hiddenIds(Set<int> chosen) => {for (final k in _hidden) _personOf(k)}..remove(-1)..removeAll(chosen);

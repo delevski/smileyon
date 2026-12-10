@@ -87,6 +87,18 @@ Uint8List? _alignOne(img.Image? im, List<Pt?> m) {
   try { return alignFace(im, m); } catch (_) { return null; }
 }
 
+/// Face records of the eligible faces [el] whose aligned crops (indexes [idx] into [el]) were embedded as [vs] (parallel to [idx]). A face whose embedding failed is skipped.
+/// Null (not measured) when there were crops and every embedding failed: a run that fails means "not measured", never "no faces". Box normalised by [w] x [h]; q = box width * [sharp]. Pure.
+List<FaceRec>? faceRecsOf(List<RawFace> el, List<int> idx, List<Float32List?> vs, int w, int h, int sharp) {
+  if (idx.isNotEmpty && vs.every((v) => v == null)) return null;
+  final out = <FaceRec>[];
+  for (int k = 0; k < idx.length && k < vs.length; k++) {
+    final v = vs[k], f = el[idx[k]]; if (v == null) continue;
+    out.add(FaceRec(b: [(f.l / w).clamp(0.0, 1.0), (f.t / h).clamp(0.0, 1.0), (f.r / w).clamp(0.0, 1.0), (f.b / h).clamp(0.0, 1.0)], e: quantize(v), smile: f.smile, eyes: f.eyes, q: (f.r - f.l) * sharp));
+  }
+  return out;
+}
+
 double? _eyesOf(double? l, double? r) => (l != null && r != null) ? math.min(l, r) : (l ?? r);
 
 class Analyzer {
@@ -146,12 +158,7 @@ class Analyzer {
     final idx = [for (int i = 0; i < el.length; i++) if (crops[i] != null) i];
     final vs = await m.embedAll([for (final i in idx) crops[i]!]);
     if (!m.ok) return null; // the model stopped working (hung or closed): not measured, rather than "no faces"
-    final out = <FaceRec>[];
-    for (int k = 0; k < idx.length; k++) {
-      final v = vs[k], f = el[idx[k]]; if (v == null) continue;
-      out.add(FaceRec(b: [(f.l / w).clamp(0.0, 1.0), (f.t / h).clamp(0.0, 1.0), (f.r / w).clamp(0.0, 1.0), (f.b / h).clamp(0.0, 1.0)], e: quantize(v), smile: f.smile, eyes: f.eyes, q: (f.r - f.l) * sharp));
-    }
-    return out;
+    return faceRecsOf(el, idx, vs, w, h, sharp);
   }
 
   /// Gallery thumbnail and ML Kit on this isolate (plugins); pixel maths through Isolate.run. Smile and eyes come from the prominent faces only.

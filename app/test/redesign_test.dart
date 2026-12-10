@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:smileyon_app/analyzer.dart';
 import 'package:smileyon_app/api.dart';
 import 'package:smileyon_app/book.dart';
 import 'package:smileyon_app/cache.dart';
@@ -387,16 +389,102 @@ void main() {
   testWidgets('the people row shows up to five faces, then +N; a missing face is a neutral circle', (t) async {
     phoneView(t); final st = demo(Stage.results);
     final pp = st.people; for (int j = 0; j < 4; j++) { for (int k = 0; k < 3; k++) { pp.add('demo-extra-$k-$j', [FaceRec(b: [0.1, 0.1, 0.3, 0.3], e: quantize(Float32List(128)..[125 + k] = 1..[(k * 7 + j) % 125] = 0.05), q: 50)]); } }
-    pp..recluster()..unhideAll(); pp..on = true..choose({for (final p in pp.shown()) p.id});
+    pp..recluster()..unhideAll(); pp..on = true..choose({for (final p in pp.shown()) p.id}); st.picksFiltered = true;
     final n = pp.chosenIds().length; expect(n, greaterThan(5));
     await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
     final row = find.byKey(const ValueKey('people-row'));
     expect(find.descendant(of: row, matching: find.byKey(const ValueKey('face-img'))), findsNWidgets(5)); expect(find.descendant(of: row, matching: find.text('+${n - 5}')), findsOneWidget);
     expect(find.text('החליפו'), findsOneWidget); expect(find.text('בחרו אנשים'), findsNothing);
     final s2 = _NoCovers(); final d = demo(Stage.results); s2..stage = d.stage..token = d.token..yearCounts = d.yearCounts..all = d.all..faceStore = d.faceStore..peopleReady = true; s2.chosenYears.addAll(d.chosenYears); s2.results.addAll(d.results);
-    s2.people..on = true..choose({s2.people.shown().first.id});
+    s2.people..on = true..choose({s2.people.shown().first.id}); s2.picksFiltered = true;
     await t.pumpWidget(host(s2, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull);
     expect(find.descendant(of: find.byKey(const ValueKey('people-row')), matching: find.byIcon(Icons.person_rounded)), findsOneWidget);
+  });
+
+  testWidgets('people screen: covers load in batches of at most 6, every face shows', (t) async {
+    phoneView(t); final st = demo(Stage.faces), pp = st.people;
+    for (int j = 0; j < 4; j++) { for (int k = 0; k < 4; k++) { pp.add('demo-extra-$k-$j', [FaceRec(b: [0.1, 0.1, 0.3, 0.3], e: quantize(Float32List(128)..[124 + k] = 1..[(k * 7 + j) % 124] = 0.05), q: 50)]); } }
+    pp.recluster(); final n = pp.shown().length; expect(n, greaterThan(6));
+    await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(st.coverBatches.every((b) => b <= 6), isTrue); expect(st.coverBatches.fold<int>(0, (a, b) => a + b), n); expect(st.coverBatches.length, greaterThan(1));
+    expect(find.descendant(of: find.byKey(const ValueKey('person-0')), matching: find.byKey(const ValueKey('face-img'))), findsOneWidget);
+    await t.scrollUntilVisible(find.byKey(ValueKey('person-${n - 1}')), 120, scrollable: find.descendant(of: find.byKey(const ValueKey('people-list')), matching: find.byType(Scrollable)).first); await t.pumpAndSettle();
+    expect(find.descendant(of: find.byKey(ValueKey('person-${n - 1}')), matching: find.byKey(const ValueKey('face-img'))), findsOneWidget);
+  });
+
+  testWidgets('personCovers: two persons with the same id and different covers get their own crops', (t) async {
+    final st = _Crops(); final d = demo(Stage.faces); st..all = [demoShot(100, 2024), demoShot(101, 2024)]..faceStore = d.faceStore..peopleReady = true;
+    const a = Person(id: 7, faces: 3, photos: 3, cover: 'demo-100#0', chosen: false, hidden: false), b = Person(id: 7, faces: 3, photos: 3, cover: 'demo-101#0', chosen: false, hidden: false);
+    final m = await st.personCovers([a, b]);
+    expect(m.keys.toSet(), {'demo-100#0', 'demo-101#0'}); expect(m['demo-100#0'], [100]); expect(m['demo-101#0'], [101]);
+    expect(await st.personCovers([b]), {'demo-101#0': [101]}); expect(st.crops, 2, reason: 'kept for the session by face key');
+  });
+
+  testWidgets('results: the people row claims a filter only when the picks were ranked from the chosen people', (t) async {
+    phoneView(t); final st = demo(Stage.results); st.people..on = true..choose({st.people.shown().first.id}); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('ללא סינון לפי אנשים'), findsOneWidget); expect(find.text('מסוננות לפי'), findsNothing); expect(find.text('בחרו אנשים'), findsOneWidget);
+    st..picksFiltered = true..notifyListeners(); await t.pumpAndSettle();
+    expect(find.text('מסוננות לפי'), findsOneWidget); expect(find.byKey(const ValueKey('people-row')), findsOneWidget); expect(find.text('החליפו'), findsOneWidget);
+  });
+
+  testWidgets('years: with the filter on and nobody chosen, "בחרו אנשים" opens the people screen once people were found', (t) async {
+    phoneView(t); final st = demo(Stage.years); st.people.on = true; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('האנשים ייבחרו אחרי הסריקה'), findsOneWidget);
+    await tapText(t, 'בחרו אנשים'); expect(st.calls, contains('openPeople')); expect(st.stage, Stage.faces); expect(st.peopleFrom, Stage.years);
+    final e = demo(Stage.years)..faceStore = FaceStore(''); e.people.on = true; await t.pumpWidget(host(e, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('האנשים ייבחרו אחרי הסריקה'), findsOneWidget); expect(find.text('בחרו אנשים'), findsNothing);
+  });
+
+  testWidgets('years: while the people model loads the toggle is off and disabled, and "unavailable" shows only once the load ended', (t) async {
+    phoneView(t); final st = demo(Stage.years)..peopleReady = false..demoLoading = true; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.ensureVisible(find.text('סינון לפי אנשים')); await t.pumpAndSettle();
+    expect(find.text('זיהוי אנשים לא זמין במכשיר הזה'), findsNothing); expect(t.widget<Switch>(find.byType(Switch)).onChanged, isNull); expect(t.widget<Switch>(find.byType(Switch)).value, isFalse);
+    st..demoLoading = false..notifyListeners(); await t.pumpAndSettle(); expect(find.text('זיהוי אנשים לא זמין במכשיר הזה'), findsOneWidget);
+  });
+
+  // Real AppState run logic (no plugins are reached unless noted): the run guard, ranking outcomes, the automatic run and "continue without filter".
+  testWidgets('resetCache runs under the run guard: a scan asked for meanwhile is refused', (t) async {
+    final st = AppState()..stage = Stage.results; final f = st.resetCache();
+    expect(await st.scanAll(), isFalse); await f;
+    expect(st.stage, Stage.years); expect(await st.scanAll().timeout(const Duration(seconds: 5)), isTrue, reason: 'the guard is free again');
+  });
+
+  // The gallery plugin answers every call with an error (demo), as a failing plugin would.
+  void failingGallery() { final mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger, ch = const MethodChannel('com.fluttercandies/photo_manager'); mm.setMockMethodCallHandler(ch, (c) async => throw PlatformException(code: 'demo')); addTearDown(() => mm.setMockMethodCallHandler(ch, null)); }
+
+  testWidgets('ranking that throws (the gallery plugin fails) ends on the results with an error line, and the guard is free', (t) async {
+    failingGallery(); final st = AppState(); final d = demo(Stage.results); st..all = d.all..analyzed = d.analyzed; st.chosenYears.addAll(d.chosenYears);
+    await st.rank();
+    expect(st.stage, Stage.results); expect(st.msg, 'הבחירה נכשלה, נסו שוב'); expect(st.prog, 1);
+    st.msg = ''; await st.rank(); expect(st.msg, 'הבחירה נכשלה, נסו שוב', reason: 'a second ranking was not refused');
+  });
+
+  testWidgets('ranking from chosen people with no photo of them: empty results explain why; an unfiltered run says nothing', (t) async {
+    final st = AppState(); final d = demo(Stage.years); st..all = d.all..faceStore = d.faceStore..peopleReady = true..stage = Stage.faces; st.chosenYears.addAll(d.chosenYears);
+    st.analyzed = st.all.where((s) => st.chosenYears.contains(s.year)).toList();
+    st.people..on = true..choose({st.people.shown().first.id}); // demo people are in demo-100.., the analysed photos are demo-0..: none of them has a chosen face
+    await st.rank();
+    expect(st.stage, Stage.results); expect(st.results.values.expand((l) => l), isEmpty); expect(st.picksFiltered, isTrue); expect(st.msg, 'לא נמצאו תמונות של האנשים שנבחרו בשנים האלה');
+    st..autoMode = true..analyzed = []; await st.rank(); st.autoMode = false; // unfiltered, nothing analysed: no agent call either
+    expect(st.picksFiltered, isFalse); expect(st.msg, '');
+  });
+
+  testWidgets('the automatic run stops when its scan is refused: nothing is uploaded and its settings are reset', (t) async {
+    SharedPreferences.setMockInitialValues({}); failingGallery(); // the re-list before the run finds nothing new
+    final st = _AutoRefused(); final d = demo(Stage.results); st..all = d.all..yearCounts = d.yearCounts..token = 'demo-token'..stage = Stage.results; st.results.addAll(d.results);
+    await st.autoRun();
+    expect(st.calls, ['scanAll']); expect(st.autoMode, isFalse); expect(st.perYear, 120);
+  });
+
+  testWidgets('continue without filter decides first: back leaves the people screen before the save; ranking holds busy until it starts', (t) async {
+    final a = _SlowToggle(); a..faceStore = demoPeople()..peopleReady = true..stage = Stage.faces..peopleFrom = Stage.years; a.people.on = true;
+    final fa = a.skipPeople();
+    expect(a.stage, Stage.years); expect(a.busy, isTrue); await a.confirmPeople({a.people.shown().first.id}); expect(a.people.chosenIds(), isEmpty, reason: 'nothing else starts meanwhile');
+    a.gate.complete(); await fa; expect(a.busy, isFalse); expect(a.usePeople, isFalse); expect(a.calls, ['setUsePeople']);
+    final b = _SlowToggle(); b..faceStore = demoPeople()..peopleReady = true..stage = Stage.faces; b.people.on = true;
+    final fb = b.skipPeople();
+    expect(b.stage, Stage.faces); expect(b.busy, isTrue); await b.skipPeople(); await b.scan(); expect(b.calls, ['setUsePeople']); expect(b.stage, Stage.faces, reason: 'the scan was refused');
+    b.gate.complete(); await fb; expect(b.busy, isFalse); expect(b.calls, ['setUsePeople', 'rank']);
   });
 
   testWidgets('results: the scan coverage row shows with the filter on, scans more, and hides while busy or with the filter off', (t) async {
@@ -646,7 +734,7 @@ void main() {
     await t.tap(find.text('ביטול')); await t.pumpAndSettle(); await t.pumpWidget(const SizedBox());
     final y = demo(Stage.years); y.people..on = true..choose({for (final p in y.people.shown()) p.id}); await t.pumpWidget(host(y, size: sz, textScale: 1.3, reduce: true)); await t.pumpAndSettle();
     await t.scrollUntilVisible(find.byKey(const ValueKey('people-row')), 200, scrollable: find.descendant(of: find.byType(ListView).first, matching: find.byType(Scrollable)).first); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: 'years people row');
-    final r = demo(Stage.results)..demoScanned = 240..demoTotal = 1459; r.people..on = true..choose({for (final p in r.people.shown()) p.id});
+    final r = demo(Stage.results)..demoScanned = 240..demoTotal = 1459..picksFiltered = true; r.people..on = true..choose({for (final p in r.people.shown()) p.id});
     await t.pumpWidget(host(r, size: sz, textScale: 1.3, reduce: true)); await t.pumpAndSettle(); expect(find.text('נסרקו 240 מתוך 1459 תמונות'), findsOneWidget); expect(t.takeException(), isNull, reason: 'results people and scan rows');
     await t.drag(find.byKey(const ValueKey('hero-2024')), const Offset(0, -160)); await t.pumpAndSettle(); await t.tap(badge()); await t.pumpAndSettle(); expect(find.text('מי בתמונה'), findsOneWidget); expect(t.takeException(), isNull, reason: 'reason screen people');
   });
@@ -789,5 +877,22 @@ class _Signin extends AppState {
   @override Future<void> loadAlbum() async => calls.add('loadAlbum');
 }
 
+/// Real personCovers over demo crops: the crop of a cover is one byte, the number of its photo (demo-N).
+class _Crops extends AppState { int crops = 0; @override Future<Uint8List?> coverCrop(Shot s, List<double> b) async { crops++; return Uint8List.fromList([int.parse(s.a.id.substring(5))]); } }
+
+/// The real automatic run whose scan is refused (another run holds the guard); upload recorded, never run.
+class _AutoRefused extends AppState {
+  final List<String> calls = [];
+  @override Future<bool> scanAll() async { calls.add('scanAll'); return false; }
+  @override Future<void> uploadPicks() async => calls.add('uploadPicks');
+}
+
+/// The real skipPeople, with a toggle save that waits for [gate]; ranking recorded, never run.
+class _SlowToggle extends AppState {
+  final List<String> calls = []; final Completer<void> gate = Completer();
+  @override Future<void> setUsePeople(bool v) async { calls.add('setUsePeople'); people.on = v; await gate.future; }
+  @override Future<void> rank() async => calls.add('rank');
+}
+
 /// DEMO state whose face crops never load (a missing cover must show the neutral circle).
-class _NoCovers extends DemoState { @override Future<Map<int, Uint8List>> personCovers(List<Person> ps) async => const {}; }
+class _NoCovers extends DemoState { @override Future<Map<String, Uint8List>> personCovers(List<Person> ps) async => const {}; }

@@ -153,7 +153,8 @@ void main() {
     p.prune({'a3', 'b2', 'b3'});
     expect(p.has('a0'), isFalse); expect(p.has('a3'), isTrue);
     expect(p.photosOf(a), {'a3'}); expect(p.photosOf(b), {'b2', 'b3'});
-    expect(p.chosenIds(), {b});
+    expect(p.chosenIds(), isEmpty); // b keeps a chosen key (b2#0) but has 2 faces, below kMinFaces
+    expect(p.toJson('m1')['chosen'], ['b2#0']);
   });
 
   test('chosenFacesIn and photosOf', () {
@@ -167,6 +168,32 @@ void main() {
     expect(p.chosenFacesIn('both').map((f) => f.smile), [0.1]);
     expect(p.chosenFacesIn('a0'), isEmpty);
     expect(p.photosOf(a), {'a0', 'a1', 'a2', 'both'});
+  });
+
+  test('faces saved during a scan (before finish) load back and finish into the same people', () {
+    // Every asset holds one face: the people are compared as a partition of the assets.
+    Set<Set<String>> parts(People p, List<String> assets) { final m = <int, Set<String>>{}; for (final a in assets) { m.putIfAbsent(p.peopleIn(a).single, () => {}).add(a); } return m.values.toSet(); }
+    final p = People()..sens = 2;
+    addGroup(p, 'a', base(0), 4); addGroup(p, 'b', mix(0.62), 4, k: 10); addGroup(p, 'c', base(2), 3, k: 20); addGroup(p, 'd', base(3), 2, k: 23);
+    final assets = [for (final t in ['a', 'b', 'c']) for (var i = 0; i < 4; i++) if (t != 'c' || i < 3) '$t$i', 'd0', 'd1'];
+    final q = People.fromJson(jsonDecode(jsonEncode(p.toJson('m1'))) as Map, 'm1'); // as written mid-scan: no finish yet
+    p.finish(); q.finish();
+    expect(parts(q, assets), parts(p, assets));
+    expect(q.shown().map((x) => (x.faces, x.photos)).toList(), p.shown().map((x) => (x.faces, x.photos)).toList());
+  });
+
+  test('a chosen person below kMinFaces is not in chosenIds; its keys stay and count again when it grows back', () {
+    final p = People();
+    addGroup(p, 'a', base(0), 3); addGroup(p, 'b', base(1), 3);
+    p.finish();
+    p.choose({idOf(p, 'a0'), idOf(p, 'b0')});
+    expect(p.chosenIds(), {idOf(p, 'a0'), idOf(p, 'b0')});
+    p.prune({'a0', 'a1', 'a2', 'b0', 'b1'}); // b2 left the gallery: b has 2 faces, is not shown, so it is not chosen either
+    expect(p.shown().map((x) => x.id), [idOf(p, 'a0')]);
+    expect(p.chosenIds(), {idOf(p, 'a0')});
+    expect(p.toJson('m1')['chosen'], containsAll(['b0#0', 'b1#0']));
+    p.add('b9', [rec(near(base(1), 9))]); p.finish();
+    expect(p.chosenIds(), {idOf(p, 'a0'), idOf(p, 'b0')});
   });
 
   test('json round trip keeps everything; another model keeps only settings', () {

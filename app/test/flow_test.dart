@@ -43,13 +43,13 @@ void main() {
   });
 
   group('rankCandidates with people', () {
-    // Demo person 0 ("A") alone in 40 photos, demo person 1 ("B") alone in 2 low-sharpness photos, 6 photos without faces.
-    List<Shot> mixed() => [for (int i = 0; i < 40; i++) faced(i, [0], sharp: 90), for (int i = 40; i < 42; i++) faced(i, [1], sharp: 20), for (int i = 42; i < 48; i++) faced(i, [])..faces = 0..smile = null..eyes = null];
-    test('A in 40 photos and B in 2, both chosen: 23 photos, both of B in', () {
+    // Demo person 0 ("A") alone in 40 photos, demo person 1 ("B") alone in 3 low-sharpness photos (a chosen person counts from kMinFaces faces), 5 photos without faces.
+    List<Shot> mixed() => [for (int i = 0; i < 40; i++) faced(i, [0], sharp: 90), for (int i = 40; i < 43; i++) faced(i, [1], sharp: 20), for (int i = 43; i < 48; i++) faced(i, [])..faces = 0..smile = null..eyes = null];
+    test('A in 40 photos and B in 3, both chosen: 23 photos, all of B in', () {
       final all = mixed(), p = peopleOf(all), a = idOf(p, all[0], 0), b = idOf(p, all[40], 0); expect(a, isNot(b));
       p.choose({a, b});
       final r = rankCandidates(all, people: p);
-      expect(r.length, 23); expect(r, containsAll([all[40], all[41]]));
+      expect(r.length, 23); expect(r, containsAll([all[40], all[41], all[42]]));
       expect(r.every((s) => p.peopleIn(s.a.id).intersection({a, b}).isNotEmpty), isTrue);
     });
     test('only A chosen: no photo without A', () {
@@ -78,7 +78,7 @@ void main() {
     });
     test('faceSE over several chosen faces: smile mean, eyes minimum', () {
       final s = faced(0, [0, 1], eyes: [0.6, 0.8]); s.faceRecs = [for (final (i, f) in s.faceRecs!.indexed) FaceRec(b: f.b, e: f.e, smile: i == 0 ? 0.2 : 0.6, eyes: f.eyes, q: f.q)];
-      final all = [s, faced(1, [0]), faced(2, [1])], p = peopleOf(all); p.choose({idOf(p, s, 0), idOf(p, s, 1)});
+      final all = [s, faced(1, [0]), faced(2, [1]), faced(3, [0]), faced(4, [1])], p = peopleOf(all); p.choose({idOf(p, s, 0), idOf(p, s, 1)}); // three faces each (kMinFaces)
       final se = faceSE(s, p); expect(se.smile, closeTo(0.4, 1e-9)); expect(se.eyes, 0.6);
     });
   });

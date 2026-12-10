@@ -140,7 +140,7 @@ class AppState extends ChangeNotifier {
   bool ready = false; // false until init has decided the first stage: the shell then shows only the wordmark, no buttons
   bool _full = false, _listing = false; // _full: gallery access is full (not limited), so photos missing from a listing are really gone; _listing: a gallery re-list runs
   AppLifecycleListener? _life;
-  final Map<int, List<Pick>> results = {}; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool albumBusy = false; String albumMsg = '';
+  final Map<int, List<Pick>> results = {}; bool picksFiltered = false; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool albumBusy = false; String albumMsg = ''; // picksFiltered: the picks on screen were ranked from a chosen set of people (the people row says so only then)
 
   Future<void> init() async {
     try { await prepare(); } catch (_) {} // a failing step must not leave the shell on the wordmark: the stage is still decided below (first screen without token/welcomed, else the years)
@@ -168,8 +168,10 @@ class AppState extends ChangeNotifier {
       m = await FaceModel.load(); if (!m.ok || _peopleLate) return;
       final fs = FaceStore('${(await getApplicationDocumentsDirectory()).path}/faces.json'); await fs.load(kFaceModelId); if (_peopleLate) return;
       Analyzer.model = m; m = null; faceStore = fs; peopleReady = true; _prune(); notifyListeners(); // the gallery may have been listed (and the cache pruned) before the faces were there
-    } catch (_) {} finally { m?.close(); _peopleDone = true; }
+    } catch (_) {} finally { m?.close(); _peopleDone = true; notifyListeners(); }
   }
+  /// The people load has ended (either way), was given up on, or never started: only then may the years screen say that people recognition is unavailable.
+  bool get peopleDone => _peopleDone || _peopleLate || _peopleLoad == null;
   /// Waits for the people load started by [prepare], at most 20 seconds (with a line in [msg] meanwhile); after that the session goes on without people.
   Future<void> _peopleUp() async {
     final f = _peopleLoad; if (f == null || _peopleDone || _peopleLate) return;
@@ -248,7 +250,7 @@ class AppState extends ChangeNotifier {
     final byId = {for (final s in all) s.a.id: s};
     final r = await restorePicks(l, byId, c, shortKey(kPromptHe), (s) => _rankThumb(s.a), now: nowSec(), people: usePeople ? people : null); if (r.isEmpty) return false;
     // every year of the last run that the gallery still has, also those that got no picks (agent out of quota), so "עדכנו" retries them
-    chosenYears..clear()..addAll(l.years.where(yearCounts.containsKey))..addAll(r.keys); results..clear()..addAll(r); fYear = null; msg = '';
+    chosenYears..clear()..addAll(l.years.where(yearCounts.containsKey))..addAll(r.keys); results..clear()..addAll(r); fYear = null; msg = ''; picksFiltered = usePeople && people.chosenIds().isNotEmpty; // not stored with the run: the filter as it is now
     if (token != null) { for (final p in r.values.expand((e) => e)) { final o = p.obj; if (o != null) { cart.add(o); imgs[o] = p.thumb; } } }
     _recount(); _markDups(); newCount = _countNew(); stage = Stage.results; prog = 1; notifyListeners();
     return true;
@@ -257,8 +259,9 @@ class AppState extends ChangeNotifier {
   /// Deletes the scan cache and the faces (after the user confirms) and starts over from the years screen; the next scan analyses from scratch.
   /// The people toggle and the sensitivity stay; chosen, hidden and merged people go with the faces.
   /// A people load still running is waited for first (bounded); without a store (no model, or the load was given up on), faces.json is cleared through a store of its own.
-  Future<void> resetCache() async {
-    if (_job.on) return;
+  /// Runs under the run guard, so no scan or ranking can start while the files are deleted; refused while one runs.
+  Future<void> resetCache() async { await _job.run(_resetCache); }
+  Future<void> _resetCache() async {
     await cache?.clear(); _done.clear(); _tried.clear(); analyzed = []; facesSeen = 0; newCount = 0; _crops.clear();
     await _peopleUp();
     try {
@@ -329,12 +332,12 @@ class AppState extends ChangeNotifier {
 
   /// Analyses the planned photos of the chosen years (300 a year with the people filter), groups their faces, then ranks.
   /// With the filter on and nobody chosen yet: the people screen opens (ranking waits for [confirmPeople]), or, when no person is shown, ranking runs unfiltered with a note.
-  /// Refused while another scan or ranking runs.
-  Future<void> scanAll() => _job.run(_scanAll);
+  /// Refused while another scan or ranking runs: then false.
+  Future<bool> scanAll() => _job.run(_scanAll);
   Future<void> _scanAll() async {
     stage = Stage.scanning; fYear = null; prog = 0; _recount(); notifyListeners();
     await _peopleUp();
-    final c = cache, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = {for (final s in all) if (_scanned(s.a.id)) s.a.id};
+    final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = {for (final s in all) if (_scanned(s.a.id)) s.a.id};
     for (final y in chosenYears) {
       final ys = {for (final s in all) if (s.year == y) s.a.id: s}, refs = _refs(y);
       for (final id in planScan(year: refs, analyzed: plan, since: yearSince(refs, plan), perYear: per)) { todo.add(ys[id]!); }
@@ -343,9 +346,9 @@ class AppState extends ChangeNotifier {
       msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
       try { if (await Analyzer.analyze(todo[i])) { final had = _done.contains(todo[i].a.id); _store(todo[i]); if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } } catch (_) {}
       if (c != null && (i + 1) % 50 == 0) await c.save();
+      if (fs != null && peopleReady && (i + 1) % 200 == 0) unawaited(fs.save(kFaceModelId)); // faces of a long scan survive a killed process; not awaited (saves run in order), so the loop does not wait for the file
     }
     if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
-    final fs = faceStore;
     if (fs != null && peopleReady) { msg = 'מקבץ את האנשים שזוהו...'; notifyListeners(); try { fs.people = await peopleOff(fs.people, 0); } catch (_) {} await fs.save(kFaceModelId); }
     newCount = _countNew();
     _markDups(); msg = '';
@@ -363,14 +366,16 @@ class AppState extends ChangeNotifier {
   Future<void> autoRun() async { if (busy || all.isEmpty || _listing || _job.on) return; await _relistShown(); await _autoRun(); }
   Future<void> _autoRun() async {
     if (busy || all.isEmpty || _job.on) return;
-    autoMode = true; perYear = 300; chosenYears..clear()..addAll(yearCounts.keys);
     (await SharedPreferences.getInstance()).setBool('autoDone', true);
-    await scanAll();
-    if (results.values.any((l) => l.isNotEmpty)) {
-      if (token != null) { await uploadPicks(); if (cart.isNotEmpty) { book.pageLayouts = []; tab = 2; } }
-      else { upMsg = 'הבחירה הושלמה. להעלאה ולספר צריך להתחבר עם Google.'; }
-    }
-    autoMode = false; perYear = 120; notifyListeners();
+    if (busy || _job.on) return; // something started meanwhile: its settings are not touched
+    autoMode = true; perYear = 300; chosenYears..clear()..addAll(yearCounts.keys);
+    try {
+      if (!await scanAll()) return; // refused: nothing of this run to upload
+      if (results.values.any((l) => l.isNotEmpty)) {
+        if (token != null) { await uploadPicks(); if (cart.isNotEmpty) { book.pageLayouts = []; tab = 2; } }
+        else { upMsg = 'הבחירה הושלמה. להעלאה ולספר צריך להתחבר עם Google.'; }
+      }
+    } finally { autoMode = false; perYear = 120; notifyListeners(); }
   }
 
   /// The screen the people screen was opened from (years or results), for its back action; null when it opened as a step of a scan.
@@ -380,11 +385,13 @@ class AppState extends ChangeNotifier {
   /// Back from the people screen to where it was opened from, changing nothing. Not as a step of a scan (no [peopleFrom]), nor while something runs.
   void closePeople() { final f = peopleFrom; if (stage != Stage.faces || f == null || busy || _job.on) return; stage = f; peopleFrom = null; notifyListeners(); }
   /// "המשיכו בלי סינון": the filter turns off (the chosen set is kept). As a step of a scan, or from picks that were filtered, the picks are ranked without it; otherwise back to where the screen was opened from.
+  /// The branch is decided before anything is awaited: going back leaves the people screen at once; ranking holds busy while the toggle is saved
+  /// (so no other scan, ranking or people action starts in that gap) and releases it right before the guarded ranking starts.
   Future<void> skipPeople() async {
-    if (stage != Stage.faces || busy || _job.on) return; final f = peopleFrom, was = usePeople && people.chosenIds().isNotEmpty;
-    await setUsePeople(false);
-    if (f == Stage.years || (f == Stage.results && !was)) { closePeople(); return; }
-    peopleFrom = null; await rank();
+    if (stage != Stage.faces || busy || _job.on) return; final f = peopleFrom, was = usePeople && people.chosenIds().isNotEmpty, back = f == Stage.years || (f == Stage.results && !was);
+    if (back) stage = f!; peopleFrom = null; busy = true; notifyListeners();
+    try { await setUsePeople(false); } finally { busy = false; notifyListeners(); }
+    if (!back) await rank();
   }
   /// The user's people choice: stored, the filter turns on (off when nobody is chosen), then the picks are ranked again from the analysed photos of the chosen years
   /// (no new analysis; after a scan this is its ranking step). When a chosen year has no analysed photo yet, the scan runs instead (it ranks at its end).
@@ -414,16 +421,19 @@ class AppState extends ChangeNotifier {
     catch (_) { fs.people.sens = old; }
     finally { busy = false; msg = ''; notifyListeners(); }
   }
-  /// Face crops (192px) of the people's covers by person id, from the 640px gallery thumbnail; a cover that fails is left out. Crops are kept for the session by face key.
-  Future<Map<int, Uint8List>> personCovers(List<Person> ps) async {
-    final byId = {for (final s in all) s.a.id: s}, out = <int, Uint8List>{};
+  /// Face crops (192px) of the people's covers by cover face key (two people may share an id across regroupings, never a cover key), from the 640px gallery thumbnail;
+  /// a cover that fails is left out. Crops are kept for the session by face key.
+  Future<Map<String, Uint8List>> personCovers(List<Person> ps) async {
+    final byId = {for (final s in all) s.a.id: s}, out = <String, Uint8List>{};
     for (final p in ps) {
-      final k = _crops[p.cover]; if (k != null) { out[p.id] = k; continue; }
+      final k = _crops[p.cover]; if (k != null) { out[p.cover] = k; continue; }
       final i = p.cover.lastIndexOf('#'), s = i < 0 ? null : byId[p.cover.substring(0, i)], f = people.face(p.cover); if (s == null || f == null) continue;
-      try { final b = await Analyzer.cropFace(s.a, f.b); if (b != null) { _crops[p.cover] = b; out[p.id] = b; } } catch (_) {}
+      try { final b = await coverCrop(s, f.b); if (b != null) { _crops[p.cover] = b; out[p.cover] = b; } } catch (_) {}
     }
     return out;
   }
+  /// The crop of one cover face box [b] in [s] (gallery plugin); a seam for tests.
+  @visibleForTesting Future<Uint8List?> coverCrop(Shot s, List<double> b) => Analyzer.cropFace(s.a, b);
   final Map<String, Uint8List> _crops = {};
   String _note = ''; // shown after the next ranking when it has no error of its own
 
@@ -469,26 +479,31 @@ class AppState extends ChangeNotifier {
     final now = nowSec(), up = <String, LastPick>{for (final l in cache?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) if (liveObj(l.obj, l.at, now) != null) l.id: l, for (final p in results.values.expand((e) => e)) if (liveObj(p.obj, p.at, now) != null) p.s.a.id: LastPick(p.s.a.id, p.obj, p.at)};
     stage = Stage.ranking; results.clear(); fYear = null; notifyListeners(); int done = 0; var err = ''; final note = _note; _note = '';
     final c = cache ?? ScanCache(''), pk = shortKey(kPromptHe), pp = _filtering ? people : null; // null cache: an in-memory one for this run, never saved
+    picksFiltered = pp != null && pp.chosenIds().isNotEmpty;
     final years = chosenYears.toList()..sort((a, b) => b.compareTo(a));
-    for (final y in years) {
-      msg = 'הסוכן בוחר את הטובות ביותר ל-$y'; prog = done / chosenYears.length; notifyListeners(); done++;
-      final cands = rankCandidates(analyzed.where((s) => s.year == y).toList(), people: pp); if (cands.isEmpty) continue;
-      final thumbs = <Uint8List>[];
-      for (final s in cands) { thumbs.add(await _rankThumb(s.a)); }
-      final ids = [for (final s in cands) s.a.id]; var miss = missingRanks(ids, c, pk); int code = 200;
-      for (int a = 0; a < 4 && miss.isNotEmpty; a++) {
-        (int, List<RankRow>) res; try { res = await _rankBatched([for (final i in miss) thumbs[i]]); } catch (_) { res = (0, <RankRow>[]); }
-        for (final r in res.$2) { if (r.i < 0 || r.i >= miss.length) continue; c.putRank(ids[miss[r.i]], RankRec(p: pk, score: r.score, faces: r.faces, smile: r.smile, eyes: r.eyes, scene: r.scene, caption: r.caption, reason: r.reason)); }
-        code = res.$1; if (code != 429 && code != 502) break; await Future.delayed(const Duration(seconds: 15)); miss = missingRanks(ids, c, pk);
+    // A throw anywhere below still ends on the results (with an error line), never on the ranking screen, which has no way out.
+    try {
+      for (final y in years) {
+        msg = 'הסוכן בוחר את הטובות ביותר ל-$y'; prog = done / chosenYears.length; notifyListeners(); done++;
+        final cands = rankCandidates(analyzed.where((s) => s.year == y).toList(), people: pp); if (cands.isEmpty) continue;
+        final thumbs = <Uint8List>[];
+        for (final s in cands) { thumbs.add(await _rankThumb(s.a)); }
+        final ids = [for (final s in cands) s.a.id]; var miss = missingRanks(ids, c, pk); int code = 200;
+        for (int a = 0; a < 4 && miss.isNotEmpty; a++) {
+          (int, List<RankRow>) res; try { res = await _rankBatched([for (final i in miss) thumbs[i]]); } catch (_) { res = (0, <RankRow>[]); }
+          for (final r in res.$2) { if (r.i < 0 || r.i >= miss.length) continue; c.putRank(ids[miss[r.i]], RankRec(p: pk, score: r.score, faces: r.faces, smile: r.smile, eyes: r.eyes, scene: r.scene, caption: r.caption, reason: r.reason)); }
+          code = res.$1; if (code != 429 && code != 502) break; await Future.delayed(const Duration(seconds: 15)); miss = missingRanks(ids, c, pk);
+        }
+        if (code != 200) msg = err = code == 429 ? 'מגבלת הסוכן הושגה, נסו שוב בעוד דקה או מחר' : 'שגיאת שרת ($code)';
+        if (!ids.any((id) => c.rank(id, pk) != null)) continue; // nothing usable for this year: skip it
+        results[y] = [for (final p in buildPicks(cands, thumbs, c, pk, people: pp, keep: picksPerYear)) p..obj = up[p.s.a.id]?.obj..at = up[p.s.a.id]?.at];
       }
-      if (code != 200) msg = err = code == 429 ? 'מגבלת הסוכן הושגה, נסו שוב בעוד דקה או מחר' : 'שגיאת שרת ($code)';
-      if (!ids.any((id) => c.rank(id, pk) != null)) continue; // nothing usable for this year: skip it
-      results[y] = [for (final p in buildPicks(cands, thumbs, c, pk, people: pp, keep: picksPerYear)) p..obj = up[p.s.a.id]?.obj..at = up[p.s.a.id]?.at];
-    }
-    msg = err.isNotEmpty ? err : note; // the progress line is not left on the picks
-    final cc = cache;
-    if (cc != null && results.values.any((l) => l.isNotEmpty)) { cc.last = LastRun(years, {for (final e in results.entries) e.key: [for (final p in e.value) LastPick(p.s.a.id, p.obj, p.at)]}); await cc.save(); }
-    stage = Stage.results; prog = 1; notifyListeners();
+      final any = results.values.any((l) => l.isNotEmpty);
+      msg = err.isNotEmpty ? err : picksFiltered && !any ? 'לא נמצאו תמונות של האנשים שנבחרו בשנים האלה' : note; // the progress line is not left on the picks
+      final cc = cache;
+      if (cc != null && any) { cc.last = LastRun(years, {for (final e in results.entries) e.key: [for (final p in e.value) LastPick(p.s.a.id, p.obj, p.at)]}); await cc.save(); }
+    } catch (_) { msg = err.isNotEmpty ? err : 'הבחירה נכשלה, נסו שוב'; }
+    finally { stage = Stage.results; prog = 1; notifyListeners(); }
   }
 
   Future<void> uploadPicks() async {
@@ -850,14 +865,15 @@ class _HomeState extends State<Home> {
         for (final n in const [3, 6, 10, 15]) Padding(padding: const EdgeInsetsDirectional.only(end: 8), child: Pill('$n', selected: st.picksPerYear == n, onTap: () => st.setPicks(n))),
       ]),
       const SizedBox(height: 16),
-      Builder(builder: (_) { // the people toggle; on with a chosen set: their faces and "החליפו"
-        final ch = st.usePeople ? _chosen() : const <Person>[];
+      Builder(builder: (_) { // the people toggle; on with a chosen set: their faces and "החליפו"; on with nobody chosen and people found: "בחרו אנשים"
+        final ch = st.usePeople ? _chosen() : const <Person>[], pick = st.usePeople && ch.isEmpty && st.people.shown().isNotEmpty;
+        // While the model is still loading the toggle is off and disabled with no line under it; "unavailable" only once the load has ended without it.
+        final line = !st.peopleReady ? (st.peopleDone ? 'זיהוי אנשים לא זמין במכשיר הזה' : null) : !st.usePeople ? 'כבוי: נבחרות הטובות ביותר מכולם' : ch.isEmpty ? 'האנשים ייבחרו אחרי הסריקה' : 'נבחרות רק תמונות של האנשים שבחרתם';
         return Panel(padding: const EdgeInsetsDirectional.fromSTEB(18, 10, 8, 10), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Row(children: [
             Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text('סינון לפי אנשים', style: tx(15, w: 700)),
-              const SizedBox(height: 2),
-              Text(!st.peopleReady ? 'זיהוי אנשים לא זמין במכשיר הזה' : !st.usePeople ? 'כבוי: נבחרות הטובות ביותר מכולם' : ch.isEmpty ? 'האנשים ייבחרו אחרי הסריקה' : 'נבחרות רק תמונות של האנשים שבחרתם', style: tx(12.5, color: mut)),
+              if (line != null) ...[const SizedBox(height: 2), Text(line, style: tx(12.5, color: mut))],
             ])),
             Switch(value: st.usePeople, onChanged: st.peopleReady && !st.busy ? st.setUsePeople : null),
           ]),
@@ -865,6 +881,7 @@ class _HomeState extends State<Home> {
             Expanded(child: Align(alignment: AlignmentDirectional.centerStart, child: _faceRow(ch, _countPeople(ch.length), key: const ValueKey('people-row')))),
             TextButton(onPressed: st.busy ? null : st.openPeople, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('החליפו', style: tx(13, w: 700))),
           ])),
+          if (pick) Align(alignment: AlignmentDirectional.centerStart, child: TextButton(onPressed: st.busy ? null : st.openPeople, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('בחרו אנשים', style: tx(13, w: 700)))),
         ]));
       }),
       const SizedBox(height: 8),
@@ -970,7 +987,7 @@ class _HomeState extends State<Home> {
   Set<String>? _sel;
   /// Face crops of the people by cover key, for every face circle. Each cover is asked for once ([_wantFaces]); one that fails stays a neutral circle.
   final Map<String, Uint8List> _fc = {}; final Set<String> _fcAsked = {}; final List<Person> _fcQ = []; bool _fcBusy = false; final ValueNotifier<int> _fcRev = ValueNotifier(0);
-  /// Queues the covers of [ps] not asked for yet and loads them after this frame, in one [AppState.personCovers] call per batch. Safe to call from build.
+  /// Queues the covers of [ps] not asked for yet and loads them after this frame, in [AppState.personCovers] calls of at most 6, each followed by a rebuild of the circles. Safe to call from build.
   void _wantFaces(Iterable<Person> ps) {
     for (final p in ps) { if (_fcAsked.add(p.cover)) _fcQ.add(p); }
     if (_fcQ.isEmpty || _fcBusy) return; _fcBusy = true;
@@ -979,9 +996,9 @@ class _HomeState extends State<Home> {
   Future<void> _pumpFaces() async {
     try {
       while (_fcQ.isNotEmpty && mounted) {
-        final b = [..._fcQ]; _fcQ.clear(); Map<int, Uint8List> m = const {};
+        final b = _fcQ.take(6).toList(); _fcQ.removeRange(0, b.length); Map<String, Uint8List> m = const {};
         try { m = await st.personCovers(b); } catch (_) {}
-        for (final p in b) { final x = m[p.id]; if (x != null) _fc[p.cover] = x; }
+        for (final p in b) { final x = m[p.cover]; if (x != null) _fc[p.cover] = x; }
         if (mounted) _fcRev.value++;
       }
     } finally { _fcBusy = false; }
@@ -1200,10 +1217,11 @@ class _HomeState extends State<Home> {
     });
   }
 
-  /// People row on a frosted strip over the first photo. With a chosen set (filter on): their faces and "החליפו"; without one and with at least two shown people: "בחרו אנשים".
+  /// People row on a frosted strip over the first photo. When the picks were ranked from a chosen set ([AppState.picksFiltered]) and the filter is on: their faces and "החליפו";
+  /// otherwise "ללא סינון לפי אנשים", and with at least two shown people "בחרו אנשים".
   Widget _personRow() => ClipRRect(borderRadius: BorderRadius.circular(20), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: Container(
       constraints: const BoxConstraints(minHeight: 46), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.32), border: Border.all(color: kPaper.withValues(alpha: 0.14)), borderRadius: BorderRadius.circular(20)),
-      child: Builder(builder: (_) { final ch = st.usePeople ? _chosen() : const <Person>[]; return Row(children: [
+      child: Builder(builder: (_) { final ch = st.usePeople && st.picksFiltered ? _chosen() : const <Person>[]; return Row(children: [
         if (ch.isEmpty) Expanded(child: Text('ללא סינון לפי אנשים', maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.86))))
         else ...[
           Text('מסוננות לפי', maxLines: 1, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.86))),

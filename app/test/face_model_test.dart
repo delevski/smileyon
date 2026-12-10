@@ -77,6 +77,13 @@ void main() {
     bad.close();
   });
 
+  test('a model that loads but whose self-test run gives nothing is not ok', () async {
+    final bad = await FaceModel.load(bytes: modelBytes, probe: Uint8List(5)); // a crop the run cannot take stands in for a failing run
+    expect(bad.ok, isFalse);
+    expect(await bad.embed(gradient()), isNull);
+    expect(await bad.embedAll([gradient()]), [null]);
+  });
+
   test('wrong input length: embed returns null', () async {
     expect(await m!.embed(Uint8List(5)), isNull);
   });
