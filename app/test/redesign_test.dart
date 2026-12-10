@@ -478,6 +478,13 @@ void main() {
     expect(st.calls, ['scanAll']); expect(st.autoMode, isFalse); expect(st.perYear, 120);
   });
 
+  testWidgets('an automatic run whose scan fails uploads nothing and leaves the book and tab alone', (t) async {
+    SharedPreferences.setMockInitialValues({}); failingGallery(); // the re-list finds nothing; every analysis fails
+    final st = _AutoUpload()..cache = _BadSave(); final d = demo(Stage.results); st..all = d.all..yearCounts = d.yearCounts..token = 'demo-token'..stage = Stage.years..tab = 0; st.results.addAll(d.results); st.book.pageLayouts = ['demo-layout'];
+    await st.autoRun();
+    expect(st.calls, isEmpty, reason: 'no upload of the old picks'); expect(st.book.pageLayouts, ['demo-layout']); expect(st.tab, 0); expect(st.msg, 'הסריקה נכשלה, נסו שוב'); expect(st.autoMode, isFalse); expect(st.perYear, 120);
+  });
+
   testWidgets('continue without filter decides first: back leaves the people screen before the save; ranking holds busy until it starts', (t) async {
     final a = _SlowToggle(); a..faceStore = demoPeople()..peopleReady = true..stage = Stage.faces..peopleFrom = Stage.years; a.people.on = true;
     final fa = a.skipPeople();
@@ -489,7 +496,7 @@ void main() {
     b.gate.complete(); await fb; expect(b.busy, isFalse); expect(b.calls, ['setUsePeople', 'rank']);
   });
 
-  testWidgets('people: system back goes where "חזרה" goes (results, years), returns to the years as a step of a scan, does nothing while busy, never closes the app', (t) async {
+  testWidgets('people: system back goes where "חזרה" goes (results, years), returns to the picks or the years as a step of a scan, does nothing while busy, never closes the app', (t) async {
     final pops = <String>[], mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     mm.setMockMethodCallHandler(SystemChannels.platform, (c) async { if (c.method == 'SystemNavigator.pop') pops.add(c.method); return null; }); addTearDown(() => mm.setMockMethodCallHandler(SystemChannels.platform, null));
     phoneView(t); final st = demo(Stage.faces); st.people..on = true..choose({st.people.shown().first.id}); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
@@ -502,6 +509,8 @@ void main() {
     await t.binding.handlePopRoute(); await t.pumpAndSettle(); expect(r.stage, Stage.results); expect(r.results.keys, [2024, 2023]); expect(r.peopleFrom, isNull);
     final y = demo(Stage.years); y.people.on = true; await t.pumpWidget(host(y, reduce: true)); await t.pumpAndSettle();
     await tapText(t, 'בחרו אנשים'); expect(y.stage, Stage.faces); await t.binding.handlePopRoute(); await t.pumpAndSettle(); expect(y.stage, Stage.years);
+    final m = demo(Stage.results); m.stage = Stage.faces; await t.pumpWidget(host(m, reduce: true)); await t.pumpAndSettle(); // a scan step started from the picks ("סרקו עוד"): the picks are still there
+    await t.binding.handlePopRoute(); await t.pumpAndSettle(); expect(m.stage, Stage.results); expect(m.results.keys, [2024, 2023]); expect(m.calls.where((c) => c != 'personCovers'), isEmpty);
     expect(pops, isEmpty, reason: 'the app was never closed from the people screen');
   });
 
@@ -517,13 +526,37 @@ void main() {
     }
   });
 
-  testWidgets('photos whose analysis fails count as scanned for the session, are retried on two later scans, then given up until they change', (t) async {
-    failingGallery(); final dir = Directory.systemTemp.createTempSync(); addTearDown(() => dir.deleteSync(recursive: true)); final path = '${dir.path}/c.json';
-    Future<AppState> session() async { final c = ScanCache(path); await c.load(); final st = AppState()..all = [for (int i = 0; i < 4; i++) demoShot(i, 2024)]..cache = c; st.chosenYears.add(2024); return st; }
-    await t.runAsync(() async { // real file I/O for the cache: one AppState per app session, reading what the last one saved
+  testWidgets('restore before the people load: a filtered run gets its chosen-face scores once the people are ready, with nothing ranked', (t) async {
+    final mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger, ch = const MethodChannel('com.fluttercandies/photo_manager');
+    mm.setMockMethodCallHandler(ch, (c) async => c.method == 'getThumb' ? demoPng(1) : null); addTearDown(() => mm.setMockMethodCallHandler(ch, null)); // demo thumbnails
+    final st = AppState(), c = ScanCache(''), s = demoShot(100, 2024), pk = shortKey(kPromptHe); // demo-100 has faces of the demo people (smile 0.8, eyes 0.9); the shot's own values are 0.6 and 0.8
+    c.putShot(s.a.id, s.toRec()); c.putRank(s.a.id, RankRec(p: pk, score: 90, faces: 0)); c.last = LastRun([2024], {2024: [LastPick(s.a.id, 'u/demo/1.jpg', nowSec())]}, filtered: true);
+    st..all = [s]..yearCounts = {2024: 1}..faceStore = demoPeople()..cache = c; st.people..on = true..choose({st.people.shown().first.id}); // the store is there, the load has not ended: peopleReady false
+    expect(await st.restore(), isTrue); final before = st.results[2024]!.single;
+    expect(before.score, finalScore(agentScore: 90, agentSmile: null, agentEyes: null, devSmile: s.smile, devEyes: s.eyes, hasFaces: true));
+    st.peopleReady = true; st.rescorePicks(); final after = st.results[2024]!.single;
+    expect(after.score, finalScore(agentScore: 90, agentSmile: null, agentEyes: null, devSmile: 0.8, devEyes: 0.9, hasFaces: true)); expect(after.score, isNot(before.score));
+    expect(after.obj, 'u/demo/1.jpg'); expect(after.s, same(s)); expect(st.stage, Stage.results);
+    final again = st.results[2024]!.single; st.rescorePicks(); expect(st.results[2024]!.single, same(again), reason: 'once only');
+  });
+
+  testWidgets('photos whose analysis fails count as scanned for the session, are retried on two later scans, then given up until they change; a scan where everything failed does not count', (t) async {
+    // demo gallery: photos "demo-ok-*" give a small painted JPEG, every other photo fails (the plugin throws)
+    final ok = Uint8List.fromList(img.encodeJpg(img.fill(img.Image(width: 64, height: 64), color: img.ColorRgb8(200, 120, 60))));
+    final mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger, ch = const MethodChannel('com.fluttercandies/photo_manager');
+    mm.setMockMethodCallHandler(ch, (c) async { if (c.method == 'getThumb' && ((c.arguments as Map)['id'] as String).startsWith('demo-ok')) return ok; throw PlatformException(code: 'demo'); }); addTearDown(() => mm.setMockMethodCallHandler(ch, null));
+    final dir = Directory.systemTemp.createTempSync(); addTearDown(() => dir.deleteSync(recursive: true)); final path = '${dir.path}/c.json';
+    // one AppState per app session, reading what the last one saved; [healthy]: one more photo that analyses (its agent row is cached, so ranking makes no call)
+    Future<AppState> session({String? healthy}) async {
+      final c = ScanCache(path); await c.load(); final st = AppState()..all = [for (int i = 0; i < 4; i++) demoShot(i, 2024)]..cache = c; st.chosenYears.add(2024);
+      if (healthy != null) { st.all.add(Shot(AssetEntity(id: healthy, typeInt: 1, width: 4000, height: 3000), DateTime(2024, 6, 6))); c.putRank(healthy, RankRec(p: shortKey(kPromptHe), score: 80, faces: 0)); }
+      return st;
+    }
+    await t.runAsync(() async { // real file I/O and Isolate.run
+      final z = await session(); expect(await z.scanAll(), isTrue); expect(z.scannedCount, z.scanTotal, reason: 'tried this session'); expect(z.cache!.fails('demo-0', 0), 0, reason: 'nothing analysed in that scan: not counted');
       for (int n = 1; n <= kFailTries; n++) {
-        final st = await session(); expect(st.scannedCount, 0, reason: 'scan $n: tried again');
-        expect(await st.scanAll(), isTrue); expect(st.scannedCount, st.scanTotal, reason: 'the coverage row goes away'); expect(st.cache!.fails('demo-0', 0), n);
+        final st = await session(healthy: 'demo-ok-$n'); expect(st.scannedCount, 0, reason: 'scan $n: tried again');
+        expect(await st.scanAll(), isTrue); expect(st.scannedCount, st.scanTotal, reason: 'the coverage row goes away'); expect(st.cache!.fails('demo-0', 0), n); expect(st.cache!.shot('demo-ok-$n', 0), isNotNull);
         await st.scanAll(); expect(st.cache!.fails('demo-0', 0), n, reason: 'not planned again in the same session');
       }
       final st = await session(); expect(st.scannedCount, st.scanTotal, reason: 'given up after $kFailTries failed scans');
@@ -534,7 +567,7 @@ void main() {
 
   testWidgets('a scan whose tail throws (a cache save fails) ends on a usable stage with an error line, and the guard is free', (t) async {
     final st = AppState()..cache = _BadSave();
-    expect(await st.scanAll(), isTrue); expect(st.stage, Stage.years); expect(st.msg, 'הסריקה נכשלה, נסו שוב');
+    expect(await st.scanAll(), isFalse, reason: 'the failure is reported'); expect(st.stage, Stage.years); expect(st.msg, 'הסריקה נכשלה, נסו שוב');
     st..cache = null..msg = ''; expect(await st.scanAll(), isTrue); expect(st.stage, Stage.results, reason: 'the guard is free again');
     final r = AppState()..cache = _BadSave(); r.results.addAll(demo(Stage.results).results); await r.scanAll();
     expect(r.stage, Stage.results, reason: 'picks on screen: back on them'); expect(r.msg, 'הסריקה נכשלה, נסו שוב');
@@ -954,6 +987,9 @@ class _SlowToggle extends AppState {
   @override Future<void> setUsePeople(bool v) async { calls.add('setUsePeople'); people.on = v; await gate.future; }
   @override Future<void> rank() async => calls.add('rank');
 }
+
+/// The real automatic run; uploads recorded, never run.
+class _AutoUpload extends AppState { final List<String> calls = []; @override Future<void> uploadPicks() async => calls.add('uploadPicks'); }
 
 /// A scan cache whose save fails (demo: as a full disk would).
 class _BadSave extends ScanCache { _BadSave() : super(''); @override Future<void> save() async => throw const FileSystemException('demo: disk full'); }

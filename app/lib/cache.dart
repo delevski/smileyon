@@ -85,6 +85,8 @@ class ScanCache {
   final String path;
   int since = 0; // seconds: when the last scan finished ("t" in the file). Written and kept, but no longer decides what is new (that is yearSince in main.dart).
   LastRun? last;
+  /// Size of the last prune drop the safety net blocked ("pb" in the file; 0 = none). [pruneBlockedAtLoad] is the value read at load, i.e. from an earlier app start (see [pruneCheck]).
+  int pruneBlocked = 0, pruneBlockedAtLoad = 0;
   final Map<String, ShotRec> _shots = {};
   final Map<String, RankRec> _ranks = {};
   final Map<String, (int, int)> _fails = {}; // id -> (modified seconds, failed scans): photos whose analysis failed ("fails" in the file, [m, n])
@@ -93,7 +95,7 @@ class ScanCache {
   /// Ids of the photos with an analysis record (for the prune guard, see [pruneTooMuch]).
   Iterable<String> get shotIds => _shots.keys;
 
-  void _reset() { _shots.clear(); _ranks.clear(); _fails.clear(); since = 0; last = null; }
+  void _reset() { _shots.clear(); _ranks.clear(); _fails.clear(); since = 0; last = null; pruneBlocked = 0; pruneBlockedAtLoad = 0; }
 
   Future<void> load() async {
     _reset();
@@ -109,7 +111,7 @@ class ScanCache {
       }
       for (final e in ((j['ranks'] as Map?) ?? const {}).entries) { ranks[e.key as String] = RankRec.fromJson(e.value as Map); }
       final lr = j['last'] is Map ? LastRun.fromJson(j['last'] as Map) : null;
-      since = (j['t'] as num?)?.toInt() ?? 0;
+      since = (j['t'] as num?)?.toInt() ?? 0; pruneBlocked = pruneBlockedAtLoad = (j['pb'] as num?)?.toInt() ?? 0;
       _shots.addAll(shots); _ranks.addAll(ranks); _fails.addAll(fails); last = lr;
     } catch (_) { _reset(); }
   }
@@ -121,7 +123,7 @@ class ScanCache {
 
   Future<void> _write() async {
     try {
-      final data = jsonEncode({'v': 1, 'an': kAnalysisVersion, 't': since, 'shots': {for (final e in _shots.entries) e.key: e.value.toJson()}, 'ranks': {for (final e in _ranks.entries) e.key: e.value.toJson()}, 'fails': {for (final e in _fails.entries) e.key: [e.value.$1, e.value.$2]}, 'last': last?.toJson()});
+      final data = jsonEncode({'v': 1, 'an': kAnalysisVersion, 't': since, 'shots': {for (final e in _shots.entries) e.key: e.value.toJson()}, 'ranks': {for (final e in _ranks.entries) e.key: e.value.toJson()}, 'fails': {for (final e in _fails.entries) e.key: [e.value.$1, e.value.$2]}, if (pruneBlocked > 0) 'pb': pruneBlocked, 'last': last?.toJson()});
       final tmp = File('$path.tmp');
       await tmp.writeAsString(data, flush: true);
       await tmp.rename(path);
@@ -161,13 +163,19 @@ class ScanCache {
 /// Failed scans after which a photo whose analysis keeps failing is given up: the scan where it first failed plus 2 later scans.
 const int kFailTries = 3;
 
-/// Prune guard: true when pruning [cached] ids against [live] would drop more than half of them and more than 50. Such a pass is skipped:
-/// a listing that suddenly lacks most known photos (limited gallery access reported as full, a broken listing) must not wipe the cache.
-bool pruneTooMuch(Iterable<String> cached, Set<String> live) {
+/// Prune guard over [cached] ids against [live]: [gone] = how many would be dropped; not [ok] when that is more than half of them and more than 50
+/// (a listing that suddenly lacks most known photos, such as limited access reported as full or a broken listing, must not wipe the stores),
+/// unless an earlier app start already saw a blocked drop of [blockedBefore] (> 0) and this one is the same size or larger: then the photos are really gone.
+({bool ok, int gone}) pruneCheck(Iterable<String> cached, Set<String> live, {int blockedBefore = 0}) {
   var n = 0, d = 0;
   for (final k in cached) { n++; if (!live.contains(k)) d++; }
-  return d > 50 && d * 2 > n;
+  return (ok: !(d > 50 && d * 2 > n) || (blockedBefore > 0 && d >= blockedBefore), gone: d);
 }
+bool pruneTooMuch(Iterable<String> cached, Set<String> live) => !pruneCheck(cached, live).ok;
+
+/// Failure records of a scan are kept only when at least one photo of that scan was analysed: a scan where everything failed points at the
+/// analyser (thumbnail service down, memory pressure), not at the photos, so it must not count towards giving them up.
+bool keepFailures(int analysedOk) => analysedOk > 0;
 
 typedef PhotoRef = ({String id, int created}); // created = seconds the photo entered the gallery
 

@@ -168,7 +168,7 @@ class AppState extends ChangeNotifier {
     try {
       m = await FaceModel.load(); if (!m.ok || _peopleLate) return;
       final fs = FaceStore('${(await getApplicationDocumentsDirectory()).path}/faces.json'); await fs.load(kFaceModelId); if (_peopleLate) return;
-      Analyzer.model = m; m = null; faceStore = fs; peopleReady = true; _prune(); notifyListeners(); // the gallery may have been listed (and the cache pruned) before the faces were there
+      Analyzer.model = m; m = null; faceStore = fs; peopleReady = true; _prune(); rescorePicks(); notifyListeners(); // the gallery may have been listed (and the cache pruned) before the faces were there; restored picks of a filtered run get their people scores
     } catch (_) {} finally { m?.close(); _peopleDone = true; notifyListeners(); }
   }
   /// The people load has ended (either way), was given up on, or never started: only then may the years screen say that people recognition is unavailable.
@@ -250,12 +250,23 @@ class AppState extends ChangeNotifier {
   Future<bool> restore() async {
     final c = cache, l = c?.last?.filter({for (final s in all) s.a.id}); if (c == null || l == null) return false;
     final byId = {for (final s in all) s.a.id: s};
-    final r = await restorePicks(l, byId, c, shortKey(kPromptHe), (s) => _rankThumb(s.a), now: nowSec(), people: l.filtered && usePeople ? people : null); if (r.isEmpty) return false; // scored as the run that made them
+    // scored as the run that made them: with the chosen people's faces when it was filtered and the filter is on. When the people have not loaded yet, they are scored without them and [rescorePicks] redoes it once the load ends.
+    final r = await restorePicks(l, byId, c, shortKey(kPromptHe), (s) => _rankThumb(s.a), now: nowSec(), people: l.filtered && usePeople ? people : null); if (r.isEmpty) return false;
+    _rescore = l.filtered && !peopleReady;
     // every year of the last run that the gallery still has, also those that got no picks (agent out of quota), so "עדכנו" retries them
     chosenYears..clear()..addAll(l.years.where(yearCounts.containsKey))..addAll(r.keys); results..clear()..addAll(r); fYear = null; msg = ''; picksFiltered = l.filtered; // as stored with the run that made the picks (the people row also needs the filter on now)
     if (token != null) { for (final p in r.values.expand((e) => e)) { final o = p.obj; if (o != null) { cart.add(o); imgs[o] = p.thumb; } } }
     _recount(); _markDups(); newCount = _countNew(); stage = Stage.results; prog = 1; notifyListeners();
     return true;
+  }
+
+  bool _rescore = false; // restored picks of a filtered run were scored before the people loaded
+  /// Restored picks of a filtered run, scored before the people loaded: their scores again from the cached agent rows and the chosen faces ([faceSE]); order, uploads and thumbnails stay.
+  /// Once, after the people load ends; nothing when the filter is off, a scan or ranking runs or ran since (it clears the flag), or there are no picks. No ranking and no network.
+  @visibleForTesting void rescorePicks() {
+    if (!_rescore) return; _rescore = false; final c = cache; if (c == null || _job.on || !usePeople || results.isEmpty) return;
+    final pk = shortKey(kPromptHe);
+    for (final y in results.keys.toList()) { results[y] = [for (final p in results[y]!) if (c.rank(p.s.a.id, pk) case final r?) (_pickOf(p.s, r, p.r.i, p.thumb, people)..obj = p.obj..at = p.at) else p]; }
   }
 
   /// Deletes the scan cache and the faces (after the user confirms) and starts over from the years screen; the next scan analyses from scratch.
@@ -291,11 +302,15 @@ class AppState extends ChangeNotifier {
     for (final s in all) { final r = c.shot(s.a.id, s.a.modifiedDateSecond ?? 0); if (r != null) { s.apply(r); _done.add(s.a.id); } }
   }
   /// Drops cached records and faces of photos no longer in the gallery. Only with full gallery access and a non-empty listing: an empty or limited listing does not mean the photos are gone.
-  /// Safety net: when this pass would drop more than half of the cached records or of the photos with faces, and more than 50 ([pruneTooMuch]), nothing is pruned in either store.
+  /// Safety net, one decision for both stores over the union of their photo ids ([pruneCheck]): a drop of more than half of them and more than 50 is blocked and its size kept in the
+  /// scan cache; a later app start that sees a drop of the same size or larger again (full access, so the photos are really gone) prunes. After a prune that dropped something both files are saved.
   void _prune() {
-    if (!_full || all.isEmpty) return; final ids = {for (final s in all) s.a.id}, c = cache;
-    if ((c != null && pruneTooMuch(c.shotIds, ids)) || (peopleReady && pruneTooMuch(people.photoIds, ids))) return;
-    c?.prune(ids); if (peopleReady) people.prune(ids);
+    if (!_full || all.isEmpty) return; final ids = {for (final s in all) s.a.id}, c = cache, fs = peopleReady ? faceStore : null;
+    final r = pruneCheck({...?c?.shotIds, if (fs != null) ...fs.people.photoIds}, ids, blockedBefore: c?.pruneBlockedAtLoad ?? 0);
+    if (!r.ok) { if (c != null && c.pruneBlocked != r.gone) { c.pruneBlocked = r.gone; unawaited(c.save()); } return; }
+    final was = c?.pruneBlocked ?? 0; if (c != null) { c.pruneBlocked = 0; c.pruneBlockedAtLoad = 0; }
+    c?.prune(ids); fs?.people.prune(ids);
+    if (r.gone > 0 || was > 0) { if (c != null) unawaited(c.save()); if (fs != null) unawaited(fs.save(kFaceModelId)); }
   }
   /// After a successful analysis: no NaN/Infinity into the record, then mark it analysed and store it. Measured faces (an empty list too) go to the people.
   void _store(Shot s) {
@@ -306,8 +321,6 @@ class AppState extends ChangeNotifier {
   }
   final Set<String> _tried = {}; // analysed this session: a photo whose faces could not be measured is not planned again until the next session
   final Set<String> _failed = {}; // analysis failed this session (false or a throw): not planned again until the next session
-  /// A failed analysis: tried for this session, and one more failed scan in the cache (see [ScanCache.gaveUp]).
-  void _fail(Shot s) { _failed.add(s.a.id); cache?.putFail(s.a.id, s.a.modifiedDateSecond ?? 0); }
   /// Scanned for planning, see [isScanned].
   bool _scanned(Shot s) => isScanned(s.a.id, done: _done, faces: peopleReady && (Analyzer.model?.ok ?? false), hasFaces: people.has, tried: _tried,
       failed: _failed.contains(s.a.id) || (cache?.gaveUp(s.a.id, s.a.modifiedDateSecond ?? 0) ?? false));
@@ -346,14 +359,15 @@ class AppState extends ChangeNotifier {
 
   /// Analyses the planned photos of the chosen years (300 a year with the people filter), groups their faces, then ranks.
   /// With the filter on and nobody chosen yet: the people screen opens (ranking waits for [confirmPeople]), or, when no person is shown, ranking runs unfiltered with a note.
-  /// Refused while another scan or ranking runs: then false.
-  Future<bool> scanAll() => _job.run(_scanAll);
+  /// False when refused (another scan or ranking runs) or when the scan failed before ranking (see [_scanAll]).
+  Future<bool> scanAll() async { var ok = false; final ran = await _job.run(() async { ok = await _scanAll(); }); return ran && ok; }
   /// A throw before ranking (a cache save, planning) ends on the picks if there are any, otherwise on the years, with an error line; never on the scan screen, which has no way out.
-  Future<void> _scanAll() async {
-    stage = Stage.scanning; fYear = null; prog = 0; notifyListeners();
+  /// False only for that failure.
+  Future<bool> _scanAll() async {
+    stage = Stage.scanning; fYear = null; prog = 0; _rescore = false; notifyListeners();
     try {
       _recount(); await _peopleUp();
-      final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = _plan();
+      final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = _plan(), failed = <Shot>[]; var good = 0;
       for (final y in chosenYears) {
         final ys = {for (final s in all) if (s.year == y) s.a.id: s}, refs = _refs(y);
         for (final id in planScan(year: refs, analyzed: plan, since: yearSince(refs, plan), perYear: per)) { todo.add(ys[id]!); }
@@ -361,21 +375,23 @@ class AppState extends ChangeNotifier {
       for (int i = 0; i < todo.length; i++) {
         msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
         // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [_fail], [isScanned])
-        try { if (await Analyzer.analyze(todo[i])) { final had = _done.contains(todo[i].a.id); _store(todo[i]); if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } else { _fail(todo[i]); } } catch (_) { _fail(todo[i]); }
+        try { if (await Analyzer.analyze(todo[i])) { good++; final had = _done.contains(todo[i].a.id); _store(todo[i]); if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } else { _failed.add(todo[i].a.id); failed.add(todo[i]); } } catch (_) { _failed.add(todo[i].a.id); failed.add(todo[i]); }
         if (c != null && (i + 1) % 50 == 0) await c.save();
         if (fs != null && peopleReady && (i + 1) % 200 == 0) unawaited(fs.save(kFaceModelId)); // faces of a long scan survive a killed process; not awaited (saves run in order), so the loop does not wait for the file
       }
+      if (c != null && keepFailures(good)) { for (final s in failed) { c.putFail(s.a.id, s.a.modifiedDateSecond ?? 0); } } // counted towards giving up only when this scan analysed something
       if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
       if (fs != null && peopleReady) { msg = 'מקבץ את האנשים שזוהו...'; notifyListeners(); try { fs.people = await peopleOff(fs.people, 0); } catch (_) {} await fs.save(kFaceModelId); }
       newCount = _countNew();
       _markDups(); msg = '';
       if (_filtering && people.chosenIds().isEmpty) {
-        if (people.shown().isNotEmpty) { peopleFrom = null; stage = Stage.faces; notifyListeners(); return; }
+        if (people.shown().isNotEmpty) { peopleFrom = null; stage = Stage.faces; notifyListeners(); return true; }
         _note = 'לא נמצאו אנשים שמופיעים בכמה תמונות. הבחירה תיעשה מכל התמונות.';
       }
-    } catch (_) { msg = 'הסריקה נכשלה, נסו שוב'; stage = results.isNotEmpty ? Stage.results : Stage.years; prog = 0; notifyListeners(); return; }
+    } catch (_) { msg = 'הסריקה נכשלה, נסו שוב'; stage = results.isNotEmpty ? Stage.results : Stage.years; prog = 0; notifyListeners(); return false; }
     stage = Stage.ranking; notifyListeners();
     await _rank();
+    return true;
   }
 
   /// One tap: whole gallery, every year, no person filter. Samples up to 300 photos per year, ranks, uploads the picks and drops them into the book.
@@ -388,7 +404,7 @@ class AppState extends ChangeNotifier {
     if (busy || _job.on) return; // something started meanwhile: its settings are not touched
     autoMode = true; perYear = 300; chosenYears..clear()..addAll(yearCounts.keys);
     try {
-      if (!await scanAll()) return; // refused: nothing of this run to upload
+      if (!await scanAll()) return; // refused or failed: nothing of this run to upload, the book is left alone
       if (results.values.any((l) => l.isNotEmpty)) {
         if (token != null) { await uploadPicks(); if (cart.isNotEmpty) { book.pageLayouts = []; tab = 2; } }
         else { upMsg = 'הבחירה הושלמה. להעלאה ולספר צריך להתחבר עם Google.'; }
@@ -402,12 +418,12 @@ class AppState extends ChangeNotifier {
   void openPeople() { if (stage != Stage.faces) peopleFrom = stage; stage = Stage.faces; notifyListeners(); }
   /// Back from the people screen to where it was opened from, changing nothing. Not as a step of a scan (no [peopleFrom]), nor while something runs.
   void closePeople() { final f = peopleFrom; if (stage != Stage.faces || f == null || busy || _job.on) return; stage = f; peopleFrom = null; notifyListeners(); }
-  /// System back on the people screen: like "חזרה" when it was opened from the years or the picks; as a step of a scan, to the years screen with no ranking and no change to the choices
+  /// System back on the people screen: like "חזרה" when it was opened from the years or the picks; as a step of a scan, to the picks still on screen (a scan started from the results) or else the years screen, with no ranking and no change to the choices
   /// (the analysed photos stay; a later scan or "המשך" goes on from there). Nothing while busy or while a run holds the guard.
   void backFromPeople() {
     if (stage != Stage.faces || busy || _job.on) return;
     if (peopleFrom != null) { closePeople(); return; }
-    stage = Stage.years; notifyListeners();
+    stage = results.isNotEmpty ? Stage.results : Stage.years; notifyListeners(); // a scan started from the picks goes back to them
   }
   /// "המשיכו בלי סינון": the filter turns off (the chosen set is kept). As a step of a scan, or from picks that were filtered, the picks are ranked without it; otherwise back to where the screen was opened from.
   /// The branch is decided before anything is awaited: going back leaves the people screen at once; ranking holds busy while the toggle is saved
@@ -502,7 +518,7 @@ class AppState extends ChangeNotifier {
   Future<void> _rank() async {
     // obj (and upload time) of picks already uploaded and still live (this session or a restored/earlier run), so a rerun never uploads a photo twice; an expired obj is uploaded again
     final now = nowSec(), up = <String, LastPick>{for (final l in cache?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) if (liveObj(l.obj, l.at, now) != null) l.id: l, for (final p in results.values.expand((e) => e)) if (liveObj(p.obj, p.at, now) != null) p.s.a.id: LastPick(p.s.a.id, p.obj, p.at)};
-    stage = Stage.ranking; results.clear(); fYear = null; notifyListeners(); int done = 0; var err = ''; final note = _note; _note = '';
+    stage = Stage.ranking; results.clear(); fYear = null; _rescore = false; notifyListeners(); int done = 0; var err = ''; final note = _note; _note = '';
     final c = cache ?? ScanCache(''), pk = shortKey(kPromptHe), pp = _filtering ? people : null; // null cache: an in-memory one for this run, never saved
     picksFiltered = pp != null && pp.chosenIds().isNotEmpty;
     final years = chosenYears.toList()..sort((a, b) => b.compareTo(a));

@@ -126,6 +126,20 @@ void main() {
     expect(pruneTooMuch(ids(50), {}), isFalse, reason: '50 is not more than 50'); expect(pruneTooMuch(ids(51), {}), isTrue);
     expect(pruneTooMuch(const [], {}), isFalse); expect(pruneTooMuch(ids(1000), ids(900)), isFalse);
   });
+  test('pruneCheck: a blocked drop is allowed when a later start sees one of the same size or larger', () {
+    Set<String> ids(int n) => {for (var i = 0; i < n; i++) 'p$i'};
+    expect(pruneCheck(ids(200), ids(80)), (ok: false, gone: 120));
+    expect(pruneCheck(ids(200), ids(80), blockedBefore: 120).ok, isTrue); expect(pruneCheck(ids(200), ids(70), blockedBefore: 120).ok, isTrue, reason: 'larger');
+    expect(pruneCheck(ids(200), ids(81), blockedBefore: 120).ok, isFalse, reason: 'smaller: not the same loss');
+    expect(pruneCheck(ids(200), ids(150)), (ok: true, gone: 50)); expect(pruneCheck(ids(200), ids(80), blockedBefore: 0).ok, isFalse);
+  });
+  test('the blocked prune size is saved, read back as the value of an earlier start, and cleared by clear', () async {
+    final c = filled(); expect(c.pruneBlocked, 0); c.pruneBlocked = 120; expect(c.pruneBlockedAtLoad, 0, reason: 'this start does not count'); await c.save();
+    final d = ScanCache(path); await d.load(); expect(d.pruneBlocked, 120); expect(d.pruneBlockedAtLoad, 120);
+    await d.clear(); expect(d.pruneBlocked, 0); expect(d.pruneBlockedAtLoad, 0);
+    await filled().save(); expect(jsonDecode(File(path).readAsStringSync()) as Map, isNot(contains('pb')));
+  });
+  test('keepFailures: only a scan that analysed at least one photo counts its failures', () { expect(keepFailures(0), isFalse); expect(keepFailures(1), isTrue); });
   test('shortKey', () { expect(shortKey('abc'), shortKey('abc')); expect(shortKey('abc'), isNot(shortKey('abd'))); expect(shortKey('abc'), '1a47e90b'); });
 
   List<PhotoRef> photos() => [for (var i = 1000; i >= 1; i--) (id: 'p$i', created: i)];
