@@ -19,7 +19,7 @@ These come from the owner's handoff notes (December 2026), not from the code. Th
 
 - **No spend.** Free tier only, Google stack only (GCP, Gemini through the AI Studio free quota). Never enter or handle a payment card, never click "Upgrade", never move the GCP project to a paid plan. If any spend appears in billing, stop and tell the owner immediately. Store fees (Play Console, Apple developer) are the owner's decision.
 - **Cost guards stay in the server**: 40 Gemini calls/day, 6/min. Do not raise or remove them.
-- **The GitHub repo stays private.**
+- **The GitHub repo (`delevski/smileyon`) is public** (owner decision, 10 December 2026; before that the rule was that it stays private). Everything pushed is visible to anyone, so check every push for secrets, real user data and anything not meant for the public before pushing. Do not change the repo's visibility without the owner asking.
 - **Pushing needs fresh approval every time.** An earlier approval does not carry over to the next push.
 - **Secrets never appear** in code, the repo, chat or screenshots (Gemini key, OAuth client secret, keystore, tokens). Do not run commands that print them and do not read them off screenshots. They are read server-side only.
 - **Never sign in to the owner's personal Google account.** It is used only by the owner as an end-user test login. A separate operator account owns the GCP project.
