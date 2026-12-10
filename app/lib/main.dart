@@ -230,7 +230,7 @@ class AppState extends ChangeNotifier {
   Future<void> skipLogin() async { stage = Stage.years; await loadYears(); notifyListeners(); }
   /// Drops the account and what came from the server; the stage, the picks and the on-device cache stay. Uploaded objects belong to the account, so every pick forgets its obj (also in the saved last run).
   Future<void> logout() async {
-    await (await SharedPreferences.getInstance()).remove('token'); token = null; album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = '';
+    await (await SharedPreferences.getInstance()).remove('token'); token = null; album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
     for (final p in results.values.expand((e) => e)) { p.obj = null; p.at = null; }
     final c = cache; for (final l in c?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) { l.obj = null; l.at = null; }
     notifyListeners(); await c?.save();
@@ -373,7 +373,12 @@ class AppState extends ChangeNotifier {
     catch (e) { pdfMsg = 'הייצוא נכשל. נסו שוב עם פחות תמונות.'; }
     pdfBusy = false; notifyListeners();
   }
-  String captionFor(String o) { for (final l in results.values) { for (final p in l) { if (p.obj == o) return p.r.caption; } } return ''; }
+  /// The agent's caption of the pick uploaded as [o]; empty when no pick on screen has that object.
+  String agentCaption(String o) { for (final l in results.values) { for (final p in l) { if (p.obj == o) return p.r.caption; } } return ''; }
+  /// The caption printed for [o]: the customer's text when they wrote one (also an empty one), otherwise the agent's.
+  String captionFor(String o) => book.caps[o] ?? agentCaption(o);
+  /// Stores the customer's caption for [o]; null goes back to the agent's caption.
+  Future<void> setCaption(String o, String? text) async { if (text == null) { book.caps.remove(o); } else { book.caps[o] = text.trim(); } notifyListeners(); await book.save(); }
 
   /// Entry point of "start analysis". Re-lists the gallery first (photos taken since it was listed), then scans the chosen years.
   Future<void> scan() async {

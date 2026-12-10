@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -30,18 +31,21 @@ const List<CoverColors> kCoverColors = [
 class BookCfg {
   String title = 'הספר שלי'; String subtitle = ''; String spine = '';
   int color = 5; int fmt = 0; bool spineOn = true; int style = 1; List<String> pageLayouts = [];
+  /// Captions the customer wrote, by uploaded object name. They win over the agent's caption; an empty text means no caption. Kept on the device only.
+  Map<String, String> caps = {};
   CoverColors get cc => kCoverColors[color.clamp(0, kCoverColors.length - 1)];
   String get spineText => spine.isNotEmpty ? spine : title;
   double get aspect => fmt == 0 ? 210 / 297 : 1.0;
   Future<void> save() async {
     final sp = await SharedPreferences.getInstance();
     await sp.setString('b_title', title); await sp.setString('b_sub', subtitle); await sp.setString('b_spine', spine);
-    await sp.setInt('b_color', color); await sp.setInt('b_fmt', fmt); await sp.setBool('b_spineOn', spineOn); await sp.setInt('b_style', style); await sp.setStringList('b_layouts', pageLayouts);
+    await sp.setInt('b_color', color); await sp.setInt('b_fmt', fmt); await sp.setBool('b_spineOn', spineOn); await sp.setInt('b_style', style); await sp.setStringList('b_layouts', pageLayouts); await sp.setString('b_caps', jsonEncode(caps));
   }
   Future<void> load() async {
     final sp = await SharedPreferences.getInstance();
     title = sp.getString('b_title') ?? title; subtitle = sp.getString('b_sub') ?? subtitle; spine = sp.getString('b_spine') ?? spine;
     color = sp.getInt('b_color') ?? color; fmt = sp.getInt('b_fmt') ?? fmt; spineOn = sp.getBool('b_spineOn') ?? spineOn; style = sp.getInt('b_style') ?? style; pageLayouts = sp.getStringList('b_layouts') ?? pageLayouts;
+    try { final j = jsonDecode(sp.getString('b_caps') ?? '{}'); caps = {if (j is Map) for (final e in j.entries) if (e.key is String && e.value is String) e.key as String: e.value as String}; } catch (_) { caps = {}; }
   }
 }
 
