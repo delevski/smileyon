@@ -14,7 +14,8 @@
 // Inside the graph: ImageNet mean/std normalisation (mean 0.485/0.456/0.406, std 0.229/0.224/0.225),
 // and a horizontal-flip test-time augmentation (embedding = f(img) + f(flip(img))). So the caller
 // only scales bytes to [0, 1]; no mean/std here. The export takes two faces per call (it was
-// built for verification pairs); embed() puts the same crop in both slots and reads row 0.
+// built for verification pairs); embedAll() fills both slots with two crops (an odd last crop
+// with itself), embed() puts the same crop in both slots and reads row 0.
 // Expected crop: aligned by 5 landmarks (eyes, nose, mouth corners) as in the export's app.py
 // (warp_and_crop_face, inner_padding_factor 0.25, default_square), RGB order.
 import 'dart:async';
@@ -68,32 +69,59 @@ class FaceModel {
   /// Returns a unit-length vector of kFaceDim, or null on any failure. Runs off the UI isolate.
   Future<Float32List?> embed(Uint8List rgb112) {
     if (!ok || rgb112.length != kFaceIn * kFaceIn * 3) return Future.value(null);
-    final r = _tail.then((_) => _run(rgb112));
+    return _queue(rgb112, rgb112).then((r) => r.$1);
+  }
+
+  /// Like [embed] for several crops, two per model run (an odd last crop runs with itself), so n crops
+  /// cost about n/2 runs. One result per crop, in order; null where that crop failed. Never throws.
+  Future<List<Float32List?>> embedAll(List<Uint8List> crops) async {
+    final out = List<Float32List?>.filled(crops.length, null);
+    final good = [for (int i = 0; i < crops.length; i++) if (crops[i].length == kFaceIn * kFaceIn * 3) i];
+    for (int k = 0; k < good.length && ok; k += 2) {
+      final a = good[k], b = k + 1 < good.length ? good[k + 1] : a;
+      final r = await _queue(crops[a], crops[b]);
+      out[a] = r.$1; if (b != a) out[b] = r.$2;
+    }
+    return out;
+  }
+
+  Future<(Float32List?, Float32List?)> _queue(Uint8List a, Uint8List b) {
+    final r = _tail.then((_) => _run(a, b));
     _tail = r.then((_) {}, onError: (_) {});
     return r;
   }
 
-  Future<Float32List?> _run(Uint8List rgb) async {
-    if (!ok) return null;
+  static Float32List _planes(Uint8List rgb) {
+    const plane = kFaceIn * kFaceIn;
+    final x = Float32List(3 * plane);
+    for (int p = 0, i = 0; p < plane; p++, i += 3) {
+      x[p] = rgb[i] / 255.0; x[plane + p] = rgb[i + 1] / 255.0; x[2 * plane + p] = rgb[i + 2] / 255.0;
+    }
+    return x;
+  }
+
+  static Float32List? _unit(Float32List out, int row) {
+    final v = Float32List.sublistView(out, row * kFaceDim, (row + 1) * kFaceDim);
+    double s = 0;
+    for (final e in v) { s += e * e; }
+    final n = math.sqrt(s);
+    if (!n.isFinite || n < 1e-6) return null;
+    return Float32List.fromList([for (final e in v) e / n]);
+  }
+
+  /// One model run: crop [a] in slot img1, crop [b] in slot img2. Both results null on any failure.
+  Future<(Float32List?, Float32List?)> _run(Uint8List a, Uint8List b) async {
+    if (!ok) return (null, null);
     try {
-      const plane = kFaceIn * kFaceIn;
-      final x = Float32List(3 * plane);
-      for (int p = 0, i = 0; p < plane; p++, i += 3) {
-        x[p] = rgb[i] / 255.0; x[plane + p] = rgb[i + 1] / 255.0; x[2 * plane + p] = rgb[i + 2] / 255.0;
-      }
+      final xa = _planes(a), xb = identical(a, b) ? xa : _planes(b);
       final out = Float32List(2 * kFaceDim);
-      await _iso!.runForMultipleInputs([x, x], {0: out}).timeout(_kRunTimeout);
-      final v = Float32List.sublistView(out, 0, kFaceDim);
-      double s = 0;
-      for (final e in v) { s += e * e; }
-      final n = math.sqrt(s);
-      if (!n.isFinite || n < 1e-6) return null;
-      return Float32List.fromList([for (final e in v) e / n]);
+      await _iso!.runForMultipleInputs([xa, xb], {0: out}).timeout(_kRunTimeout);
+      return (_unit(out, 0), _unit(out, 1));
     } on TimeoutException {
       _hung = true; // the native run may still be going: never free the interpreter under it
-      return null;
+      return (null, null);
     } catch (_) {
-      return null;
+      return (null, null);
     }
   }
 

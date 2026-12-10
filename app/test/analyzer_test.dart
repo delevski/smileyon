@@ -1,10 +1,13 @@
-// Pure parts of the analyzer (no plugins): pixel statistics, face crop bytes, RankRow parsing, Shot <-> cache record. Images are generated in code (demo).
+// Pure parts of the analyzer (no plugins): pixel statistics, face crop bytes, face eligibility and landmark slots, RankRow parsing, Shot <-> cache record. Images are generated in code (demo).
 import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:smileyon_app/analyzer.dart';
 import 'package:smileyon_app/api.dart';
+import 'package:smileyon_app/cache.dart';
+import 'package:smileyon_app/face_align.dart';
+import 'package:smileyon_app/people.dart';
 import 'package:smileyon_app/score.dart';
 import 'demo.dart';
 
@@ -16,7 +19,70 @@ Uint8List checker(int w, int h, int sq) {
   return Uint8List.fromList(img.encodeJpg(im, quality: 95));
 }
 
+/// Demo face box of width [w] at left [l]; eyes present unless [eyes] is false.
+RawFace face(double w, {double l = 0, double? yaw = 0, bool eyes = true, bool oneEye = false}) {
+  final Pt e1 = (x: l + w * 0.3, y: w * 0.4), e2 = (x: l + w * 0.7, y: w * 0.4);
+  return (l: l, t: 0, r: l + w, b: w, yaw: yaw, eyeL: eyes ? e1 : null, eyeR: eyes && !oneEye ? e2 : null, nose: null, mouthL: null, mouthR: null, smile: null, eyes: null);
+}
+
 void main() {
+  test('kAnalysisVersion is 3', () { expect(kAnalysisVersion, 3); });
+
+  test('eligibleFaces: width 56 kept, 55 dropped', () {
+    expect(eligibleFaces([face(55)]), isEmpty);
+    expect(eligibleFaces([face(56)]).length, 1);
+  });
+
+  test('eligibleFaces: |yaw| up to 35 kept, 36 dropped, null yaw kept', () {
+    expect(eligibleFaces([face(80, yaw: 36)]), isEmpty);
+    expect(eligibleFaces([face(80, yaw: -36)]), isEmpty);
+    expect(eligibleFaces([face(80, yaw: 35)]).length, 1);
+    expect(eligibleFaces([face(80, yaw: -35)]).length, 1);
+    expect(eligibleFaces([face(80, yaw: null)]).length, 1);
+  });
+
+  test('eligibleFaces: a face missing an eye is dropped', () {
+    expect(eligibleFaces([face(80, oneEye: true)]), isEmpty);
+    expect(eligibleFaces([face(80, eyes: false)]), isEmpty);
+  });
+
+  test('eligibleFaces: of 8 eligible faces the 6 widest, widest first', () {
+    final ws = <double>[60, 90, 70, 120, 57, 100, 80, 110];
+    final out = eligibleFaces([for (int i = 0; i < ws.length; i++) face(ws[i], l: i * 130.0)]);
+    expect([for (final f in out) f.r - f.l], [120, 110, 100, 90, 80, 70]);
+    expect(eligibleFaces([for (final w in ws) face(w)], max: 2).length, 2);
+  });
+
+  test('faceSlots: left and right by x, whatever the names say; non-finite points dropped', () {
+    final s = faceSlots(eyeA: (x: 70, y: 40), eyeB: (x: 30, y: 41), nose: (x: 50, y: 60), mouthA: (x: 65, y: 81), mouthB: (x: 35, y: 80));
+    expect(s, [(x: 30.0, y: 41.0), (x: 70.0, y: 40.0), (x: 50.0, y: 60.0), (x: 35.0, y: 80.0), (x: 65.0, y: 81.0)]);
+    final t = faceSlots(eyeA: (x: 70, y: 40), eyeB: (x: 30, y: 40), nose: (x: 50, y: double.infinity), mouthA: null, mouthB: (x: 35, y: 81));
+    expect(t, [(x: 30.0, y: 40.0), (x: 70.0, y: 40.0), null, (x: 35.0, y: 81.0), null]); // a lone mouth corner goes by x against the eyes' middle
+    final u = faceSlots(eyeA: (x: 30, y: 40), eyeB: (x: double.nan, y: 40), nose: null, mouthA: (x: 66, y: 80), mouthB: null);
+    expect(u, [(x: 30.0, y: 40.0), null, null, null, null]); // one eye: not eligible anyway, a lone mouth corner has no side
+  });
+
+  test('alignFaces: one crop per landmark set; a bad set (NaN, coincident eyes) gives null for that face only', () {
+    final b = checker(320, 240, 8);
+    const List<Pt?> good = [(x: 140.0, y: 100.0), (x: 180.0, y: 100.0), (x: 160.0, y: 120.0), (x: 145.0, y: 140.0), (x: 175.0, y: 140.0)];
+    const List<Pt?> nan = [(x: double.nan, y: 100.0), (x: 180.0, y: 100.0), null, null, null];
+    const List<Pt?> same = [(x: 150.0, y: 100.0), (x: 150.0, y: 100.0), null, null, null];
+    final out = alignFaces(b, [good, nan, same, good]);
+    expect(out.length, 4);
+    expect(out[0]!.length, 112 * 112 * 3); expect(out[1], isNull); expect(out[2], isNull); expect(out[3], out[0]);
+    expect(alignFaces(Uint8List.fromList([1, 2, 3]), [good]), [null]);
+  });
+
+  test('demo shots (fictional) carry face records that cluster into five people with different photo counts', () {
+    final shots = [for (int n = 0; n < 12; n++) demoShot(n, 2024)], p = People();
+    for (final x in shots) { expect(x.faceRecs!.length, x.faces); p.add(x.a.id, x.faceRecs!); }
+    p.finish();
+    final ids = {for (final x in shots) ...p.peopleIn(x.a.id)};
+    expect(ids.length, 5);
+    final counts = {for (final id in ids) p.photosOf(id).length};
+    expect(counts.length, greaterThan(2));
+  });
+
   test('pixelStats of a flat grey image: no sharpness, real size', () {
     final p = pixelStats(grey(320, 240))!;
     expect(p.sharp, 0); expect(p.w, 320); expect(p.h, 240);

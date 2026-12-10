@@ -2,7 +2,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-const int kAnalysisVersion = 2;
+const int kAnalysisVersion = 3;
 
 /// FNV-1a 32-bit over the UTF-8 bytes, 8 hex chars. Stable across runs (unlike String.hashCode).
 String shortKey(String s) {

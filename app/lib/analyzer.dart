@@ -8,12 +8,16 @@ import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'cache.dart';
+import 'face_align.dart';
+import 'face_model.dart';
+import 'people.dart';
 import 'score.dart';
 
 class Shot {
   final AssetEntity a; final int year; final DateTime date;
   int sharp = 0, expo = 0, faces = 0; int hash = 0; double? smile, eyes; double tech = 0, faceArea = 0; List<double>? fb; // smile/eyes null = not measured; fb = largest face [l,t,r,b] 0..1
   bool dup = false; Uint8List? faceCrop; Uint8List? thumb;
+  List<FaceRec>? faceRecs; // eligible faces, largest first, with embeddings. null = not measured (no model, or detection failed); empty = measured, none eligible
   Shot(this.a, this.date) : year = date.year;
   bool get big => a.width * a.height > 3000000;
   void score() => tech = techScore(sharp: sharp, expo: expo, faces: faces, smile: smile, eyes: eyes, big: big);
@@ -49,10 +53,46 @@ Uint8List? cropFaceBytes(Uint8List jpeg, List<double> fb) {
   return Uint8List.fromList(img.encodeJpg(img.copyResize(c, width: 192), quality: 80));
 }
 
+/// A detected face in pixels of the analysed thumbnail. Landmarks are named by side in the image (eyeL = the eye with the smaller x), not by ML Kit's names.
+typedef RawFace = ({double l, double t, double r, double b, double? yaw, Pt? eyeL, Pt? eyeR, Pt? nose, Pt? mouthL, Pt? mouthR, double? smile, double? eyes});
+
+/// Eligibility for recognition (opening values): box width in thumbnail pixels, |head yaw| in degrees.
+const double kFaceMinWidth = 56, kFaceMaxYaw = 35;
+
+/// Faces usable for recognition: wide enough, not turned too far (null yaw passes), both eyes found. Largest first, at most [max].
+List<RawFace> eligibleFaces(List<RawFace> faces, {int max = 6}) =>
+    ([for (final f in faces) if (f.r - f.l >= kFaceMinWidth && (f.yaw == null || f.yaw!.abs() <= kFaceMaxYaw) && f.eyeL != null && f.eyeR != null) f]..sort((a, b) => (b.r - b.l).compareTo(a.r - a.l))).take(max).toList();
+
+/// The five template slots of face_align (image-left eye, image-right eye, nose, image-left mouth corner, image-right mouth corner) from two eyes and two mouth corners in any order.
+/// Sides are decided by x only (ML Kit names are the subject's and differ between cameras). Non-finite points are dropped. A lone mouth corner is placed by x against the eyes' middle, or dropped with fewer than two eyes.
+List<Pt?> faceSlots({Pt? eyeA, Pt? eyeB, Pt? nose, Pt? mouthA, Pt? mouthB}) {
+  Pt? ok(Pt? p) => p != null && p.x.isFinite && p.y.isFinite ? p : null;
+  final ea = ok(eyeA), eb = ok(eyeB), n = ok(nose), ma = ok(mouthA), mb = ok(mouthB);
+  if (ea == null || eb == null) return [ea ?? eb, null, n, null, null];
+  final eyes = ea.x <= eb.x ? [ea, eb] : [eb, ea];
+  Pt? ml, mr;
+  if (ma != null && mb != null) { ml = ma.x <= mb.x ? ma : mb; mr = ma.x <= mb.x ? mb : ma; }
+  else { final m = ma ?? mb; if (m != null) { if (m.x < (ea.x + eb.x) / 2) { ml = m; } else { mr = m; } } }
+  return [eyes[0], eyes[1], n, ml, mr];
+}
+
+/// Aligned 112x112 RGB crops, one per landmark set (face_align slot order); null for a set that fails, without affecting the others. Decodes [jpeg] once. Pure: runs inside Isolate.run.
+List<Uint8List?> alignFaces(Uint8List jpeg, List<List<Pt?>> marks) {
+  img.Image? im; try { im = img.decodeJpg(jpeg) ?? img.decodeImage(jpeg); } catch (_) { im = null; }
+  return [for (final m in marks) _alignOne(im, m)];
+}
+
+Uint8List? _alignOne(img.Image? im, List<Pt?> m) {
+  if (im == null || m.any((p) => p != null && !(p.x.isFinite && p.y.isFinite))) return null;
+  try { return alignFace(im, m); } catch (_) { return null; }
+}
+
 double? _eyesOf(double? l, double? r) => (l != null && r != null) ? math.min(l, r) : (l ?? r);
 
 class Analyzer {
-  static final FaceDetector _det = FaceDetector(options: FaceDetectorOptions(enableClassification: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08));
+  /// The face embedding model, set once by the app. Null or not ok: no embeddings (faceRecs stays null).
+  static FaceModel? model;
+  static final FaceDetector _det = FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08));
   static Directory? _tmp;
 
   /// Metadata only: all gallery photos newest first (screenshots and tiny images skipped).
@@ -90,12 +130,36 @@ class Analyzer {
   // Top-level helpers so the isolate closure captures only the bytes.
   static Future<({int sharp, int expo, int hash, int w, int h})?> _stats(Uint8List d) => Isolate.run(() => pixelStats(d));
   static Future<Uint8List?> _crop(Uint8List d, List<double> fb) => Isolate.run(() => cropFaceBytes(d, fb));
+  static Future<List<Uint8List?>> _align(Uint8List d, List<List<Pt?>> m) => Isolate.run(() => alignFaces(d, m));
+
+  static RawFace _raw(Face e) {
+    Pt? pt(FaceLandmarkType t) { final p = e.landmarks[t]?.position; return p == null ? null : (x: p.x.toDouble(), y: p.y.toDouble()); }
+    final s = faceSlots(eyeA: pt(FaceLandmarkType.leftEye), eyeB: pt(FaceLandmarkType.rightEye), nose: pt(FaceLandmarkType.noseBase), mouthA: pt(FaceLandmarkType.leftMouth), mouthB: pt(FaceLandmarkType.rightMouth));
+    final bb = e.boundingBox;
+    return (l: bb.left, t: bb.top, r: bb.right, b: bb.bottom, yaw: e.headEulerAngleY, eyeL: s[0], eyeR: s[1], nose: s[2], mouthL: s[3], mouthR: s[4], smile: e.smilingProbability, eyes: _eyesOf(e.leftEyeOpenProbability, e.rightEyeOpenProbability));
+  }
+
+  /// Eligible faces aligned (one isolate run) and embedded (two per model run). A face whose alignment or embedding fails is skipped; null when the model stops working meanwhile. Box normalised by the thumbnail size [w] x [h]; q = box width in thumbnail pixels * sharpness.
+  static Future<List<FaceRec>?> _recs(FaceModel m, Uint8List data, List<RawFace> raws, int w, int h, int sharp) async {
+    final el = eligibleFaces(raws); if (el.isEmpty) return [];
+    final crops = await _align(data, [for (final f in el) [f.eyeL, f.eyeR, f.nose, f.mouthL, f.mouthR]]);
+    final idx = [for (int i = 0; i < el.length; i++) if (crops[i] != null) i];
+    final vs = await m.embedAll([for (final i in idx) crops[i]!]);
+    if (!m.ok) return null; // the model stopped working (hung or closed): not measured, rather than "no faces"
+    final out = <FaceRec>[];
+    for (int k = 0; k < idx.length; k++) {
+      final v = vs[k], f = el[idx[k]]; if (v == null) continue;
+      out.add(FaceRec(b: [(f.l / w).clamp(0.0, 1.0), (f.t / h).clamp(0.0, 1.0), (f.r / w).clamp(0.0, 1.0), (f.b / h).clamp(0.0, 1.0)], e: quantize(v), smile: f.smile, eyes: f.eyes, q: (f.r - f.l) * sharp));
+    }
+    return out;
+  }
 
   /// Gallery thumbnail and ML Kit on this isolate (plugins); pixel maths through Isolate.run. Smile and eyes come from the prominent faces only.
+  /// With a working [model], also the eligible faces with their embeddings ([Shot.faceRecs]); a failure there leaves the other measurements as they are.
   static Future<bool> analyze(Shot s) async {
     final data = await thumb(s.a, 640); if (data == null) return false;
     final p = await _stats(data); if (p == null) return false;
-    s.sharp = p.sharp; s.expo = p.expo; s.hash = p.hash; s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null;
+    s.sharp = p.sharp; s.expo = p.expo; s.hash = p.hash; s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; s.faceRecs = null;
     try {
       _tmp ??= await getTemporaryDirectory(); final f = File('${_tmp!.path}/a.jpg'); await f.writeAsBytes(data, flush: true);
       final faces = await _det.processImage(InputImage.fromFilePath(f.path)); s.faces = faces.length;
@@ -106,6 +170,8 @@ class Analyzer {
         s.faceArea = r.width * r.height / (p.w * p.h);
         s.fb = [(r.left / p.w).clamp(0.0, 1.0), (r.top / p.h).clamp(0.0, 1.0), (r.right / p.w).clamp(0.0, 1.0), (r.bottom / p.h).clamp(0.0, 1.0)];
       }
+      final m = model;
+      if (m != null && m.ok) { try { s.faceRecs = await _recs(m, data, [for (final e in faces) _raw(e)], p.w, p.h, s.sharp); } catch (_) {} }
     } catch (_) {}
     s.score();
     return true;

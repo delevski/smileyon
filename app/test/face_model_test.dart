@@ -52,10 +52,28 @@ void main() {
     expect(dot(a!, c!), lessThan(0.999));
   });
 
+  test('embedAll pairs crops: two different crops (and an odd third) match embed one by one', () async {
+    final crops = [gradient(), checker(), gradient(seed: 40)];
+    final all = await m!.embedAll(crops);
+    expect(all.length, 3);
+    for (int k = 0; k < crops.length; k++) {
+      final one = await m!.embed(crops[k]);
+      expect(all[k], isNotNull); expect(one, isNotNull);
+      for (int i = 0; i < kFaceDim; i++) { expect(all[k]![i], closeTo(one![i], 1e-4)); }
+    }
+    expect(await m!.embedAll(const []), isEmpty);
+  });
+
+  test('embedAll: a wrong-length crop gives null in its slot only', () async {
+    final all = await m!.embedAll([gradient(), Uint8List(5), checker()]);
+    expect(all[0], isNotNull); expect(all[1], isNull); expect(all[2], isNotNull);
+  });
+
   test('broken model bytes: ok is false and embed returns null', () async {
     final bad = await FaceModel.load(bytes: Uint8List(10));
     expect(bad.ok, isFalse);
     expect(await bad.embed(gradient()), isNull);
+    expect(await bad.embedAll([gradient(), checker()]), [null, null]);
     bad.close();
   });
 

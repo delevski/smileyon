@@ -1,5 +1,7 @@
 // DEMO DATA for widget tests and screenshots. Every name, caption and image here is fictional; images are solid colour PNGs generated in code.
 // Nothing here touches a plugin or the network. This file lives under test/ and never ships in the APK.
+import 'dart:math' as math;
+import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,7 +9,9 @@ import 'package:image/image.dart' as img;
 import 'package:photo_manager/photo_manager.dart';
 import 'package:smileyon_app/analyzer.dart';
 import 'package:smileyon_app/api.dart';
+import 'package:smileyon_app/face_model.dart';
 import 'package:smileyon_app/main.dart';
+import 'package:smileyon_app/people.dart';
 import 'package:smileyon_app/ui.dart';
 
 /// AppState whose every side-effecting method only records its name in [calls].
@@ -44,9 +48,21 @@ Uint8List demoPng(int n, {int w = 60, int h = 80}) {
   return Uint8List.fromList(img.encodePng(im));
 }
 
+/// Fictional demo person (0..4) of the first face in shot [n]: uneven, so the demo people have different photo counts. Further faces in the shot are the next people.
+const _who = [0, 1, 0, 2, 0, 1, 3, 0, 1, 2, 4, 0];
+
+/// Synthetic demo embedding (not from any face): demo person [p] owns one of five disjoint blocks of dimensions, plus a small deterministic wobble from [n].
+Float32List demoVector(int p, int n) {
+  final v = Float32List(kFaceDim); double ss = 0;
+  for (int j = 0; j < kFaceDim; j++) { v[j] = (j ~/ 25 == p % 5 ? 1.0 : 0.0) + 0.05 * math.sin(n * 7 + j * 3); ss += v[j] * v[j]; }
+  final norm = math.sqrt(ss); for (int j = 0; j < kFaceDim; j++) { v[j] /= norm; }
+  return v;
+}
+
 Shot demoShot(int n, int year) {
   final s = Shot(AssetEntity(id: 'demo-$n', typeInt: 1, width: 4000, height: 3000), DateTime(year, 1 + n % 12, 1 + n % 27));
   s..sharp = 70 + n % 25..expo = 65 + n % 30..faces = 1 + n % 3..smile = 0.6 + (n % 4) / 10..eyes = 0.8..tech = 70.0 + n % 20..hash = n * 7919..thumb = demoPng(n)..faceCrop = demoPng(n + 3, w: 40, h: 40);
+  s.faceRecs = [for (int k = 0; k < s.faces; k++) FaceRec(b: [0.1 + k * 0.3, 0.2, 0.3 + k * 0.3, 0.5], e: quantize(demoVector(_who[n % _who.length] + k, n)), smile: s.smile, eyes: s.eyes, q: (128.0 - k * 20) * s.sharp)];
   return s;
 }
 
