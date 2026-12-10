@@ -3,7 +3,9 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:smileyon_app/analyzer.dart';
@@ -27,9 +29,14 @@ void main() {
   setUpAll(loadFonts);
   test('kDetectPx 2048, accurate-mode minFaceSize 0.02', () { expect(kDetectPx, 2048); expect(kDetectMinFace, 0.02); });
 
-  test('capPx: the wanted size, never above the original short side (no upscaling); unknown sizes keep the wanted size', () {
-    expect(capPx(2048, 4000, 3000), 2048); expect(capPx(2048, 3000, 4000), 2048);
+  test('capPx: the wanted short side, never above the original short side (no upscaling), long side within kDetectMaxLong; unknown sizes keep the wanted size', () {
+    expect(kDetectMaxLong, 3072);
+    expect(capPx(2048, 4000, 3000), 2048); expect(capPx(2048, 3000, 4000), 2048); // 4:3: 2731x2048
+    expect(capPx(2048, 4000, 2250), 1728); expect(capPx(2048, 2250, 4000), 1728); // 16:9: 3072x1728
+    expect(capPx(2048, 9000, 2500), 853); // panorama: 3070x853, not 7373x2048
+    expect(capPx(2048, 3000, 3000), 2048); // square
     expect(capPx(2048, 1600, 1200), 1200); expect(capPx(2048, 0, 0), 2048); expect(capPx(2048, 10, 10), 64);
+    for (final (w, h) in [(4000, 3000), (4000, 2250), (9000, 2500), (3000, 3000), (12000, 1000)]) { final sh = capPx(2048, w, h); expect(sh * (w > h ? w / h : h / w), lessThanOrEqualTo(3072.0001), reason: '$w x $h'); }
   });
 
   test('jpegSize reads the frame header without decoding; non-JPEG or truncated bytes give null', () {
@@ -59,8 +66,8 @@ void main() {
     final e = crop.getPixel(1, 1); expect(e.b, greaterThan(150)); // padding around it is background
   });
 
-  test('cropPx: big enough for a face about 120 px wide, between 640 and kDetectPx', () {
-    expect(cropPx([0.1, 0.1, 0.4, 0.4]), 640); expect(cropPx([0.5, 0.5, 0.53, 0.55]), 2048); expect(cropPx([0.5, 0.5, 0.625, 0.6]), 960); expect(cropPx(const []), 640);
+  test('cropPx: big enough for a face about 80 px wide, between 640 and 1536', () {
+    expect(cropPx([0.1, 0.1, 0.4, 0.4]), 640); expect(cropPx([0.5, 0.5, 0.53, 0.55]), 1536); expect(cropPx([0.5, 0.5, 0.5625, 0.6]), 1280); expect(cropPx(const []), 640);
   });
 
   test('faceRecsOf: boxes normalised by the detection image, q in its pixels', () {
@@ -68,9 +75,20 @@ void main() {
     expect(recs.single.b, [1000 / 2731, 800 / 2048, 1060 / 2731, 870 / 2048]); expect(recs.single.q, 60 * 50);
   });
 
-  test('errText: type and the first 120 characters on one line', () {
-    final t = errText(StateError('demo\n  failure ${'x' * 200}'));
-    expect(t.startsWith('StateError: Bad state: demo failure xxx'), isTrue); expect(t.length, 'StateError: '.length + 120); expect(t.contains('\n'), isFalse);
+  test('errText: a PlatformException as code: message without the class name; other errors with their type once; one line, at most 220 characters', () {
+    expect(errText(PlatformException(code: 'FaceDetectorError', message: 'com.google.mlkit.common.MlKitException: demo\n failure')), 'FaceDetectorError: com.google.mlkit.common.MlKitException: demo failure');
+    final t = errText(StateError('demo\n  failure ${'x' * 400}'));
+    expect(t.startsWith('StateError: Bad state: demo failure xxx'), isTrue); expect(t.length, kErrChars); expect(kErrChars, 220); expect(t.contains('\n'), isFalse);
+    expect(errText(TimeoutException('demo', const Duration(seconds: 30))).startsWith('TimeoutException after'), isTrue); // the type is not repeated
+  });
+
+  test('timeout breaker: two timeouts in a row skip detection for the rest of the scan; a result or another error ends the row', () {
+    var k = 0;
+    k = detTimeoutStreak(k, timedOut: true); expect(detSkip(k), isFalse);
+    k = detTimeoutStreak(k, timedOut: false); expect(k, 0); // a successful detection (or another error) resets the row
+    k = detTimeoutStreak(k, timedOut: true); k = detTimeoutStreak(k, timedOut: true); expect(detSkip(k), isTrue); expect(kDetTimeoutTrip, 2);
+    expect(skipText('TimeoutException after 0:00:30.000000: demo'), 'skipped after timeouts: TimeoutException after 0:00:30.000000: demo');
+    expect(skipText('y' * 400).length, kErrChars);
   });
 
   group('failed versus zero through the cache', () {
@@ -129,6 +147,22 @@ void main() {
       expect(find.text('זיהוי הפנים במכשיר נכשל'), findsOneWidget); expect(find.text('פרטים טכניים:'), findsOneWidget);
       expect(find.byKey(const ValueKey('why-det-err')), findsOneWidget); expect(find.text(e), findsOneWidget);
       expect(find.text('זיהוי הפנים במכשיר רץ על תמונה ברוחב 2731 ובגובה 2048 פיקסלים'), findsOneWidget);
+    });
+
+    testWidgets('a photo without a detection record (no size, no error) shows not measured, never 0', (t) async {
+      await open(t, (s, _) { s..faces = 0..dw = 0..dh = 0..detErr = null; });
+      expect(find.textContaining('פנים שזוהו: לא נמדד (מכשיר)'), findsOneWidget); expect(find.byKey(const ValueKey('why-det-size')), findsNothing); expect(find.text('זיהוי הפנים במכשיר נכשל'), findsNothing);
+    });
+
+    testWidgets('a 220-character technical text does not overflow at 320x568 with text scale 1.3', (t) async {
+      const sz = Size(320, 568); phoneView(t, size: sz); final st = demo(Stage.results); final p = st.results[2024]!.first;
+      p.s..dw = 2731..dh = 2048..detErr = errText(PlatformException(code: 'FaceDetectorError', message: 'demo ${'z' * 300}'));
+      expect(p.s.detErr!.length, kErrChars);
+      await t.pumpWidget(host(st, size: sz, reduce: true, textScale: 1.3)); await t.pumpAndSettle(); expect(t.takeException(), isNull);
+      await t.drag(find.byKey(const ValueKey('hero-2024')), const Offset(0, -250)); await t.pumpAndSettle();
+      await t.tap(find.descendant(of: find.byType(ScoreBadge), matching: find.byType(Text)).hitTestable().first); await t.pumpAndSettle(); expect(find.text('למה נבחרה?'), findsOneWidget);
+      await t.drag(find.text('למה נבחרה?'), const Offset(0, -1500)); await t.pumpAndSettle();
+      expect(t.takeException(), isNull); expect(find.byKey(const ValueKey('why-det-err')).hitTestable(), findsOneWidget);
     });
 
     testWidgets('detection failed before an image was read: no size line, still the failure', (t) async {

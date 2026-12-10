@@ -1,4 +1,4 @@
-import re, glob, os
+import re, glob, os, sys
 m = 'android/app/src/main/AndroidManifest.xml'
 s = open(m).read()
 s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>\n    <application', 1)
@@ -23,6 +23,11 @@ for g in ['android/app/build.gradle', 'android/app/build.gradle.kts']:
     if 'isMinifyEnabled = false' not in t and 'minifyEnabled false' not in t:
         off = 'isMinifyEnabled = false; isShrinkResources = false' if g.endswith('.kts') else 'minifyEnabled false; shrinkResources false'
         t = re.sub(r'(buildTypes \{\s*\n([ \t]*)release \{[^\n]*\n)', lambda m: m.group(1) + m.group(2) + '    ' + off + '\n', t, count=1)
+    # Both edits must be there: a changed template would otherwise leave the build signed with a new key or shrunk, without a word. Stop the build instead.
+    if 'SMY_KEYSTORE' not in t:
+        sys.exit('patch.py: FAILED to add the signingConfigs entry (SMY_KEYSTORE) to ' + g + ': no "buildTypes {" found; the Flutter template changed, update patch.py')
+    if ('isMinifyEnabled = false' if g.endswith('.kts') else 'minifyEnabled false') not in t:
+        sys.exit('patch.py: FAILED to turn off minify/shrink in ' + g + ': no "release {" on the line after "buildTypes {"; the Flutter template changed, update patch.py')
     open(g, 'w').write(t)
 p = 'ios/Runner/Info.plist'
 t = open(p).read()

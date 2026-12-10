@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' show Rect;
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
@@ -23,7 +25,8 @@ class Shot {
   bool get big => a.width * a.height > 3000000;
   void score() => tech = techScore(sharp: sharp, expo: expo, faces: faces, smile: smile, eyes: eyes, big: big);
   /// Faces were measured: detection ran (false when it failed, see [detErr]).
-  bool get facesMeasured => detErr == null;
+  /// Faces were measured: detection ran on an image of known size (false when it failed, see [detErr], or when the photo has no such record).
+  bool get facesMeasured => detErr == null && dw > 0;
   ShotRec toRec() => ShotRec(m: a.modifiedDateSecond ?? 0, sharp: sharp, expo: expo, faces: faces, hash: hash, smile: smile, eyes: eyes, faceArea: faceArea, fb: fb, dw: dw, dh: dh, de: detErr, dn: detFails);
   void apply(ShotRec r) { sharp = r.sharp; expo = r.expo; faces = r.faces; hash = r.hash; smile = r.smile; eyes = r.eyes; faceArea = r.faceArea; fb = r.fb == null ? null : [...r.fb!]; dw = r.dw; dh = r.dh; detErr = r.de; detFails = r.dn; score(); }
 }
@@ -45,7 +48,9 @@ class Shot {
 }
 
 /// Face detection runs on a gallery thumbnail whose short side is this many pixels (photo_manager on Android asks Glide for [px] x [px] without a
-/// transform, so the short side comes out at [px]; capped by the original's short side, see [capPx]). On a 4:3 photo that is 2731x2048: a face 3% of
+/// transform; that the short side then comes out at [px] is understood Glide behaviour (default downsample strategy), not read from Glide's source and not
+/// checked on a device: the real size is always read from the JPEG, see [jpegSize]). Capped by the original's short side and so that the long side stays
+/// within [kDetectMaxLong], see [capPx]. On a 4:3 photo that is 2731x2048: a face 3% of
 /// the picture's width is about 82 px wide in landscape and 61 px in portrait (ML Kit's guidance is about 100x100 px for reliable detection; it adds
 /// that the minimum face size is not a hard limit). The pixel statistics stay on the 640px thumbnail.
 const int kDetectPx = 2048;
@@ -55,9 +60,16 @@ const double kDetectMinFace = 0.02;
 /// JPEG quality of the detection image: high, so small faces keep their detail.
 const int kDetectQ = 90;
 
-/// The thumbnail size to request: [want], but not more than the short side of the original ([w] x [h]; unknown sizes, 0, leave [want]), so a small
-/// original is never upscaled. At least 64.
-int capPx(int want, int w, int h) => math.max(64, (w > 0 && h > 0) ? math.min(want, math.min(w, h)) : want);
+/// Longest side wanted for a requested thumbnail: a 9000x2500 panorama at a 2048 short side would be a 7373x2048 bitmap (about 60 MB), decoded several times.
+const int kDetectMaxLong = 3072;
+
+/// The short side to request for a thumbnail of a [w] x [h] original: [want], but not more than the original's short side (a small original is never
+/// upscaled) and not so much that the long side passes [kDetectMaxLong] (panoramas). Unknown sizes (0) leave [want]. At least 64.
+int capPx(int want, int w, int h) {
+  if (w <= 0 || h <= 0) return math.max(64, want);
+  final sh = math.min(w, h), lg = math.max(w, h);
+  return math.max(64, math.min(math.min(want, sh), (kDetectMaxLong * sh / lg).floor()));
+}
 
 /// Width and height from a JPEG's frame header (SOF0..SOF15 except DHT/JPG/DAC), without decoding the pixels; null when [b] is not a JPEG or has no frame header. Pure.
 ({int w, int h})? jpegSize(Uint8List b) {
@@ -93,14 +105,30 @@ List<double> normBox(double l, double t, double r, double b, int w, int h) => [(
   return (faces: fs.length, smile: pr.smile, eyes: pr.eyes, faceArea: (big.r - big.l) * (big.b - big.t) / (w * h), fb: normBox(big.l, big.t, big.r, big.b, w, h));
 }
 
-/// Short technical text of a detection error for the reason screen: its type and the first 120 characters of its text, on one line.
+/// Characters kept of a detection error's text.
+const int kErrChars = 220;
+
+/// Short technical text of a detection error for the reason screen, on one line, at most [kErrChars] characters: for a PlatformException (what ML Kit's
+/// native side throws through the plugin) its code and message without the class name; otherwise the text, with the type in front unless it already starts with it.
 String errText(Object e) {
-  final t = '$e'.replaceAll(RegExp(r'\s+'), ' ').trim();
-  return '${e.runtimeType}: ${t.length > 120 ? t.substring(0, 120) : t}';
+  String one(String x) => x.replaceAll(RegExp(r'\s+'), ' ').trim();
+  final t = e is PlatformException ? '${e.code}: ${one(e.message ?? '')}' : (() { final x = one('$e'), ty = '${e.runtimeType}'; return x.startsWith(ty) ? x : '$ty: $x'; })();
+  return t.length > kErrChars ? t.substring(0, kErrChars) : t;
 }
 
-/// Thumbnail size for a face crop of box [fb] (normalised): large enough that the face is about 120 px wide, from 640 up to [kDetectPx].
-int cropPx(List<double> fb) { final fw = fb.length < 4 ? 0.0 : fb[2] - fb[0]; return fw <= 0 || !fw.isFinite ? 640 : (120 / fw).ceil().clamp(640, kDetectPx); }
+/// Detections that timed out in a row after which the rest of the scan skips detection ([detSkip]): ML Kit's task keeps running after a Dart timeout,
+/// so every later call queues behind it (30 s each) and holds its own decoded bitmap.
+const int kDetTimeoutTrip = 2;
+/// Timeouts in a row after one detection: a timeout adds one, anything else (a result or another error) ends the row.
+int detTimeoutStreak(int streak, {required bool timedOut}) => timedOut ? streak + 1 : 0;
+/// True when detection is skipped for the rest of this scan.
+bool detSkip(int streak) => streak >= kDetTimeoutTrip;
+/// The error text kept for a photo whose detection was skipped: the first timeout's text, bounded like [errText].
+String skipText(String first) { final t = 'skipped after timeouts: $first'; return t.length > kErrChars ? t.substring(0, kErrChars) : t; }
+
+/// Thumbnail size for a face crop of box [fb] (normalised) for the 192px people circle: large enough that the face is about 80 px wide, from 640 up to 1536
+/// (a cover from a group photo would otherwise ask for a 2048px image and decode it in Dart for a 192px crop).
+int cropPx(List<double> fb) { final fw = fb.length < 4 ? 0.0 : fb[2] - fb[0]; return fw <= 0 || !fw.isFinite ? 640 : (80 / fw).ceil().clamp(640, 1536); }
 
 /// Face crop for the face screen: box [fb] (normalised l,t,r,b) padded by 35% of its larger side, 192px wide JPEG. Null when the bytes do not decode or the box is too small. Pure: runs inside Isolate.run.
 Uint8List? cropFaceBytes(Uint8List jpeg, List<double> fb) {
@@ -176,6 +204,18 @@ class Analyzer {
   /// Longest wait for one detection; a hang then counts as a failed detection, not as "no faces".
   static const Duration _detTimeout = Duration(seconds: 30);
   static Directory? _tmp;
+  /// Detection timeouts in a row in this scan ([detTimeoutStreak]) and the first one's text; reset by [newScan].
+  static int _timeouts = 0; static String _firstTimeout = '';
+  /// Starts a scan's detection afresh: an earlier scan's timeouts do not skip this one.
+  static void newScan() { _timeouts = 0; _firstTimeout = ''; }
+  static int _seq = 0;
+  /// The temp directory, emptied of detection files left by an earlier process (killed between writing and deleting one) on first use.
+  static Future<Directory> _tmpDir() async {
+    final t = _tmp; if (t != null) return t;
+    final d = await getTemporaryDirectory();
+    try { for (final f in d.listSync()) { if (f is File && f.path.split('/').last.startsWith('smy_det_')) { try { f.deleteSync(); } catch (_) {} } } } catch (_) {}
+    return _tmp = d;
+  }
 
   /// Metadata only: all gallery photos newest first (screenshots and tiny images skipped).
   static int skipSmall = 0, skipShot = 0, total = 0;
@@ -243,15 +283,21 @@ class Analyzer {
     final p = await _stats(data); if (p == null) return false;
     s.sharp = p.sharp; s.expo = p.expo; s.hash = p.hash; s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; s.faceRecs = null; s.dw = 0; s.dh = 0; s.detErr = null;
     Uint8List? big; List<RawFace>? raws;
+    if (detSkip(_timeouts)) { s.detErr = skipText(_firstTimeout); s.score(); return true; } // ML Kit hung in this scan: no image, no call (counts as a failed detection)
+    File? f; var timedOut = false;
     try {
       big = await thumb(s.a, capPx(kDetectPx, s.a.width, s.a.height), q: kDetectQ); if (big == null) throw StateError('no detection image from the gallery');
       final sz = jpegSize(big); if (sz == null) throw StateError('detection image is not a readable JPEG (${big.length} bytes)');
       s.dw = sz.w; s.dh = sz.h;
-      _tmp ??= await getTemporaryDirectory(); final f = File('${_tmp!.path}/a.jpg'); await f.writeAsBytes(big, flush: true);
+      f = File('${(await _tmpDir()).path}/smy_det_${_seq++}.jpg'); await f.writeAsBytes(big, flush: true); // a file per call: a late native read never sees the next photo
       final faces = await _det.processImage(InputImage.fromFilePath(f.path)).timeout(_detTimeout);
       raws = [for (final e in faces) _raw(e)];
       final fs = faceSummary(raws, sz.w, sz.h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb;
-    } catch (e) { s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null; }
+    } catch (e) {
+      s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null;
+      timedOut = e is TimeoutException; if (timedOut && _timeouts == 0) _firstTimeout = s.detErr!;
+    } finally { try { f?.deleteSync(); } catch (_) {} } // also when abandoned on a timeout (the plugin decodes the file before it queues the detection)
+    _timeouts = detTimeoutStreak(_timeouts, timedOut: timedOut);
     final m = model;
     if (raws != null && big != null && m != null && m.ok) { try { s.faceRecs = await _recs(m, big, raws, s.dw, s.dh, s.sharp); } catch (_) {} }
     s.score();

@@ -395,7 +395,7 @@ class AppState extends ChangeNotifier {
   Future<bool> _scanAll() async {
     stage = Stage.scanning; fYear = null; prog = 0; _rescore = false; _detNote = ''; notifyListeners();
     try {
-      _recount(); await _peopleUp();
+      _recount(); await _peopleUp(); Analyzer.newScan(); // timeouts of an earlier scan do not skip this one
       final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = _plan(), failed = <Shot>[]; var detFailed = 0;
       for (final y in chosenYears) {
         final ys = {for (final s in all) if (s.year == y) s.a.id: s}, refs = _refs(y);
@@ -404,7 +404,7 @@ class AppState extends ChangeNotifier {
       for (int i = 0; i < todo.length; i++) {
         msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
         // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [_fail], [isScanned])
-        try { if (await Analyzer.analyze(todo[i])) { final had = _done.contains(todo[i].a.id); _store(todo[i]); if (!todo[i].facesMeasured) detFailed++; if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } else { _failed.add(todo[i].a.id); failed.add(todo[i]); } } catch (_) { _failed.add(todo[i].a.id); failed.add(todo[i]); }
+        try { if (await Analyzer.analyze(todo[i])) { final had = _done.contains(todo[i].a.id); _store(todo[i]); if (todo[i].detErr != null) detFailed++; if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } else { _failed.add(todo[i].a.id); failed.add(todo[i]); } } catch (_) { _failed.add(todo[i].a.id); failed.add(todo[i]); }
         if (c != null && (i + 1) % 50 == 0) await c.save();
         if (fs != null && peopleReady && (i + 1) % 200 == 0) unawaited(fs.save(kFaceModelId)); // faces of a long scan survive a killed process; not awaited (saves run in order), so the loop does not wait for the file
       }
