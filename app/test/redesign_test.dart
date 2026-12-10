@@ -872,6 +872,21 @@ void main() {
     st.setTab(1); await t.pumpAndSettle(); expect(bg().a, lessThan(1)); expect(find.descendant(of: find.byType(GlassNav), matching: find.byType(BackdropFilter)), findsOneWidget);
   });
 
+  testWidgets('the nav marks every tab the same way: one pill under the selected tab', (t) async {
+    phoneView(t); final st = demo(Stage.results, tab: 0); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    const labels = ['סריקה', 'אלבום', 'ספר', 'עגלה'];
+    Finder lab(String l) => find.descendant(of: find.byType(GlassNav), matching: find.text(l));
+    for (int i = 0; i < 4; i++) {
+      st.setTab(i); await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('nav-pill')), findsOneWidget);
+      final pill = t.getRect(find.byKey(const ValueKey('nav-pill')));
+      for (int j = 0; j < 4; j++) {
+        expect(ink(t, lab(labels[j])), j == i ? kInk : kPaper.withValues(alpha: 0.7), reason: 'tab $i label $j');
+        expect(pill.contains(t.getCenter(lab(labels[j]))), j == i, reason: 'tab $i pill over $j');
+      }
+    }
+  });
+
   testWidgets('fix 3: over a pure white cover the text block of the scan screen sits on a scrim of at least 0.6', (t) async {
     final white = Uint8List.fromList(img.encodePng(img.fill(img.Image(width: 120, height: 160), color: img.ColorRgb8(255, 255, 255))));
     const ch = MethodChannel('com.fluttercandies/photo_manager'); final mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;

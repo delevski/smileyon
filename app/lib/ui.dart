@@ -203,35 +203,33 @@ class ScoreBadge extends StatelessWidget {
 class NavItem { final IconData icon; final String label; final int badge; const NavItem(this.icon, this.label, {this.badge = 0}); }
 
 /// Floating pill navigation. Over a [dark] surface it is frosted glass; over a light one it turns solid ink, because glass over cream reads as muddy grey-brown.
-/// Item [primary] is drawn as the yellow button; the selected item turns sun yellow.
+/// All items look the same; one sun-yellow pill slides behind the selected item, whose icon and label turn ink.
 class GlassNav extends StatelessWidget {
-  final int index; final List<NavItem> items; final ValueChanged<int> onTap; final int primary; final bool dark;
-  const GlassNav({super.key, required this.index, required this.items, required this.onTap, this.primary = 2, this.dark = true});
+  final int index; final List<NavItem> items; final ValueChanged<int> onTap; final bool dark;
+  const GlassNav({super.key, required this.index, required this.items, required this.onTap, this.dark = true});
   @override
-  Widget build(BuildContext context) => Padding(
+  Widget build(BuildContext context) {
+    final d = reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 260);
+    return Padding(
         padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
         child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18), child: AnimatedContainer(
           key: const ValueKey('nav-bg'), duration: reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 300), curve: kOut, height: 62, padding: const EdgeInsets.all(6),
           decoration: BoxDecoration(color: dark ? Color.alphaBlend(kPaper.withValues(alpha: 0.14), kInk.withValues(alpha: 0.78)) : kInk, borderRadius: BorderRadius.circular(99), border: Border.all(color: kPaper.withValues(alpha: dark ? 0.2 : 0))),
-          child: Row(children: [for (int i = 0; i < items.length; i++) i == primary ? _primary(context, i) : Expanded(child: _cell(context, i))])))));
-
-  Widget _badge(NavItem it, Widget icon) => Badge(isLabelVisible: it.badge > 0, label: Text('${it.badge}', style: dx(11, w: 600, color: kInk)), backgroundColor: kSun, textColor: kInk, child: icon);
-
-  Widget _cell(BuildContext c, int i) {
-    final sel = i == index; final it = items[i]; final col = sel ? kSun : kPaper.withValues(alpha: 0.7); final d = reduceMotion(c) ? Duration.zero : const Duration(milliseconds: 220);
-    return Semantics(button: true, selected: sel, label: it.label, excludeSemantics: true, child: Pressable(onTap: () => onTap(i), child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-      _badge(it, TweenAnimationBuilder<Color?>(tween: ColorTween(end: col), duration: d, curve: kOut, builder: (_, v, __) => Icon(it.icon, size: 22, color: v))),
-      const SizedBox(height: 3),
-      AnimatedDefaultTextStyle(duration: d, curve: kOut, style: tx(11.5, w: sel ? 700 : 600, color: col, h: 1), child: Text(it.label, maxLines: 1, overflow: TextOverflow.clip)),
-    ])));
+          child: LayoutBuilder(builder: (c, box) { final w = box.maxWidth / items.length; return Stack(children: [
+            AnimatedPositionedDirectional(key: const ValueKey('nav-pill'), duration: d, curve: kOut, start: w * index.clamp(0, items.length - 1), top: 0, bottom: 0, width: w,
+              child: IgnorePointer(child: Container(margin: const EdgeInsets.symmetric(horizontal: 3), decoration: BoxDecoration(color: kSun, borderRadius: BorderRadius.circular(99))))),
+            Row(children: [for (int i = 0; i < items.length; i++) Expanded(child: _cell(c, i, d))]),
+          ]); })))));
   }
 
-  Widget _primary(BuildContext c, int i) {
-    final sel = i == index; final it = items[i];
-    return Semantics(button: true, selected: sel, label: it.label, excludeSemantics: true, child: Pressable(onTap: () => onTap(i), child: AnimatedContainer(
-      duration: reduceMotion(c) ? Duration.zero : const Duration(milliseconds: 220), curve: kOut, height: 50, padding: const EdgeInsets.symmetric(horizontal: 18), margin: const EdgeInsets.symmetric(horizontal: 4),
-      decoration: BoxDecoration(color: kSun, borderRadius: BorderRadius.circular(99), boxShadow: [BoxShadow(color: kSun.withValues(alpha: sel ? 0.28 : 0), spreadRadius: sel ? 5 : 0)]),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [_badge(it, Icon(it.icon, size: 20, color: kInk)), const SizedBox(width: 7), Text(it.label, style: dx(15, w: 600, color: kInk, h: 1))]))));
+  Widget _cell(BuildContext c, int i, Duration d) {
+    final sel = i == index; final it = items[i]; final col = sel ? kInk : kPaper.withValues(alpha: 0.7);
+    return Semantics(button: true, selected: sel, label: it.label, excludeSemantics: true, child: Pressable(onTap: () => onTap(i), child: SizedBox.expand(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+      Badge(isLabelVisible: it.badge > 0, label: Text('${it.badge}', style: dx(11, w: 600, color: sel ? kSun : kInk)), backgroundColor: sel ? kInk : kSun, textColor: sel ? kSun : kInk,
+        child: TweenAnimationBuilder<Color?>(tween: ColorTween(end: col), duration: d, curve: kOut, builder: (_, v, __) => Icon(it.icon, size: 22, color: v))),
+      const SizedBox(height: 3),
+      AnimatedDefaultTextStyle(duration: d, curve: kOut, style: tx(11.5, w: sel ? 700 : 600, color: col, h: 1), child: Text(it.label, maxLines: 1, overflow: TextOverflow.clip)),
+    ]))));
   }
 }
 
