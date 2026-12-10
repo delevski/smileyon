@@ -1,7 +1,7 @@
 name: smileyon_app
 description: SmileyON photo picker (on-device faces, quality, years)
 publish_to: "none"
-version: 0.11.2+16
+version: 0.11.3+17
 environment:
   sdk: ">=3.5.0 <4.0.0"
 dependencies:
