@@ -39,3 +39,18 @@ List<T> dropAgentBlinks<T>(List<T> byScore, bool Function(T) agentBlink, int kee
   for (var i = out.length - 1; i >= 0 && out.length > keep; i--) { if (agentBlink(out[i])) out.removeAt(i); }
   return out;
 }
+
+/// One item from each list in turn, skipping items already taken (by identity), until [take] items or every list is used up.
+List<T> roundRobin<T>(List<List<T>> lists, int take) {
+  final out = <T>[], seen = Set<T>.identity(), pos = List.filled(lists.length, 0);
+  var more = true;
+  while (more && out.length < take) {
+    more = false;
+    for (var i = 0; i < lists.length && out.length < take; i++) {
+      final l = lists[i];
+      while (pos[i] < l.length && seen.contains(l[pos[i]])) { pos[i]++; }
+      if (pos[i] < l.length) { final x = l[pos[i]++]; seen.add(x); out.add(x); more = true; }
+    }
+  }
+  return out;
+}

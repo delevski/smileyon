@@ -37,4 +37,10 @@ void main() {
     expect(dropAgentBlinks<int>([9, 8, 7, 6], (x) => x == 8 || x == 6, 3), [9, 8, 7]);
     expect(dropAgentBlinks<int>([9, 8], (x) => true, 3), [9, 8]);
   });
+  test('roundRobin takes one from each list in turn', () {
+    expect(roundRobin<int>([[1, 2, 3], [4], [5, 6]], 5), [1, 4, 5, 2, 6]);
+    expect(roundRobin<int>([[1, 2], [1, 3]], 4), [1, 3, 2]);
+    expect(roundRobin<int>([], 3), isEmpty);
+    expect(roundRobin<int>([[1, 2, 3], [4, 5]], 3), [1, 4, 2]);
+  });
 }
