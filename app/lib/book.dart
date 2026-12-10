@@ -179,6 +179,9 @@ Future<Uint8List> renderPng(CustomPainter p, int w, int h) async {
   return bd!.buffer.asUint8List();
 }
 
+/// The crop window of [f] as the pdf package's alignment. Its y axis points up (+1 is the top), Flutter's points down, so y is flipped: the PDF shows the same part of the photo as the screen.
+pw.Alignment pdfAlign(Fit f) => pw.Alignment(f.ax, -f.ay);
+
 /// Builds the PDF (front cover, pages laid out with the chosen page layouts, print cover spread as the last page), saves it and opens the share sheet.
 Future<String> exportBookPdf(BookCfg cfg, List<Uint8List> photos, List<String> captions) async {
   const mm = PdfPageFormat.mm;
@@ -201,7 +204,7 @@ Future<String> exportBookPdf(BookCfg cfg, List<Uint8List> photos, List<String> c
       if (s.photo) {
         final idx = pi < pd.assign.length ? pd.assign[pi] : -1; pi++;
         final im = idx >= 0 ? imgs[idx] : null;
-        if (im != null) { final f = fitBox(r, infoOf(photos[idx]) ?? kUnknown); kids.add(pw.Positioned(left: f.rect.left, top: f.rect.top, child: pw.SizedBox(width: f.rect.width, height: f.rect.height, child: pw.ClipRect(child: pw.Image(im, fit: pw.BoxFit.cover, alignment: pw.Alignment(f.ax, f.ay)))))); }
+        if (im != null) { final f = fitBox(r, infoOf(photos[idx]) ?? kUnknown); kids.add(pw.Positioned(left: f.rect.left, top: f.rect.top, child: pw.SizedBox(width: f.rect.width, height: f.rect.height, child: pw.ClipRect(child: pw.Image(im, fit: pw.BoxFit.cover, alignment: pdfAlign(f)))))); }
       } else {
         final idx = pd.assign.isEmpty ? -1 : pd.assign[ci < pd.assign.length ? ci : pd.assign.length - 1]; ci++;
         final t = idx >= 0 && idx < captions.length ? captions[idx] : '';
