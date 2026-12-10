@@ -350,7 +350,7 @@ class AppState extends ChangeNotifier {
     newCount = _countNew();
     _markDups(); msg = '';
     if (_filtering && people.chosenIds().isEmpty) {
-      if (people.shown().isNotEmpty) { stage = Stage.faces; notifyListeners(); return; }
+      if (people.shown().isNotEmpty) { peopleFrom = null; stage = Stage.faces; notifyListeners(); return; }
       _note = 'לא נמצאו אנשים שמופיעים בכמה תמונות. הבחירה תיעשה מכל התמונות.';
     }
     stage = Stage.ranking; notifyListeners();
@@ -373,8 +373,19 @@ class AppState extends ChangeNotifier {
     autoMode = false; perYear = 120; notifyListeners();
   }
 
+  /// The screen the people screen was opened from (years or results), for its back action; null when it opened as a step of a scan.
+  Stage? peopleFrom;
   /// Opens the people screen (from the years or the picks).
-  void openPeople() { stage = Stage.faces; notifyListeners(); }
+  void openPeople() { if (stage != Stage.faces) peopleFrom = stage; stage = Stage.faces; notifyListeners(); }
+  /// Back from the people screen to where it was opened from, changing nothing. Not as a step of a scan (no [peopleFrom]), nor while something runs.
+  void closePeople() { final f = peopleFrom; if (stage != Stage.faces || f == null || busy || _job.on) return; stage = f; peopleFrom = null; notifyListeners(); }
+  /// "המשיכו בלי סינון": the filter turns off (the chosen set is kept). As a step of a scan, or from picks that were filtered, the picks are ranked without it; otherwise back to where the screen was opened from.
+  Future<void> skipPeople() async {
+    if (stage != Stage.faces || busy || _job.on) return; final f = peopleFrom, was = usePeople && people.chosenIds().isNotEmpty;
+    await setUsePeople(false);
+    if (f == Stage.years || (f == Stage.results && !was)) { closePeople(); return; }
+    peopleFrom = null; await rank();
+  }
   /// The user's people choice: stored, the filter turns on (off when nobody is chosen), then the picks are ranked again from the analysed photos of the chosen years
   /// (no new analysis; after a scan this is its ranking step). When a chosen year has no analysed photo yet, the scan runs instead (it ranks at its end).
   /// Refused while a scan or ranking runs, so a second tap cannot start a second ranking.
@@ -569,7 +580,7 @@ class _HomeState extends State<Home> {
   @override
   Widget build(BuildContext context) => ListenableBuilder(listenable: st, builder: (c, _) {
         // init has not decided the first stage yet: the surface with the wordmark only, nothing to tap
-        if (st.stage != Stage.faces) _sel = null;
+        if (st.stage != Stage.faces) _sel = null; // the people screen starts from the chosen people each time it opens
         if (!st.ready) return const Scaffold(backgroundColor: kCream, body: Surface(dark: false, child: Center(child: Wordmark(size: 28))));
         Widget body; String key;
         switch (st.stage) {
@@ -839,15 +850,23 @@ class _HomeState extends State<Home> {
         for (final n in const [3, 6, 10, 15]) Padding(padding: const EdgeInsetsDirectional.only(end: 8), child: Pill('$n', selected: st.picksPerYear == n, onTap: () => st.setPicks(n))),
       ]),
       const SizedBox(height: 16),
-      Panel(padding: const EdgeInsetsDirectional.fromSTEB(18, 10, 8, 10), child: Row(children: [ // the people toggle (the full people UI comes with the people screen)
-        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('סינון לפי אנשים', style: tx(15, w: 700)),
-          const SizedBox(height: 2),
-          Text(!st.peopleReady ? 'זיהוי אנשים לא זמין במכשיר הזה' : st.usePeople ? 'נבחרות רק תמונות של האנשים שבחרתם' : 'כבוי: נבחרות הטובות ביותר מכולם', style: tx(12.5, color: mut)),
-        ])),
-        if (st.usePeople && st.people.chosenIds().isNotEmpty) TextButton(onPressed: st.busy ? null : st.openPeople, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('החליפו', style: tx(13, w: 700))),
-        Switch(value: st.usePeople, onChanged: st.peopleReady && !st.busy ? st.setUsePeople : null),
-      ])),
+      Builder(builder: (_) { // the people toggle; on with a chosen set: their faces and "החליפו"
+        final ch = st.usePeople ? _chosen() : const <Person>[];
+        return Panel(padding: const EdgeInsetsDirectional.fromSTEB(18, 10, 8, 10), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('סינון לפי אנשים', style: tx(15, w: 700)),
+              const SizedBox(height: 2),
+              Text(!st.peopleReady ? 'זיהוי אנשים לא זמין במכשיר הזה' : !st.usePeople ? 'כבוי: נבחרות הטובות ביותר מכולם' : ch.isEmpty ? 'האנשים ייבחרו אחרי הסריקה' : 'נבחרות רק תמונות של האנשים שבחרתם', style: tx(12.5, color: mut)),
+            ])),
+            Switch(value: st.usePeople, onChanged: st.peopleReady && !st.busy ? st.setUsePeople : null),
+          ]),
+          if (ch.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Row(children: [
+            Expanded(child: Align(alignment: AlignmentDirectional.centerStart, child: _faceRow(ch, _countPeople(ch.length), key: const ValueKey('people-row')))),
+            TextButton(onPressed: st.busy ? null : st.openPeople, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('החליפו', style: tx(13, w: 700))),
+          ])),
+        ]));
+      }),
       const SizedBox(height: 8),
       Center(child: TextButton(onPressed: st.busy ? null : _confirmReset, style: TextButton.styleFrom(foregroundColor: kPaper.withValues(alpha: 0.62)), child: Text('סריקה מלאה מחדש', style: tx(13.5, w: 600)))),
       ])),
@@ -946,22 +965,113 @@ class _HomeState extends State<Home> {
 
   void _showPrompt() => showDialog(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('הנחיית הסוכן', style: dx(24, color: kInk, h: 1.2)), content: SingleChildScrollView(child: Text(kPromptHe, style: tx(14.5, color: kInk, h: 1.55))), actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('סגור', style: dx(16, color: kInk)))])));
 
-  /// People marked on the people screen; null while it is not shown (it starts from the chosen people each time it opens).
-  Set<int>? _sel;
-  // People on ink, a plain list for now (the people screen with face crops replaces it): a tap marks or unmarks, the button confirms.
+  /// People marked on the people screen, kept as face keys (each person's cover when it was marked) and mapped to the current person ids on every build,
+  /// so a regrouping (sensitivity) or a merge that changes the ids keeps the marks on the same people. Null while the screen is not shown (it starts from the chosen people each time it opens).
+  Set<String>? _sel;
+  /// Face crops of the people by cover key, for every face circle. Each cover is asked for once ([_wantFaces]); one that fails stays a neutral circle.
+  final Map<String, Uint8List> _fc = {}; final Set<String> _fcAsked = {}; final List<Person> _fcQ = []; bool _fcBusy = false; final ValueNotifier<int> _fcRev = ValueNotifier(0);
+  /// Queues the covers of [ps] not asked for yet and loads them after this frame, in one [AppState.personCovers] call per batch. Safe to call from build.
+  void _wantFaces(Iterable<Person> ps) {
+    for (final p in ps) { if (_fcAsked.add(p.cover)) _fcQ.add(p); }
+    if (_fcQ.isEmpty || _fcBusy) return; _fcBusy = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _pumpFaces());
+  }
+  Future<void> _pumpFaces() async {
+    try {
+      while (_fcQ.isNotEmpty && mounted) {
+        final b = [..._fcQ]; _fcQ.clear(); Map<int, Uint8List> m = const {};
+        try { m = await st.personCovers(b); } catch (_) {}
+        for (final p in b) { final x = m[p.id]; if (x != null) _fc[p.cover] = x; }
+        if (mounted) _fcRev.value++;
+      }
+    } finally { _fcBusy = false; }
+  }
+  @override void dispose() { _fcRev.dispose(); super.dispose(); }
+
+  static String _photosHe(int n) => n == 1 ? 'תמונה אחת' : '$n תמונות';
+
+  /// Round face crop of [p], [size] across; until it loads (or when it cannot) a neutral circle with a person icon. Display only: the label belongs to whoever holds it.
+  Widget _faceDot(Person p, double size) => ValueListenableBuilder<int>(valueListenable: _fcRev, builder: (c, _, __) {
+        final b = _fc[p.cover], fg = fgOf(c);
+        final none = Container(key: const ValueKey('face-none'), width: size, height: size, alignment: Alignment.center, decoration: BoxDecoration(shape: BoxShape.circle, color: fg.withValues(alpha: 0.1)), child: Icon(Icons.person_rounded, size: size * 0.56, color: fg.withValues(alpha: 0.55)));
+        return b == null ? none : ClipOval(key: const ValueKey('face-img'), child: SizedBox(width: size, height: size, child: Image.memory(b, fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, __, ___) => none)));
+      });
+
+  /// A short row of small face circles: as many whole circles as fit, at most five, then '+N' for the rest. Read out as [label]. Needs a bounded width.
+  Widget _faceRow(List<Person> ps, String label, {Key? key, double size = 28}) => Semantics(key: key, label: label, excludeSemantics: true, child: LayoutBuilder(builder: (c, k) {
+        final one = size + 7, plus = MediaQuery.textScalerOf(c).scale(13) * 2.4; // a circle with its ring and gap; room for '+N'
+        var n = min(5, ps.length); if (n < ps.length || n * one > k.maxWidth) n = min(n, ((k.maxWidth - plus) / one).floor()); n = n.clamp(0, ps.length);
+        _wantFaces(ps.take(n));
+        return Row(mainAxisSize: MainAxisSize.min, children: [
+          for (int i = 0; i < n; i++) Padding(padding: const EdgeInsetsDirectional.only(end: 4), child: Container(padding: const EdgeInsets.all(1.5), decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: kSun, width: 1.5)), child: _faceDot(ps[i], size))),
+          if (ps.length > n) Padding(padding: const EdgeInsetsDirectional.only(start: 2), child: Text('+${ps.length - n}', textDirection: TextDirection.ltr, maxLines: 1, style: tx(13, w: 700))),
+        ]);
+      }));
+  /// The chosen people that are shown, for the people rows.
+  List<Person> _chosen() => [for (final p in st.people.shown()) if (p.chosen) p];
+  static String _countPeople(int n) => n == 1 ? 'נבחר אדם אחד' : 'נבחרו $n אנשים';
+
+  /// One person of the people grid: the face circle with a hairline (selected: sun ring and a check that springs in), the photo count below. At least 80px square to tap.
+  Widget _personCell(Person p, int i, bool sel, VoidCallback? onTap) {
+    final rm = reduceMotion(context), d = rm ? Duration.zero : const Duration(milliseconds: 220);
+    return Semantics(button: true, selected: sel, enabled: onTap != null, label: 'אדם, ${_photosHe(p.photos)}${sel ? ', נבחר' : ''}', excludeSemantics: true, child: Pressable(key: ValueKey('person-$i'), onTap: onTap, child: Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: Column(mainAxisSize: MainAxisSize.min, children: [
+      SizedBox(width: 84, height: 84, child: Stack(clipBehavior: Clip.none, children: [
+        Positioned.fill(child: Padding(padding: const EdgeInsets.all(5), child: _faceDot(p, 74))),
+        Positioned.fill(child: IgnorePointer(child: AnimatedContainer(key: ValueKey('person-ring-$i'), duration: d, curve: kOut, decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: sel ? kSun : kPaper.withValues(alpha: 0.16), width: sel ? 3 : 1))))),
+        PositionedDirectional(top: 0, end: 0, child: AnimatedScale(key: ValueKey('person-tick-$i'), scale: sel ? 1 : 0, duration: rm ? Duration.zero : const Duration(milliseconds: 320), curve: kSpring,
+            child: Container(width: 24, height: 24, decoration: BoxDecoration(color: kSun, shape: BoxShape.circle, border: Border.all(color: kInk, width: 2)), child: const Icon(Icons.check_rounded, size: 15, color: kInk)))),
+      ])),
+      const SizedBox(height: 6),
+      Text(_photosHe(p.photos), maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(13, w: 600, color: kPaper.withValues(alpha: sel ? 0.95 : 0.7))),
+    ]))));
+  }
+
+  /// People screen on ink: title, a 3-column grid of the shown people (most photos first), hidden people, sensitivity and the actions scroll; the confirm and "without filter" buttons are pinned.
+  /// While busy (regrouping, merging) every action is off and the progress line shows above the buttons. Back only when it was opened from the years or the picks.
   Widget _faces() {
-    final ps = st.people.shown(), sel = _sel ??= {for (final p in ps) if (p.chosen) p.id}, n = sel.length;
+    final pp = st.people, ps = pp.shown(), ids = {for (final p in ps) p.id}, busy = st.busy, hid = pp.shown(hidden: true).length;
+    int? idOf(String k) { final f = pp.face(k); return f != null && ids.contains(f.p) ? f.p : null; }
+    final sel = _sel ??= {for (final p in ps) if (p.chosen) p.cover}; sel.removeWhere((k) => idOf(k) == null); // hidden or gone: no longer marked
+    final on = {for (final k in sel) idOf(k)!}, n = on.length;
+    _wantFaces(ps);
+    void mark(Person p) => setState(() { if (on.contains(p.id)) { sel.removeWhere((k) => idOf(k) == p.id); } else { sel.add(p.cover); } });
+    const sens = ['מפריד יותר', 'רגיל', 'מאחד יותר'];
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      _title('מי יהיה באלבום?', sub: 'הזיהוי נעשה במכשיר בלבד'),
-      const SizedBox(height: 18),
-      Expanded(child: ListView(padding: const EdgeInsets.only(bottom: 12), children: [for (int i = 0; i < ps.length; i++) Pressable(key: ValueKey('face-$i'), onTap: () => setState(() { if (!sel.remove(ps[i].id)) sel.add(ps[i].id); }), child: Padding(padding: const EdgeInsets.symmetric(vertical: 10), child: Row(children: [
-        Icon(sel.contains(ps[i].id) ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded, color: sel.contains(ps[i].id) ? kSun : kPaper.withValues(alpha: 0.5)),
-        const SizedBox(width: 12),
-        Expanded(child: Text('אדם ${i + 1} · ${ps[i].photos} תמונות', style: tx(15, w: 600))),
-      ])))])),
-      Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: BrandButton(n == 1 ? 'המשך עם אדם אחד' : 'המשך עם $n אנשים', onTap: n == 0 || st.busy ? null : () => st.confirmPeople({...sel}))),
+      Expanded(child: ListView(key: const ValueKey('people-list'), padding: const EdgeInsets.only(top: 4, bottom: 16), children: [
+        if (st.peopleFrom != null) Align(alignment: AlignmentDirectional.centerStart, child: TextButton.icon(onPressed: busy ? null : st.closePeople, style: TextButton.styleFrom(foregroundColor: kPaper.withValues(alpha: 0.8)), icon: const Icon(Icons.arrow_back_rounded, size: 20), label: Text('חזרה', style: tx(14, w: 600)))),
+        _title('מי יהיה באלבום?', sub: 'הזיהוי נעשה במכשיר בלבד'),
+        const SizedBox(height: 18),
+        for (int r = 0; r < ps.length; r += 3) Padding(padding: const EdgeInsets.only(bottom: 10), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          for (int j = r; j < r + 3; j++) Expanded(child: j < ps.length ? Center(child: _personCell(ps[j], j, on.contains(ps[j].id), busy ? null : () => mark(ps[j]))) : const SizedBox.shrink()),
+        ])),
+        if (hid > 0) Center(child: TextButton(onPressed: busy ? null : st.unhidePeople, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('הציגו $hid מוסתרים', style: tx(14, w: 700)))),
+        const SizedBox(height: 12),
+        Text('רגישות', style: tx(14, w: 700)),
+        const SizedBox(height: 8),
+        IgnorePointer(ignoring: busy, child: Opacity(opacity: busy ? 0.4 : 1, child: Wrap(spacing: 8, runSpacing: 8, children: [for (int i = 0; i < sens.length; i++) Pill(sens[i], selected: pp.sens == i, onTap: () => st.setSens(i))]))),
+        const SizedBox(height: 18),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          BrandButton('איחוד', ghost: true, icon: Icons.merge_rounded, onTap: busy || n < 2 ? null : () => _confirmMerge(on)),
+          BrandButton('הסתרה', ghost: true, icon: Icons.visibility_off_rounded, onTap: busy || n < 1 ? null : () => st.hidePeople({...on})),
+          BrandButton('בחרו הכול', ghost: true, icon: Icons.done_all_rounded, onTap: busy || ps.isEmpty ? null : () => setState(() => sel..clear()..addAll([for (final p in ps) p.cover]))),
+        ]),
+      ])),
+      // Busy: a running bar and the msg line; under reduced motion a still hourglass instead of the bar.
+      if (busy) Padding(key: const ValueKey('people-busy'), padding: const EdgeInsets.only(top: 6), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (!reduceMotion(context)) const ClipRRect(borderRadius: BorderRadius.all(Radius.circular(8)), child: LinearProgressIndicator(minHeight: 4)),
+        Padding(padding: const EdgeInsets.only(top: 6), child: Row(children: [
+          if (reduceMotion(context)) const Padding(padding: EdgeInsetsDirectional.only(end: 8), child: Icon(Icons.hourglass_top_rounded, size: 18, color: kSun)),
+          Expanded(child: Text(st.msg.isEmpty ? 'רגע...' : st.msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13, w: 600, color: kPaper.withValues(alpha: 0.8)))),
+        ])),
+      ])),
+      Padding(padding: const EdgeInsets.only(top: 8), child: BrandButton(n == 0 ? 'המשך' : n == 1 ? 'המשך עם אדם אחד' : 'המשך עם $n אנשים', key: const ValueKey('people-go'), onTap: n == 0 || busy ? null : () => st.confirmPeople({...on}))),
+      Center(child: TextButton(onPressed: busy ? null : st.skipPeople, style: TextButton.styleFrom(foregroundColor: kPaper.withValues(alpha: 0.72)), child: Text('המשיכו בלי סינון', style: tx(14, w: 600)))),
     ]);
   }
+
+  /// Asks before merging the marked people into one.
+  void _confirmMerge(Set<int> ids) => showDialog(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('לאחד את ${ids.length} האנשים שסומנו לאדם אחד?', style: dx(22, color: kInk, h: 1.25)),
+      actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('ביטול', style: dx(16, color: kInk))), TextButton(onPressed: () { Navigator.pop(c); st.mergePeople({...ids}); }, child: Text('אחדו', style: dx(16, color: kInk)))])));
 
   /// One score row of the reason screen: label, a bar that fills in a 60ms stagger ([i]) in the existing [scoreColor], and the value. A null value (not measured) shows 'לא נמדד' instead of an empty bar.
   Widget _bar(String t, num? v, {String? suffix, int i = 0}) => Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: Row(children: [
@@ -976,7 +1086,7 @@ class _HomeState extends State<Home> {
     final peers = st.analyzed.where((s) => s.year == y && !identical(s, p.s)).toList();
     int minD = 64; for (final o in peers) { final d = Analyzer.hd(o.hash, p.s.hash); if (d < minD) minD = d; }
     final uniq = peers.isEmpty ? 100 : (minD * 100 / 12).clamp(0, 100);
-    final s = p.s; final r = p.r;
+    final s = p.s; final r = p.r, inPic = st.people.peopleIn(s.a.id), who = [for (final x in st.people.shown()) if (inPic.contains(x.id)) x]; // who: the shown people in the photo
     final d = reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 420);
     Navigator.of(context).push(PageRouteBuilder<void>(opaque: false, barrierDismissible: true, barrierColor: kInk.withValues(alpha: 0.55), barrierLabel: 'סגור', transitionDuration: d, reverseTransitionDuration: d,
       transitionsBuilder: (_, a, __, ch) => SlideTransition(position: Tween(begin: const Offset(0, 1), end: Offset.zero).animate(CurvedAnimation(parent: a, curve: kOut, reverseCurve: kOut.flipped)), child: ch),
@@ -991,6 +1101,10 @@ class _HomeState extends State<Home> {
               const SizedBox(width: 14),
               Expanded(child: Padding(padding: const EdgeInsets.only(bottom: 3), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(r.caption, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(16, w: 700, h: 1.25)), Text('שנה $y${r.scene.isNotEmpty ? ' · ${r.scene}' : ''}', style: tx(12.5, color: kMut))]))),
             ]),
+            if (who.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 16), child: Row(children: [
+              Text('מי בתמונה', style: tx(13, w: 700, color: kMut)), const SizedBox(width: 10),
+              Expanded(child: Align(alignment: AlignmentDirectional.centerStart, child: _faceRow(who, who.length == 1 ? 'אדם אחד' : '${who.length} אנשים', key: const ValueKey('why-people'), size: 34))),
+            ])),
             const SizedBox(height: 22),
             Text('למה נבחרה?', style: dx(20, color: kInk)),
             const SizedBox(height: 6),
@@ -1052,6 +1166,7 @@ class _HomeState extends State<Home> {
       final hs = [for (int i = 0; i < ys.length; i++) (i == 0 ? top : 0.0) + (st.results[ys[i]]!.isEmpty ? 190.0 : heroH - _kOver + _kRail + _kGap)];
       final head = Padding(padding: EdgeInsets.fromLTRB(16, top, 16, 0), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _personRow(),
+        if (st.usePeople && !st.busy && st.scannedCount < st.scanTotal) _scanMoreRow(),
         if (st.newCount > 0 && !st.busy) Padding(padding: const EdgeInsets.only(top: 8), child: Container(key: const ValueKey('new-row'), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), constraints: const BoxConstraints(minHeight: 46), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
             child: Row(children: [const Icon(Icons.add_photo_alternate_rounded, size: 18, color: kSun), const SizedBox(width: 8), Expanded(child: Text('נוספו ${st.newCount} תמונות חדשות', maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13.5, w: 600, color: kPaper))),
               TextButton(onPressed: st.scan, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('עדכנו', style: tx(13, w: 700)))]))),
@@ -1085,13 +1200,23 @@ class _HomeState extends State<Home> {
     });
   }
 
-  /// People filter on a frosted strip over the first photo: whether the picks are filtered by the chosen people, and a way to choose or change them.
+  /// People row on a frosted strip over the first photo. With a chosen set (filter on): their faces and "החליפו"; without one and with at least two shown people: "בחרו אנשים".
   Widget _personRow() => ClipRRect(borderRadius: BorderRadius.circular(20), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: Container(
       constraints: const BoxConstraints(minHeight: 46), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.32), border: Border.all(color: kPaper.withValues(alpha: 0.14)), borderRadius: BorderRadius.circular(20)),
-      child: Builder(builder: (_) { final ch = st.usePeople && st.people.chosenIds().isNotEmpty; return Row(children: [
-        Expanded(child: Text(ch ? 'מסוננות לפי האנשים שבחרתם' : 'ללא סינון לפי אדם', maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.86)))),
-        if (st.peopleReady && (ch || st.people.shown().length >= 2)) TextButton(onPressed: st.busy ? null : st.openPeople, style: TextButton.styleFrom(foregroundColor: kSun), child: Text(ch ? 'החליפו' : 'בחרו אנשים', style: tx(13, w: 700))),
+      child: Builder(builder: (_) { final ch = st.usePeople ? _chosen() : const <Person>[]; return Row(children: [
+        if (ch.isEmpty) Expanded(child: Text('ללא סינון לפי אדם', maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.86))))
+        else ...[
+          Text('מסוננות לפי', maxLines: 1, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.86))),
+          const SizedBox(width: 8),
+          Expanded(child: Align(alignment: AlignmentDirectional.centerStart, child: _faceRow(ch, _countPeople(ch.length), key: const ValueKey('people-row'), size: 24))),
+        ],
+        if (st.peopleReady && (ch.isNotEmpty || st.people.shown().length >= 2)) TextButton(onPressed: st.busy ? null : st.openPeople, style: TextButton.styleFrom(foregroundColor: kSun), child: Text(ch.isNotEmpty ? 'החליפו' : 'בחרו אנשים', style: tx(13, w: 700))),
       ]); }))));
+
+  /// With the people filter on and photos of the chosen years not analysed yet: how many were, and "סרקו עוד". Hidden while busy.
+  Widget _scanMoreRow() => Padding(padding: const EdgeInsets.only(top: 8), child: Container(key: const ValueKey('more-row'), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), constraints: const BoxConstraints(minHeight: 46), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
+      child: Row(children: [const Icon(Icons.image_search_rounded, size: 18, color: kSun), const SizedBox(width: 8), Expanded(child: Text('נסרקו ${st.scannedCount} מתוך ${st.scanTotal} תמונות', maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13.5, w: 600, color: kPaper))),
+        TextButton(onPressed: st.scanMore, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('סרקו עוד', style: tx(13, w: 700)))])));
 
   /// One year of the feed, [h] tall. [lead] is extra photo height above the hero (the first section runs up under the header, chips and person row). Ken Burns runs only while [act] points at this section.
   Widget _section(int y, int si, double h, double heroH, double lead, ValueListenable<int> act) {

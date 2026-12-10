@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +12,7 @@ import 'package:smileyon_app/cache.dart';
 import 'package:smileyon_app/layouts_data.dart';
 import 'package:smileyon_app/main.dart';
 import 'package:smileyon_app/pages.dart';
+import 'package:smileyon_app/people.dart';
 import 'package:smileyon_app/score.dart';
 import 'package:smileyon_app/ui.dart';
 import 'demo.dart';
@@ -272,14 +274,138 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('people: taps mark people, the button confirms the marked ones', (t) async {
+  // ---- People screen and people rows (demo people: 87, 54, 31, 12 photos shown, the one in 4 hidden; nobody chosen).
+  Finder cell(int i) => find.byKey(ValueKey('person-$i'));
+  BrandButton btn(WidgetTester t, String l) => t.widget<BrandButton>(find.widgetWithText(BrandButton, l));
+  BrandButton go(WidgetTester t) => t.widget<BrandButton>(find.byKey(const ValueKey('people-go')));
+  Future<void> tapText(WidgetTester t, String l) async { await t.ensureVisible(find.text(l)); await t.pumpAndSettle(); await t.tap(find.text(l)); await t.pumpAndSettle(); }
+
+  testWidgets('people: the grid shows the shown people by photo count; taps mark, the button confirms the marked ones', (t) async {
     phoneView(t); final st = demo(Stage.faces); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
-    final ps = st.people.shown(); expect(ps.length, greaterThanOrEqualTo(2)); expect(find.byKey(ValueKey('face-${ps.length - 1}')), findsOneWidget);
-    expect(t.widget<BrandButton>(find.widgetWithText(BrandButton, 'המשך עם 0 אנשים')).onTap, isNull);
-    await t.tap(find.byKey(const ValueKey('face-0'))); await t.pumpAndSettle(); expect(find.text('המשך עם אדם אחד'), findsOneWidget);
-    await t.tap(find.byKey(const ValueKey('face-1'))); await t.pumpAndSettle();
+    expect(find.text('מי יהיה באלבום?'), findsOneWidget); expect(find.text('הזיהוי נעשה במכשיר בלבד'), findsOneWidget);
+    final ps = st.people.shown(); expect([for (final p in ps) p.photos], [87, 54, 31, 12]);
+    for (int i = 0; i < 4; i++) { expect(find.descendant(of: cell(i), matching: find.text('${ps[i].photos} תמונות')), findsOneWidget); }
+    expect(cell(4), findsNothing);
+    expect(t.getCenter(cell(0)).dx, greaterThan(t.getCenter(cell(1)).dx)); expect(t.getCenter(cell(1)).dx, greaterThan(t.getCenter(cell(2)).dx)); expect(t.getCenter(cell(3)).dy, greaterThan(t.getCenter(cell(0)).dy)); // RTL, 3 a row
+    expect(go(t).onTap, isNull);
+    await t.tap(cell(0)); await t.pump(); expect(go(t).label, 'המשך עם אדם אחד'); expect(go(t).onTap, isNotNull);
+    await t.tap(cell(2)); await t.pump(); expect(go(t).label, 'המשך עם 2 אנשים');
+    await t.tap(cell(0)); await t.pump(); expect(go(t).label, 'המשך עם אדם אחד'); await t.tap(cell(0)); await t.pump();
     await t.tap(find.text('המשך עם 2 אנשים')); await t.pumpAndSettle();
-    expect(st.calls, contains('confirmPeople')); expect(st.people.chosenIds(), {ps[0].id, ps[1].id}); expect(st.usePeople, isTrue);
+    expect(st.calls, contains('confirmPeople')); expect(st.people.chosenIds(), {ps[0].id, ps[2].id});
+  });
+
+  testWidgets('people: a selected face gets the sun ring and a check, and says so to the screen reader', (t) async {
+    phoneView(t); final st = demo(Stage.faces); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    final h = t.ensureSemantics();
+    expect(find.bySemanticsLabel('אדם, 87 תמונות'), findsOneWidget);
+    await t.tap(cell(0)); await t.pump();
+    expect(find.bySemanticsLabel('אדם, 87 תמונות, נבחר'), findsOneWidget);
+    expect(t.widget<AnimatedScale>(find.byKey(const ValueKey('person-tick-0'))).scale, 1); expect(t.widget<AnimatedScale>(find.byKey(const ValueKey('person-tick-1'))).scale, 0);
+    expect(((t.widget<AnimatedContainer>(find.byKey(const ValueKey('person-ring-0'))).decoration as BoxDecoration).border as Border).top.color, kSun);
+    expect(t.getSize(cell(0)).height, greaterThanOrEqualTo(48)); expect(t.getSize(cell(0)).width, greaterThanOrEqualTo(48));
+    h.dispose();
+  });
+
+  testWidgets('people: merge needs two marked people and asks first; cancel does nothing', (t) async {
+    phoneView(t); final st = demo(Stage.faces); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(cell(0)); await t.pump(); expect(btn(t, 'איחוד').onTap, isNull); expect(btn(t, 'הסתרה').onTap, isNotNull);
+    await t.tap(cell(1)); await t.pump(); expect(btn(t, 'איחוד').onTap, isNotNull);
+    await tapText(t, 'איחוד'); expect(find.text('לאחד את 2 האנשים שסומנו לאדם אחד?'), findsOneWidget);
+    await t.tap(find.text('ביטול')); await t.pumpAndSettle(); expect(find.text('לאחד את 2 האנשים שסומנו לאדם אחד?'), findsNothing); expect(st.calls, isNot(contains('mergePeople'))); expect(st.people.shown().length, 4);
+    await tapText(t, 'איחוד'); await t.tap(find.text('אחדו')); await t.pumpAndSettle();
+    expect(st.calls, contains('mergePeople')); expect(st.people.shown().length, 3); expect(st.people.shown().first.photos, 87);
+    expect(go(t).label, 'המשך עם אדם אחד'); // the merged person stays marked, under its new id
+  });
+
+  testWidgets('people: hide, show hidden, select all, sensitivity', (t) async {
+    phoneView(t); final st = demo(Stage.faces); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(btn(t, 'הסתרה').onTap, isNull); expect(t.widget<Pill>(find.widgetWithText(Pill, 'רגיל')).selected, isTrue); expect(find.text('רגישות'), findsOneWidget);
+    await tapText(t, 'הציגו 1 מוסתרים'); expect(st.calls, contains('unhidePeople')); expect(st.people.shown().length, 5); expect(find.textContaining('מוסתרים'), findsNothing);
+    await t.ensureVisible(cell(0)); await t.tap(cell(0)); await t.pump(); await tapText(t, 'הסתרה');
+    expect(st.calls, contains('hidePeople')); expect(st.people.shown().length, 4); expect(st.people.shown().first.photos, 54); expect(find.text('הציגו 1 מוסתרים'), findsOneWidget); expect(go(t).onTap, isNull);
+    await tapText(t, 'בחרו הכול'); expect(go(t).label, 'המשך עם 4 אנשים');
+    await tapText(t, 'מאחד יותר'); expect(st.calls, contains('setSens')); expect(st.people.sens, 2); expect(t.widget<Pill>(find.widgetWithText(Pill, 'מאחד יותר')).selected, isTrue);
+    expect(go(t).label, 'המשך עם 4 אנשים');
+  });
+
+  testWidgets('people: the marks follow the people when a regrouping changes their ids', (t) async {
+    phoneView(t); final st = demo(Stage.faces); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(cell(0)); await t.tap(cell(1)); await t.pump();
+    st.people.merge({st.people.shown()[2].id, st.people.shown()[3].id}); st.people.recluster(); st.notifyListeners(); await t.pumpAndSettle(); // new ids for everyone
+    await tapText(t, 'המשך עם 2 אנשים');
+    expect({for (final p in st.people.shown()) if (p.chosen) p.photos}, {87, 54});
+  });
+
+  testWidgets('people: while busy every action is off and the progress line shows', (t) async {
+    phoneView(t); final st = demo(Stage.faces); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(cell(0)); await t.tap(cell(1)); await t.pump();
+    st..busy = true..msg = 'מסדר מחדש את האנשים לפי הרגישות שנבחרה...'..notifyListeners(); await t.pumpAndSettle();
+    expect(find.text(st.msg), findsOneWidget); expect(find.byKey(const ValueKey('people-busy')), findsOneWidget);
+    expect(go(t).onTap, isNull); expect(btn(t, 'איחוד').onTap, isNull); expect(btn(t, 'הסתרה').onTap, isNull); expect(btn(t, 'בחרו הכול').onTap, isNull);
+    await t.tap(cell(2), warnIfMissed: false); await t.pump();
+    await t.ensureVisible(find.text('מאחד יותר')); await t.tap(find.text('מאחד יותר'), warnIfMissed: false); await t.pump();
+    await t.ensureVisible(find.text('הציגו 1 מוסתרים')); await t.tap(find.text('הציגו 1 מוסתרים'), warnIfMissed: false); await t.pump();
+    await t.tap(find.text('המשיכו בלי סינון'), warnIfMissed: false); await t.pump();
+    expect(st.calls.where((c) => c != 'personCovers'), isEmpty);
+    st..busy = false..msg = ''..notifyListeners(); await t.pumpAndSettle(); expect(go(t).label, 'המשך עם 2 אנשים'); expect(find.byKey(const ValueKey('people-busy')), findsNothing);
+  });
+
+  testWidgets('people: as a step of a scan, "continue without filter" turns the filter off and ranks; there is no back', (t) async {
+    phoneView(t); final st = demo(Stage.faces); st.people.on = true; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('חזרה'), findsNothing);
+    await tapText(t, 'המשיכו בלי סינון'); expect(st.calls, containsAllInOrder(['setUsePeople', 'rank'])); expect(st.usePeople, isFalse); expect(st.calls, isNot(contains('confirmPeople')));
+  });
+
+  testWidgets('people: opened from the results, back returns there unchanged', (t) async {
+    phoneView(t); final st = demo(Stage.results); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.text('בחרו אנשים')); await t.pumpAndSettle(); expect(st.stage, Stage.faces);
+    await t.tap(cell(0)); await t.pump();
+    await t.tap(find.text('חזרה')); await t.pumpAndSettle();
+    expect(st.stage, Stage.results); expect(st.results.keys, [2024, 2023]); expect(st.people.chosenIds(), isEmpty); expect(st.calls.where((c) => c != 'personCovers'), ['openPeople']);
+  });
+
+  testWidgets('people: opened from the years, "continue without filter" goes back with the filter off, nothing ranked', (t) async {
+    phoneView(t); final st = demo(Stage.years); st.people..on = true..choose({st.people.shown().first.id}); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await tapText(t, 'החליפו'); expect(st.calls, contains('openPeople')); expect(st.stage, Stage.faces); expect(go(t).label, 'המשך עם אדם אחד'); // starts from the chosen set
+    await tapText(t, 'המשיכו בלי סינון'); expect(st.calls, contains('setUsePeople')); expect(st.calls, isNot(contains('rank'))); expect(st.stage, Stage.years); expect(st.usePeople, isFalse);
+  });
+
+  testWidgets('years: the people toggle lines and the chosen people row', (t) async {
+    phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('סינון לפי אנשים'), findsOneWidget);
+    st.people.on = true; st.notifyListeners(); await t.pumpAndSettle(); expect(find.text('האנשים ייבחרו אחרי הסריקה'), findsOneWidget); expect(find.text('החליפו'), findsNothing);
+    st.people.choose({for (final p in st.people.shown()) p.id}); st.notifyListeners(); await t.pumpAndSettle();
+    expect(find.text('האנשים ייבחרו אחרי הסריקה'), findsNothing); expect(find.byKey(const ValueKey('people-row')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const ValueKey('people-row')), matching: find.byKey(const ValueKey('face-img'))), findsNWidgets(4));
+    st.notifyListeners(); await t.pumpAndSettle(); expect(st.calls.where((c) => c == 'personCovers').length, 1); // loaded once, not on every rebuild
+    await tapText(t, 'החליפו'); expect(st.calls, contains('openPeople'));
+    st..stage = Stage.years..peopleReady = false..notifyListeners(); await t.pumpAndSettle();
+    expect(find.text('זיהוי אנשים לא זמין במכשיר הזה'), findsOneWidget); expect(t.widget<Switch>(find.byType(Switch)).onChanged, isNull);
+  });
+
+  testWidgets('the people row shows up to five faces, then +N; a missing face is a neutral circle', (t) async {
+    phoneView(t); final st = demo(Stage.results);
+    final pp = st.people; for (int j = 0; j < 4; j++) { for (int k = 0; k < 3; k++) { pp.add('demo-extra-$k-$j', [FaceRec(b: [0.1, 0.1, 0.3, 0.3], e: quantize(Float32List(128)..[125 + k] = 1..[(k * 7 + j) % 125] = 0.05), q: 50)]); } }
+    pp..recluster()..unhideAll(); pp..on = true..choose({for (final p in pp.shown()) p.id});
+    final n = pp.chosenIds().length; expect(n, greaterThan(5));
+    await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    final row = find.byKey(const ValueKey('people-row'));
+    expect(find.descendant(of: row, matching: find.byKey(const ValueKey('face-img'))), findsNWidgets(5)); expect(find.descendant(of: row, matching: find.text('+${n - 5}')), findsOneWidget);
+    expect(find.text('החליפו'), findsOneWidget); expect(find.text('בחרו אנשים'), findsNothing);
+    final s2 = _NoCovers(); final d = demo(Stage.results); s2..stage = d.stage..token = d.token..yearCounts = d.yearCounts..all = d.all..faceStore = d.faceStore..peopleReady = true; s2.chosenYears.addAll(d.chosenYears); s2.results.addAll(d.results);
+    s2.people..on = true..choose({s2.people.shown().first.id});
+    await t.pumpWidget(host(s2, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull);
+    expect(find.descendant(of: find.byKey(const ValueKey('people-row')), matching: find.byIcon(Icons.person_rounded)), findsOneWidget);
+  });
+
+  testWidgets('results: the scan coverage row shows with the filter on, scans more, and hides while busy or with the filter off', (t) async {
+    phoneView(t); final st = demo(Stage.results)..demoScanned = 240..demoTotal = 1459; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.textContaining('נסרקו'), findsNothing); expect(find.text('סרקו עוד'), findsNothing);
+    st.people.on = true; st.notifyListeners(); await t.pumpAndSettle();
+    expect(find.text('נסרקו 240 מתוך 1459 תמונות'), findsOneWidget); await t.tap(find.text('סרקו עוד')); expect(st.calls, contains('scanMore'));
+    st..busy = true..notifyListeners(); await t.pumpAndSettle(); expect(find.text('סרקו עוד'), findsNothing);
+    st..busy = false..demoScanned = 1459..notifyListeners(); await t.pumpAndSettle(); expect(find.textContaining('נסרקו'), findsNothing);
   });
 
   testWidgets('a very long msg stays on one or two lines without overflow', (t) async {
@@ -336,6 +462,18 @@ void main() {
     expect(find.text('התאמה לאדם'), findsNothing); expect(find.text('${p.s.sharp}'), findsWidgets); expect(find.text('${(p.s.smile! * 100).round()}'), findsWidgets);
     expect(find.textContaining('הציון הסופי = ציון הסוכן'), findsOneWidget);
     final fills = t.widgetList<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).toList(); expect(fills.length, 7); expect(fills.first.value, closeTo(0.96, 1e-9)); expect(fills.first.color, scoreColor(96));
+  });
+
+  testWidgets('the reason screen shows who is in the photo, and no person-match bar', (t) async {
+    phoneView(t); final st = demo(Stage.results); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    final p = st.results[2024]!.first; expect(st.people.peopleIn(p.s.a.id), isNotEmpty);
+    await t.tap(badge()); await t.pumpAndSettle();
+    expect(find.text('מי בתמונה'), findsOneWidget); expect(find.text('התאמה לאדם'), findsNothing);
+    final shown = {for (final x in st.people.shown()) x.id}.intersection(st.people.peopleIn(p.s.a.id)).length;
+    expect(find.descendant(of: find.byKey(const ValueKey('why-people')), matching: find.byKey(const ValueKey('face-img'))), findsNWidgets(shown));
+    await t.tap(find.byKey(const ValueKey('why-close'))); await t.pumpAndSettle();
+    st.results[2024]![0] = Pick(demoShot(500, 2024), p.r, p.thumb, p.score); st.notifyListeners(); await t.pumpAndSettle();
+    await t.tap(badge()); await t.pumpAndSettle(); expect(find.text('למה נבחרה?'), findsOneWidget); expect(find.text('מי בתמונה'), findsNothing);
   });
 
   testWidgets('the reason screen shows an unmeasured smile as not measured, and the final score', (t) async {
@@ -497,6 +635,22 @@ void main() {
     });
   }
 
+  testWidgets('people screen, merge dialog and the new rows do not overflow at 320x568 x1.3; nothing animates under reduced motion', (t) async {
+    const sz = Size(320, 568); phoneView(t, size: sz);
+    final st = demo(Stage.faces); await t.pumpWidget(host(st, size: sz, textScale: 1.3, reduce: true)); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: 'people screen');
+    await t.tap(cell(0)); await t.tap(cell(1)); await t.pumpAndSettle(); expect(t.hasRunningAnimations, isFalse, reason: 'marking under reduced motion');
+    st..busy = true..msg = 'מסדר מחדש את האנשים לפי הרגישות שנבחרה...'..notifyListeners(); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: 'people screen busy');
+    st..busy = false..msg = ''..notifyListeners(); await t.pumpAndSettle();
+    await t.scrollUntilVisible(find.text('איחוד'), 120, scrollable: find.descendant(of: find.byKey(const ValueKey('people-list')), matching: find.byType(Scrollable)).first); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: 'people screen scrolled');
+    await t.tap(find.text('איחוד')); await t.pumpAndSettle(); expect(find.text('לאחד את 2 האנשים שסומנו לאדם אחד?'), findsOneWidget); expect(t.takeException(), isNull, reason: 'merge dialog');
+    await t.tap(find.text('ביטול')); await t.pumpAndSettle(); await t.pumpWidget(const SizedBox());
+    final y = demo(Stage.years); y.people..on = true..choose({for (final p in y.people.shown()) p.id}); await t.pumpWidget(host(y, size: sz, textScale: 1.3, reduce: true)); await t.pumpAndSettle();
+    await t.scrollUntilVisible(find.byKey(const ValueKey('people-row')), 200, scrollable: find.descendant(of: find.byType(ListView).first, matching: find.byType(Scrollable)).first); await t.pumpAndSettle(); expect(t.takeException(), isNull, reason: 'years people row');
+    final r = demo(Stage.results)..demoScanned = 240..demoTotal = 1459; r.people..on = true..choose({for (final p in r.people.shown()) p.id});
+    await t.pumpWidget(host(r, size: sz, textScale: 1.3, reduce: true)); await t.pumpAndSettle(); expect(find.text('נסרקו 240 מתוך 1459 תמונות'), findsOneWidget); expect(t.takeException(), isNull, reason: 'results people and scan rows');
+    await t.drag(find.byKey(const ValueKey('hero-2024')), const Offset(0, -160)); await t.pumpAndSettle(); await t.tap(badge()); await t.pumpAndSettle(); expect(find.text('מי בתמונה'), findsOneWidget); expect(t.takeException(), isNull, reason: 'reason screen people');
+  });
+
   testWidgets('reduced motion: nothing keeps animating on any screen', (t) async {
     phoneView(t);
     for (final s in Stage.values) for (final tab in [0, 1, 2, 3]) {
@@ -634,3 +788,6 @@ class _Signin extends AppState {
   @override Future<void> openSignin() async => calls.add('openSignin');
   @override Future<void> loadAlbum() async => calls.add('loadAlbum');
 }
+
+/// DEMO state whose face crops never load (a missing cover must show the neutral circle).
+class _NoCovers extends DemoState { @override Future<Map<int, Uint8List>> personCovers(List<Person> ps) async => const {}; }

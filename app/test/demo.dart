@@ -44,6 +44,25 @@ class DemoState extends AppState {
   @override Future<void> unhidePeople() async { calls.add('unhidePeople'); people.unhideAll(); notifyListeners(); }
   @override Future<void> setSens(int s) async { calls.add('setSens'); people.sens = s; people.recluster(); notifyListeners(); }
   @override Future<Map<int, Uint8List>> personCovers(List<Person> ps) async { calls.add('personCovers'); return {for (final p in ps) p.id: demoPng(p.id + 3, w: 40, h: 40)}; }
+  /// Demo values for the scan coverage row of the results (null: the real count from the gallery).
+  int? demoScanned, demoTotal;
+  @override int get scannedCount => demoScanned ?? super.scannedCount;
+  @override int get scanTotal => demoTotal ?? super.scanTotal;
+}
+
+/// Photo counts of the five fictional demo people (see [demoPeople]).
+const kDemoCounts = [87, 54, 31, 12, 4];
+
+/// Five fictional demo people in 87, 54, 31, 12 and 4 photos, from synthetic vectors (see demoVector); the one in 4 photos is hidden, nobody is chosen.
+/// Demo person k is in the photos demo-(100+j) for j below its count, so the demo results picks (demo-109..114) have people in them. Never saved: the store has no path.
+FaceStore demoPeople() {
+  final f = FaceStore(''), pp = f.people;
+  for (int j = 0; j < kDemoCounts.first; j++) {
+    final ks = [for (int k = 0; k < kDemoCounts.length; k++) if (j < kDemoCounts[k]) k];
+    pp.add('demo-${100 + j}', [for (int i = 0; i < ks.length; i++) FaceRec(b: [0.04 + i * 0.19, 0.2, 0.2 + i * 0.19, 0.5], e: quantize(demoVector(ks[i], j)), smile: 0.8, eyes: 0.9, q: 100.0 - i)]);
+  }
+  pp.finish(); pp.hide({for (final p in pp.shown()) if (p.photos == kDemoCounts.last) p.id});
+  return f;
 }
 
 /// Fictional demo people: the synthetic faces of [shots] grouped (see demoVector). Never saved: the store has no path.
@@ -88,7 +107,7 @@ DemoState demo(Stage s, {int tab = 0}) {
   int n = 0;
   st.all = [for (final y in [2024, 2023, 2022]) for (int i = 0; i < 4; i++) demoShot(n++, y)];
   if (s != Stage.login && s != Stage.years) { st.analyzed = st.all.where((x) => st.chosenYears.contains(x.year)).toList(); st.facesSeen = st.analyzed.where((x) => x.faces > 0).length; }
-  st..faceStore = demoFaces(st.all)..peopleReady = true;
+  st..faceStore = demoPeople()..peopleReady = true;
   if (s == Stage.results) {
     const scores = [96, 91, 89];
     for (final y in [2024, 2023]) {
