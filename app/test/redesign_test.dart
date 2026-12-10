@@ -532,12 +532,17 @@ void main() {
     final st = AppState(), c = ScanCache(''), s = demoShot(100, 2024), pk = shortKey(kPromptHe); // demo-100 has faces of the demo people (smile 0.8, eyes 0.9); the shot's own values are 0.6 and 0.8
     c.putShot(s.a.id, s.toRec()); c.putRank(s.a.id, RankRec(p: pk, score: 90, faces: 0)); c.last = LastRun([2024], {2024: [LastPick(s.a.id, 'u/demo/1.jpg', nowSec())]}, filtered: true);
     st..all = [s]..yearCounts = {2024: 1}..faceStore = demoPeople()..cache = c; st.people..on = true..choose({st.people.shown().first.id}); // the store is there, the load has not ended: peopleReady false
-    expect(await st.restore(), isTrue); final before = st.results[2024]!.single;
-    expect(before.score, finalScore(agentScore: 90, agentSmile: null, agentEyes: null, devSmile: s.smile, devEyes: s.eyes, hasFaces: true));
-    st.peopleReady = true; st.rescorePicks(); final after = st.results[2024]!.single;
-    expect(after.score, finalScore(agentScore: 90, agentSmile: null, agentEyes: null, devSmile: 0.8, devEyes: 0.9, hasFaces: true)); expect(after.score, isNot(before.score));
-    expect(after.obj, 'u/demo/1.jpg'); expect(after.s, same(s)); expect(st.stage, Stage.results);
-    final again = st.results[2024]!.single; st.rescorePicks(); expect(st.results[2024]!.single, same(again), reason: 'once only');
+    expect(await st.restore(), isTrue); final p = st.results[2024]!.single, s0 = p.score;
+    expect(s0, finalScore(agentScore: 90, agentSmile: null, agentEyes: null, devSmile: s.smile, devEyes: s.eyes, hasFaces: true));
+    st..peopleReady = true..busy = true; st.rescorePicks(); expect(p.score, s0, reason: 'held back while busy (an upload may hold these picks)');
+    st.busy = false; st.rescorePicks(); expect(st.results[2024]!.single, same(p), reason: 'the same Pick object, updated in place');
+    final s1 = finalScore(agentScore: 90, agentSmile: null, agentEyes: null, devSmile: 0.8, devEyes: 0.9, hasFaces: true); expect(p.score, s1); expect(s1, isNot(s0));
+    expect(p.obj, 'u/demo/1.jpg'); expect(st.stage, Stage.results);
+    p.score = 1; st.rescorePicks(); expect(p.score, 1, reason: 'once only');
+    // the people load ends while restore awaits its thumbnails: restore itself rescores at its end
+    final st2 = AppState(), c2 = ScanCache(''); c2.putShot(s.a.id, s.toRec()); c2.putRank(s.a.id, RankRec(p: pk, score: 90, faces: 0)); c2.last = LastRun([2024], {2024: [LastPick(s.a.id)]}, filtered: true);
+    st2..all = [s]..yearCounts = {2024: 1}..faceStore = demoPeople()..cache = c2; st2.people..on = true..choose({st2.people.shown().first.id});
+    final f = st2.restore(); st2.peopleReady = true; expect(await f, isTrue); expect(st2.results[2024]!.single.score, s1);
   });
 
   testWidgets('photos whose analysis fails count as scanned for the session, are retried on two later scans, then given up until they change; a scan where everything failed does not count', (t) async {
@@ -558,6 +563,9 @@ void main() {
         final st = await session(healthy: 'demo-ok-$n'); expect(st.scannedCount, 0, reason: 'scan $n: tried again');
         expect(await st.scanAll(), isTrue); expect(st.scannedCount, st.scanTotal, reason: 'the coverage row goes away'); expect(st.cache!.fails('demo-0', 0), n); expect(st.cache!.shot('demo-ok-$n', 0), isNotNull);
         await st.scanAll(); expect(st.cache!.fails('demo-0', 0), n, reason: 'not planned again in the same session');
+        if (n == 1) { // a later scan of the same session that only meets a failing photo still records it: this session analysed something
+          st.all.add(demoShot(9, 2024)); await st.scanAll(); expect(st.cache!.fails('demo-9', 0), 1);
+        }
       }
       final st = await session(); expect(st.scannedCount, st.scanTotal, reason: 'given up after $kFailTries failed scans');
       st.all = [Shot(AssetEntity(id: 'demo-0', typeInt: 1, width: 4000, height: 3000, modifiedDateSecond: 99), DateTime(2024, 3, 3)), ...st.all.skip(1)];

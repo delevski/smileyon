@@ -30,7 +30,7 @@ void main() => runApp(const SmileyApp());
 
 enum Stage { login, years, scanning, faces, ranking, results }
 
-class Pick { final Shot s; final RankRow r; final Uint8List thumb; final double score; Pick(this.s, this.r, this.thumb, this.score); String? obj; int? at; } // at: seconds when obj was uploaded
+class Pick { final Shot s; final RankRow r; final Uint8List thumb; double score; Pick(this.s, this.r, this.thumb, this.score); String? obj; int? at; } // at: seconds when obj was uploaded; score is updated in place by [AppState.rescorePicks]
 
 int nowSec() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
@@ -168,8 +168,8 @@ class AppState extends ChangeNotifier {
     try {
       m = await FaceModel.load(); if (!m.ok || _peopleLate) return;
       final fs = FaceStore('${(await getApplicationDocumentsDirectory()).path}/faces.json'); await fs.load(kFaceModelId); if (_peopleLate) return;
-      Analyzer.model = m; m = null; faceStore = fs; peopleReady = true; _prune(); rescorePicks(); notifyListeners(); // the gallery may have been listed (and the cache pruned) before the faces were there; restored picks of a filtered run get their people scores
-    } catch (_) {} finally { m?.close(); _peopleDone = true; notifyListeners(); }
+      Analyzer.model = m; m = null; faceStore = fs; peopleReady = true; rescorePicks(); notifyListeners(); // restored picks of a filtered run get their people scores
+    } catch (_) {} finally { m?.close(); _peopleDone = true; _prune(); notifyListeners(); } // the gallery may have been listed (and the cache pruned) before the faces were there; a confirmed mass drop waits for this pass
   }
   /// The people load has ended (either way), was given up on, or never started: only then may the years screen say that people recognition is unavailable.
   bool get peopleDone => _peopleDone || _peopleLate || _peopleLoad == null;
@@ -223,7 +223,7 @@ class AppState extends ChangeNotifier {
     for (final s in all) { yearCounts[s.year] = (yearCounts[s.year] ?? 0) + 1; }
     chosenYears..clear()..addAll((yearCounts.keys.toList()..sort((a, b) => b.compareTo(a))).take(6));
     bool back = false; if (results.isEmpty) { try { back = await restore(); } catch (_) { back = false; } } // the last picks first: when they come back, no auto run
-    busy = false; notifyListeners(); if (back) return;
+    busy = false; rescorePicks(); notifyListeners(); if (back) return; // a rescore held back by busy (the people loaded during the restore) runs now
     final sp = await SharedPreferences.getInstance();
     if (all.isNotEmpty && results.isEmpty && !(sp.getBool('autoDone') ?? false)) { _autoRun(); } // the gallery was just listed: no re-list
   }
@@ -241,7 +241,7 @@ class AppState extends ChangeNotifier {
   /// [_relist] for a scan the user started: busy with a message meanwhile, so the scan buttons show as disabled; busy is reset whatever happens.
   Future<void> _relistShown() async {
     busy = true; msg = 'בודק תמונות חדשות בגלריה...'; notifyListeners();
-    try { await _relist(); } finally { busy = false; msg = ''; notifyListeners(); }
+    try { await _relist(); } finally { busy = false; msg = ''; rescorePicks(); notifyListeners(); }
   }
   /// Back in the foreground on the results: re-list the gallery and recount the new photos (no restore, no scan).
   Future<void> onResume() async { if (stage != Stage.results || busy || _listing) return; await _relist(); newCount = _countNew(); notifyListeners(); }
@@ -251,22 +251,27 @@ class AppState extends ChangeNotifier {
     final c = cache, l = c?.last?.filter({for (final s in all) s.a.id}); if (c == null || l == null) return false;
     final byId = {for (final s in all) s.a.id: s};
     // scored as the run that made them: with the chosen people's faces when it was filtered and the filter is on. When the people have not loaded yet, they are scored without them and [rescorePicks] redoes it once the load ends.
-    final r = await restorePicks(l, byId, c, shortKey(kPromptHe), (s) => _rankThumb(s.a), now: nowSec(), people: l.filtered && usePeople ? people : null); if (r.isEmpty) return false;
-    _rescore = l.filtered && !peopleReady;
+    final wp = l.filtered && usePeople; // decided before the await: the people load may end meanwhile
+    final r = await restorePicks(l, byId, c, shortKey(kPromptHe), (s) => _rankThumb(s.a), now: nowSec(), people: wp ? people : null); if (r.isEmpty) return false;
+    _rescore = l.filtered && !wp;
     // every year of the last run that the gallery still has, also those that got no picks (agent out of quota), so "עדכנו" retries them
     chosenYears..clear()..addAll(l.years.where(yearCounts.containsKey))..addAll(r.keys); results..clear()..addAll(r); fYear = null; msg = ''; picksFiltered = l.filtered; // as stored with the run that made the picks (the people row also needs the filter on now)
     if (token != null) { for (final p in r.values.expand((e) => e)) { final o = p.obj; if (o != null) { cart.add(o); imgs[o] = p.thumb; } } }
-    _recount(); _markDups(); newCount = _countNew(); stage = Stage.results; prog = 1; notifyListeners();
+    _recount(); _markDups(); newCount = _countNew(); stage = Stage.results; prog = 1;
+    if (_rescore && peopleReady) rescorePicks(); // the load ended during the await above (held back while busy; loadYears runs it after)
+    notifyListeners();
     return true;
   }
 
   bool _rescore = false; // restored picks of a filtered run were scored before the people loaded
-  /// Restored picks of a filtered run, scored before the people loaded: their scores again from the cached agent rows and the chosen faces ([faceSE]); order, uploads and thumbnails stay.
-  /// Once, after the people load ends; nothing when the filter is off, a scan or ranking runs or ran since (it clears the flag), or there are no picks. No ranking and no network.
+  /// Restored picks of a filtered run, scored before the people loaded: their scores again from the cached agent rows and the chosen faces ([faceSE]), set in place on the same Pick
+  /// objects (an upload holding them keeps writing obj to the picks on screen); order, uploads and thumbnails stay. Once: after the people load ends, or, when that finds busy or a run,
+  /// after the holder of busy releases it (loadYears, re-list, upload, people steps); a scan or ranking clears it instead. Nothing when the filter is off or there are no picks. No ranking and no network.
   @visibleForTesting void rescorePicks() {
-    if (!_rescore) return; _rescore = false; final c = cache; if (c == null || _job.on || !usePeople || results.isEmpty) return;
+    if (!_rescore || busy || _job.on) return; _rescore = false; final c = cache; if (c == null || !usePeople || results.isEmpty) return;
     final pk = shortKey(kPromptHe);
-    for (final y in results.keys.toList()) { results[y] = [for (final p in results[y]!) if (c.rank(p.s.a.id, pk) case final r?) (_pickOf(p.s, r, p.r.i, p.thumb, people)..obj = p.obj..at = p.at) else p]; }
+    for (final p in results.values.expand((e) => e)) { final r = c.rank(p.s.a.id, pk); if (r != null) p.score = _pickOf(p.s, r, p.r.i, p.thumb, people).score; }
+    notifyListeners();
   }
 
   /// Deletes the scan cache and the faces (after the user confirms) and starts over from the years screen; the next scan analyses from scratch.
@@ -306,8 +311,9 @@ class AppState extends ChangeNotifier {
   /// scan cache; a later app start that sees a drop of the same size or larger again (full access, so the photos are really gone) prunes. After a prune that dropped something both files are saved.
   void _prune() {
     if (!_full || all.isEmpty) return; final ids = {for (final s in all) s.a.id}, c = cache, fs = peopleReady ? faceStore : null;
-    final r = pruneCheck({...?c?.shotIds, if (fs != null) ...fs.people.photoIds}, ids, blockedBefore: c?.pruneBlockedAtLoad ?? 0);
+    final keys = {...?c?.shotIds, if (fs != null) ...fs.people.photoIds}, r = pruneCheck(keys, ids, blockedBefore: c?.pruneBlockedAtLoad ?? 0);
     if (!r.ok) { if (c != null && c.pruneBlocked != r.gone) { c.pruneBlocked = r.gone; unawaited(c.save()); } return; }
+    if (!peopleDone && !pruneCheck(keys, ids).ok) return; // a drop allowed only by an earlier block waits until the people load has ended, so both stores are judged and pruned together
     final was = c?.pruneBlocked ?? 0; if (c != null) { c.pruneBlocked = 0; c.pruneBlockedAtLoad = 0; }
     c?.prune(ids); fs?.people.prune(ids);
     if (r.gone > 0 || was > 0) { if (c != null) unawaited(c.save()); if (fs != null) unawaited(fs.save(kFaceModelId)); }
@@ -367,7 +373,7 @@ class AppState extends ChangeNotifier {
     stage = Stage.scanning; fYear = null; prog = 0; _rescore = false; notifyListeners();
     try {
       _recount(); await _peopleUp();
-      final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = _plan(), failed = <Shot>[]; var good = 0;
+      final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = _plan(), failed = <Shot>[];
       for (final y in chosenYears) {
         final ys = {for (final s in all) if (s.year == y) s.a.id: s}, refs = _refs(y);
         for (final id in planScan(year: refs, analyzed: plan, since: yearSince(refs, plan), perYear: per)) { todo.add(ys[id]!); }
@@ -375,11 +381,11 @@ class AppState extends ChangeNotifier {
       for (int i = 0; i < todo.length; i++) {
         msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
         // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [_fail], [isScanned])
-        try { if (await Analyzer.analyze(todo[i])) { good++; final had = _done.contains(todo[i].a.id); _store(todo[i]); if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } else { _failed.add(todo[i].a.id); failed.add(todo[i]); } } catch (_) { _failed.add(todo[i].a.id); failed.add(todo[i]); }
+        try { if (await Analyzer.analyze(todo[i])) { final had = _done.contains(todo[i].a.id); _store(todo[i]); if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } else { _failed.add(todo[i].a.id); failed.add(todo[i]); } } catch (_) { _failed.add(todo[i].a.id); failed.add(todo[i]); }
         if (c != null && (i + 1) % 50 == 0) await c.save();
         if (fs != null && peopleReady && (i + 1) % 200 == 0) unawaited(fs.save(kFaceModelId)); // faces of a long scan survive a killed process; not awaited (saves run in order), so the loop does not wait for the file
       }
-      if (c != null && keepFailures(good)) { for (final s in failed) { c.putFail(s.a.id, s.a.modifiedDateSecond ?? 0); } } // counted towards giving up only when this scan analysed something
+      if (c != null && keepFailures(_tried.length)) { for (final s in failed) { c.putFail(s.a.id, s.a.modifiedDateSecond ?? 0); } } // counted towards giving up only when this session analysed something (_tried: successes only, see _store)
       if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
       if (fs != null && peopleReady) { msg = 'מקבץ את האנשים שזוהו...'; notifyListeners(); try { fs.people = await peopleOff(fs.people, 0); } catch (_) {} await fs.save(kFaceModelId); }
       newCount = _countNew();
@@ -431,7 +437,7 @@ class AppState extends ChangeNotifier {
   Future<void> skipPeople() async {
     if (stage != Stage.faces || busy || _job.on) return; final f = peopleFrom, was = usePeople && people.chosenIds().isNotEmpty, back = f == Stage.years || (f == Stage.results && !was);
     if (back) stage = f!; peopleFrom = null; busy = true; notifyListeners();
-    try { await setUsePeople(false); } finally { busy = false; notifyListeners(); }
+    try { await setUsePeople(false); } finally { busy = false; rescorePicks(); notifyListeners(); }
     if (!back) await rank();
   }
   /// The user's people choice: stored, the filter turns on (off when nobody is chosen), then the picks are ranked again from the analysed photos of the chosen years
@@ -460,7 +466,7 @@ class AppState extends ChangeNotifier {
     final old = fs.people.sens;
     try { if (sens != null) fs.people.sens = sens; fs.people = await peopleOff(fs.people, op, ids); await fs.save(kFaceModelId); }
     catch (_) { fs.people.sens = old; }
-    finally { busy = false; msg = ''; notifyListeners(); }
+    finally { busy = false; msg = ''; rescorePicks(); notifyListeners(); }
   }
   /// Face crops (192px) of the people's covers by cover face key (two people may share an id across regroupings, never a cover key), from the 640px gallery thumbnail;
   /// a cover that fails is left out. Crops are kept for the session by face key.
@@ -572,7 +578,7 @@ class AppState extends ChangeNotifier {
     }
     final cc = cache, last = cc?.last;
     if (cc != null && last != null) { for (final e in results.entries) { for (final p in e.value) { for (final l in last.picks[e.key] ?? const <LastPick>[]) { if (l.id == p.s.a.id && p.obj != null) { l.obj = p.obj; l.at = p.at; } } } } await cc.save(); }
-    upOk = ok; busy = false; upMsg = 'הועלו $ok תמונות' + (fail > 0 ? ', $fail נכשלו. לחצו "העלו שוב" לנסות את אלה שנכשלו' : '') + '. הן ממתינות בענן הפרטי שלכם.'; notifyListeners();
+    upOk = ok; busy = false; rescorePicks(); upMsg = 'הועלו $ok תמונות' + (fail > 0 ? ', $fail נכשלו. לחצו "העלו שוב" לנסות את אלה שנכשלו' : '') + '. הן ממתינות בענן הפרטי שלכם.'; notifyListeners();
   }
   /// Loads the account's album. Stops cleanly when the account goes away meanwhile (logout): what comes back after that is dropped; albumBusy is always reset.
   Future<void> loadAlbum() async {
