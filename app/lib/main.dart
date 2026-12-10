@@ -99,6 +99,25 @@ Future<Map<int, List<Pick>>> restorePicks(LastRun last, Map<String, Shot> byId, 
   return out;
 }
 
+/// One run at a time: [run] refuses (returns false at once) while an earlier run is still going. Guards scans and rankings, so two taps never send the same photos to the agent twice.
+class OneRun {
+  bool _on = false;
+  bool get on => _on;
+  Future<bool> run(Future<void> Function() f) async {
+    if (_on) return false;
+    _on = true;
+    try { await f(); } finally { _on = false; }
+    return true;
+  }
+}
+
+/// Analysed for scan planning: a valid scan record ([done]) and, while faces are measured ([faces]), a face entry ([hasFaces]) or an attempt this session ([tried]).
+/// A photo analysed without the model, or whose faces were dropped, is analysed again; one whose faces could not be measured this session is not retried until the next session.
+bool isScanned(String id, {required Set<String> done, required bool faces, required bool Function(String) hasFaces, required Set<String> tried}) => done.contains(id) && (!faces || tried.contains(id) || hasFaces(id));
+
+/// True when some of [years] has no analysed photo in [analyzed]: ranking alone would give that year nothing, a scan is needed first.
+bool needsScan(Iterable<int> years, List<Shot> analyzed) { final have = {for (final s in analyzed) s.year}; return years.any((y) => !have.contains(y)); }
+
 /// The slow People steps, run in another isolate on a copy: 0 [People.finish], 1 [People.recluster], 2 [People.merge] of [ids]. Returns the updated copy.
 /// Top-level, so the isolate closure captures only these arguments.
 Future<People> peopleOff(People p, int op, [Set<int> ids = const {}]) => Isolate.run(() {
@@ -140,18 +159,25 @@ class AppState extends ChangeNotifier {
     try { final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first); links.uriLinkStream.listen(_onLink); } catch (_) {}
     _peopleLoad ??= _loadPeople(); // not awaited: the first screen never waits for the model; a scan waits for it (see [_peopleUp])
   }
-  Future<void>? _peopleLoad; bool _peopleLate = false; // _peopleLate: a scan stopped waiting for the load, which then changes nothing when it ends
+  Future<void>? _peopleLoad; bool _peopleLate = false, _peopleDone = false; // _peopleLate: the app stopped waiting for the load, which then changes nothing when it ends; _peopleDone: the load ended (either way)
   /// Loads the face model once, then faces.json. Never throws; any failure leaves [peopleReady] false (the app behaves as without people).
+  /// The model goes to [Analyzer.model] together with the store, so embeddings are measured in every scan from then on (filter on or off), and never when they could not be kept.
   Future<void> _loadPeople() async {
+    FaceModel? m;
     try {
-      final m = await FaceModel.load(); if (!m.ok || _peopleLate) { m.close(); return; }
-      Analyzer.model = m; // embeddings are measured in every scan from now on, with the filter on or off
+      m = await FaceModel.load(); if (!m.ok || _peopleLate) return;
       final fs = FaceStore('${(await getApplicationDocumentsDirectory()).path}/faces.json'); await fs.load(kFaceModelId); if (_peopleLate) return;
-      faceStore = fs; peopleReady = true; _prune(); notifyListeners(); // the gallery may have been listed (and the cache pruned) before the faces were there
-    } catch (_) {}
+      Analyzer.model = m; m = null; faceStore = fs; peopleReady = true; _prune(); notifyListeners(); // the gallery may have been listed (and the cache pruned) before the faces were there
+    } catch (_) {} finally { m?.close(); _peopleDone = true; }
   }
-  /// Waits for the people load started by [prepare], at most 20 seconds; after that the session goes on without people.
-  Future<void> _peopleUp() async { final f = _peopleLoad; if (f == null || peopleReady) return; try { await f.timeout(const Duration(seconds: 20)); } catch (_) {} if (!peopleReady) _peopleLate = true; }
+  /// Waits for the people load started by [prepare], at most 20 seconds (with a line in [msg] meanwhile); after that the session goes on without people.
+  Future<void> _peopleUp() async {
+    final f = _peopleLoad; if (f == null || _peopleDone || _peopleLate) return;
+    final m0 = msg; msg = 'מכין זיהוי אנשים...'; notifyListeners();
+    try { await f.timeout(const Duration(seconds: 20)); } catch (_) {}
+    if (!_peopleDone) _peopleLate = true;
+    msg = m0; notifyListeners();
+  }
   /// Return from Google sign-in: stores the token and stays on the same stage and tab (the first screen goes on to the years). The gallery loads only if it is not loaded yet; a pending upload goes on.
   Future<void> _onLink(Uri u) async {
     if (u.scheme != 'smileyon' || u.host != 'auth') return; final t = u.queryParameters['t']; if (t == null || t.isEmpty) return;
@@ -221,7 +247,6 @@ class AppState extends ChangeNotifier {
     final c = cache, l = c?.last?.filter({for (final s in all) s.a.id}); if (c == null || l == null) return false;
     final byId = {for (final s in all) s.a.id: s};
     final r = await restorePicks(l, byId, c, shortKey(kPromptHe), (s) => _rankThumb(s.a), now: nowSec(), people: usePeople ? people : null); if (r.isEmpty) return false;
-    pendingScan = false;
     // every year of the last run that the gallery still has, also those that got no picks (agent out of quota), so "עדכנו" retries them
     chosenYears..clear()..addAll(l.years.where(yearCounts.containsKey))..addAll(r.keys); results..clear()..addAll(r); fYear = null; msg = '';
     if (token != null) { for (final p in r.values.expand((e) => e)) { final o = p.obj; if (o != null) { cart.add(o); imgs[o] = p.thumb; } } }
@@ -231,10 +256,20 @@ class AppState extends ChangeNotifier {
 
   /// Deletes the scan cache and the faces (after the user confirms) and starts over from the years screen; the next scan analyses from scratch.
   /// The people toggle and the sensitivity stay; chosen, hidden and merged people go with the faces.
+  /// A people load still running is waited for first (bounded); without a store (no model, or the load was given up on), faces.json is cleared through a store of its own.
   Future<void> resetCache() async {
-    await cache?.clear(); _done.clear(); analyzed = []; facesSeen = 0; newCount = 0; _crops.clear();
-    final fs = faceStore; if (fs != null) { final on = fs.people.on, sens = fs.people.sens; await fs.clear(); fs.people..on = on..sens = sens; await fs.save(kFaceModelId); }
-    stage = Stage.years; pendingScan = false; results.clear(); fYear = null; msg = ''; upMsg = ''; notifyListeners();
+    if (_job.on) return;
+    await cache?.clear(); _done.clear(); _tried.clear(); analyzed = []; facesSeen = 0; newCount = 0; _crops.clear();
+    await _peopleUp();
+    try {
+      await (() async {
+        final fs = faceStore ?? (_peopleLoad == null ? null : FaceStore('${(await getApplicationDocumentsDirectory()).path}/faces.json'));
+        if (fs == null) return;
+        if (faceStore == null) await fs.load(kFaceModelId); // only for its toggle and sensitivity
+        final on = fs.people.on, sens = fs.people.sens; await fs.clear(); fs.people..on = on..sens = sens; await fs.save(kFaceModelId);
+      })().timeout(const Duration(seconds: 20));
+    } catch (_) {}
+    stage = Stage.years; results.clear(); fYear = null; msg = ''; upMsg = ''; notifyListeners();
   }
 
   List<PhotoRef> _refs(int y) => [for (final s in all) if (s.year == y) (id: s.a.id, created: s.a.createDateSecond ?? 0)];
@@ -255,11 +290,12 @@ class AppState extends ChangeNotifier {
   void _store(Shot s) {
     if (!s.faceArea.isFinite) s.faceArea = 0; if (s.fb != null && s.fb!.any((v) => !v.isFinite)) s.fb = null;
     if (s.smile != null && !s.smile!.isFinite) s.smile = null; if (s.eyes != null && !s.eyes!.isFinite) s.eyes = null; s.score();
-    _done.add(s.a.id); cache?.putShot(s.a.id, s.toRec());
+    _done.add(s.a.id); _tried.add(s.a.id); cache?.putShot(s.a.id, s.toRec());
     final fr = s.faceRecs; if (fr != null && peopleReady) people.add(s.a.id, fr);
   }
-  /// Analysed for scan planning: a valid scan record and, with the model, a face entry (photos analysed without the model, or whose faces were dropped, are analysed again).
-  bool _scanned(String id) => _done.contains(id) && (!peopleReady || !(Analyzer.model?.ok ?? false) || people.has(id));
+  final Set<String> _tried = {}; // analysed this session: a photo whose faces could not be measured is not planned again until the next session
+  /// Analysed for scan planning, see [isScanned].
+  bool _scanned(String id) => isScanned(id, done: _done, faces: peopleReady && (Analyzer.model?.ok ?? false), hasFaces: people.has, tried: _tried);
   /// Analysed photos of the chosen years, as counted for planning.
   int get scannedCount => all.where((s) => chosenYears.contains(s.year) && _scanned(s.a.id)).length;
   /// All photos of the chosen years.
@@ -269,7 +305,8 @@ class AppState extends ChangeNotifier {
   /// analyzed = every Shot of the chosen years that has analysis data, old or new.
   void _recount() { analyzed = all.where((s) => chosenYears.contains(s.year) && _done.contains(s.a.id)).toList(); facesSeen = analyzed.where((s) => s.faces > 0).length; }
 
-  bool pendingScan = false; int perYear = 120; bool autoMode = false; int picksPerYear = 10;
+  final OneRun _job = OneRun(); // the scan or ranking running now, if any
+  int perYear = 120; bool autoMode = false; int picksPerYear = 10;
   final BookCfg book = BookCfg(); bool pdfBusy = false; String pdfMsg = '';
   Future<void> exportPdf(List<String> objs) async {
     if (pdfBusy) return; pdfBusy = true; pdfMsg = 'מכין PDF, זה יכול לקחת דקה...'; notifyListeners();
@@ -281,7 +318,7 @@ class AppState extends ChangeNotifier {
 
   /// Entry point of "start analysis". Re-lists the gallery first (photos taken since it was listed), then scans the chosen years.
   Future<void> scan() async {
-    if (_listing || busy) return; await _relistShown();
+    if (_listing || busy || _job.on) return; await _relistShown();
     await scanAll();
   }
   /// "סרקו עוד": another scan of the chosen years (the next photos not analysed yet), then ranking.
@@ -292,7 +329,9 @@ class AppState extends ChangeNotifier {
 
   /// Analyses the planned photos of the chosen years (300 a year with the people filter), groups their faces, then ranks.
   /// With the filter on and nobody chosen yet: the people screen opens (ranking waits for [confirmPeople]), or, when no person is shown, ranking runs unfiltered with a note.
-  Future<void> scanAll() async {
+  /// Refused while another scan or ranking runs.
+  Future<void> scanAll() => _job.run(_scanAll);
+  Future<void> _scanAll() async {
     stage = Stage.scanning; fYear = null; prog = 0; _recount(); notifyListeners();
     await _peopleUp();
     final c = cache, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = {for (final s in all) if (_scanned(s.a.id)) s.a.id};
@@ -311,19 +350,19 @@ class AppState extends ChangeNotifier {
     newCount = _countNew();
     _markDups(); msg = '';
     if (_filtering && people.chosenIds().isEmpty) {
-      if (people.shown().isNotEmpty) { pendingScan = true; stage = Stage.faces; notifyListeners(); return; }
+      if (people.shown().isNotEmpty) { stage = Stage.faces; notifyListeners(); return; }
       _note = 'לא נמצאו אנשים שמופיעים בכמה תמונות. הבחירה תיעשה מכל התמונות.';
     }
     stage = Stage.ranking; notifyListeners();
-    await rank();
+    await _rank();
   }
 
   /// One tap: whole gallery, every year, no person filter. Samples up to 300 photos per year, ranks, uploads the picks and drops them into the book.
   Future<void> setPicks(int n) async { picksPerYear = n; (await SharedPreferences.getInstance()).setInt('picksPerYear', n); notifyListeners(); }
 
-  Future<void> autoRun() async { if (busy || all.isEmpty || _listing) return; await _relistShown(); await _autoRun(); }
+  Future<void> autoRun() async { if (busy || all.isEmpty || _listing || _job.on) return; await _relistShown(); await _autoRun(); }
   Future<void> _autoRun() async {
-    if (busy || all.isEmpty) return;
+    if (busy || all.isEmpty || _job.on) return;
     autoMode = true; perYear = 300; chosenYears..clear()..addAll(yearCounts.keys);
     (await SharedPreferences.getInstance()).setBool('autoDone', true);
     await scanAll();
@@ -336,22 +375,28 @@ class AppState extends ChangeNotifier {
 
   /// Opens the people screen (from the years or the picks).
   void openPeople() { stage = Stage.faces; notifyListeners(); }
-  /// The user's people choice: stored, the filter turns on (off when nobody is chosen), then the picks are ranked again from the analysed photos (no new analysis; after a scan this is its ranking step).
+  /// The user's people choice: stored, the filter turns on (off when nobody is chosen), then the picks are ranked again from the analysed photos of the chosen years
+  /// (no new analysis; after a scan this is its ranking step). When a chosen year has no analysed photo yet, the scan runs instead (it ranks at its end).
+  /// Refused while a scan or ranking runs, so a second tap cannot start a second ranking.
   Future<void> confirmPeople(Set<int> ids) async {
-    final fs = faceStore; if (fs == null || busy) return;
-    fs.people..choose(ids)..on = ids.isNotEmpty; await fs.save(kFaceModelId);
-    pendingScan = false; _markDups(); await rank();
+    final fs = faceStore; if (fs == null || busy || _job.on) return;
+    await _job.run(() async {
+      fs.people..choose(ids)..on = ids.isNotEmpty; unawaited(fs.save(kFaceModelId)); // saves run in order; the ranking need not wait for the file
+      _recount();
+      if (needsScan(chosenYears, analyzed)) { await _relistShown(); await _scanAll(); return; }
+      _markDups(); await _rank();
+    });
   }
-  Future<void> setUsePeople(bool v) async { final fs = faceStore; if (fs == null || !peopleReady) return; fs.people.on = v; notifyListeners(); await fs.save(kFaceModelId); }
+  Future<void> setUsePeople(bool v) async { final fs = faceStore; if (fs == null || !peopleReady || _job.on) return; fs.people.on = v; notifyListeners(); await fs.save(kFaceModelId); }
   /// Joins the people into one (kept as a user merge). Runs off the UI isolate: merging re-runs the merge pass over every person.
   Future<void> mergePeople(Set<int> ids) => _peopleStep('מאחד את האנשים שסומנו...', 2, ids);
-  Future<void> hidePeople(Set<int> ids) async { final fs = faceStore; if (fs == null || busy) return; fs.people.hide(ids); notifyListeners(); await fs.save(kFaceModelId); }
-  Future<void> unhidePeople() async { final fs = faceStore; if (fs == null || busy) return; fs.people.unhideAll(); notifyListeners(); await fs.save(kFaceModelId); }
+  Future<void> hidePeople(Set<int> ids) async { final fs = faceStore; if (fs == null || busy || _job.on) return; fs.people.hide(ids); notifyListeners(); await fs.save(kFaceModelId); }
+  Future<void> unhidePeople() async { final fs = faceStore; if (fs == null || busy || _job.on) return; fs.people.unhideAll(); notifyListeners(); await fs.save(kFaceModelId); }
   /// Sensitivity 0..2: every stored face is grouped again (off the UI isolate, with busy and a message), then saved.
   Future<void> setSens(int s) async { s = s.clamp(0, kSensAssign.length - 1); if (s == people.sens) return; await _peopleStep('מסדר מחדש את האנשים לפי הרגישות שנבחרה...', 1, const {}, sens: s); }
   /// A slow People step ([peopleOff] op) with busy and [m] meanwhile; the store's People is replaced by the result and saved. A failure leaves the people as they were.
   Future<void> _peopleStep(String m, int op, Set<int> ids, {int? sens}) async {
-    final fs = faceStore; if (fs == null || busy) return;
+    final fs = faceStore; if (fs == null || busy || _job.on) return;
     busy = true; msg = m; notifyListeners();
     final old = fs.people.sens;
     try { if (sens != null) fs.people.sens = sens; fs.people = await peopleOff(fs.people, op, ids); await fs.save(kFaceModelId); }
@@ -406,7 +451,9 @@ class AppState extends ChangeNotifier {
 
   /// Per year: only candidates without a valid cached rank go to the agent; picks come from the cache. No call when nothing is missing.
   /// With the people filter, candidates and device smile/eyes come from the chosen people ([rankCandidates], [faceSE]); nothing about them is sent.
-  Future<void> rank() async {
+  /// Refused while another scan or ranking runs.
+  Future<void> rank() => _job.run(_rank);
+  Future<void> _rank() async {
     // obj (and upload time) of picks already uploaded and still live (this session or a restored/earlier run), so a rerun never uploads a photo twice; an expired obj is uploaded again
     final now = nowSec(), up = <String, LastPick>{for (final l in cache?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) if (liveObj(l.obj, l.at, now) != null) l.id: l, for (final p in results.values.expand((e) => e)) if (liveObj(p.obj, p.at, now) != null) p.s.a.id: LastPick(p.s.a.id, p.obj, p.at)};
     stage = Stage.ranking; results.clear(); fYear = null; notifyListeners(); int done = 0; var err = ''; final note = _note; _note = '';
@@ -472,7 +519,7 @@ class AppState extends ChangeNotifier {
     } finally { albumBusy = false; notifyListeners(); }
   }
   void setTab(int t) { tab = t; if (t >= 1 && token != null && album.isEmpty && !albumBusy) loadAlbum(); notifyListeners(); }
-  void restart() { stage = Stage.years; pendingScan = false; results.clear(); upMsg = ''; notifyListeners(); }
+  void restart() { stage = Stage.years; results.clear(); upMsg = ''; notifyListeners(); }
 }
 
 /// Surface per screen: the album tab and every scan stage after login are dark (ink); login, book and cart are light (cream).

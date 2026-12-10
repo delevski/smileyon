@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smileyon_app/analyzer.dart';
@@ -150,6 +151,37 @@ void main() {
     final r = await peopleOff(p, 1); expect(r, isNot(same(p))); expect(r.sens, 2); expect(r.shown().length, 2); expect(r.chosenIds().length, 1);
     final m = await peopleOff(r, 2, {for (final x in r.shown()) x.id}); expect(m.shown().length, 1); expect(m.shown().single.faces, 6);
     expect((await peopleOff(m, 0)).shown().single.chosen, isTrue);
+  });
+
+  group('one scan or ranking at a time', () {
+    test('a second run while the first is going is refused and never starts', () async {
+      final g = OneRun(), gate = Completer<void>(); var starts = 0;
+      final first = g.run(() async { starts++; await gate.future; });
+      expect(g.on, isTrue);
+      expect(await g.run(() async { starts++; }), isFalse); expect(starts, 1);
+      gate.complete(); expect(await first, isTrue); expect(g.on, isFalse);
+      expect(await g.run(() async { starts++; }), isTrue); expect(starts, 2);
+    });
+    test('a run that throws frees the guard', () async {
+      final g = OneRun();
+      await expectLater(g.run(() async => throw StateError('demo failure')), throwsStateError);
+      expect(g.on, isFalse); expect(await g.run(() async {}), isTrue);
+    });
+  });
+
+  group('scan planning', () {
+    bool sc(String id, {bool faces = true, Set<String> has = const {}, Set<String> tried = const {}}) => isScanned(id, done: {'demo-a', 'demo-b', 'demo-c'}, faces: faces, hasFaces: has.contains, tried: tried);
+    test('without face measuring a scan record is enough', () { expect(sc('demo-a', faces: false), isTrue); expect(sc('demo-x', faces: false), isFalse); });
+    test('with face measuring a face entry is needed, or an attempt this session', () {
+      expect(sc('demo-a', has: {'demo-a'}), isTrue);
+      expect(sc('demo-b'), isFalse); // analysed in an earlier session without faces: analysed again
+      expect(sc('demo-b', tried: {'demo-b'}), isTrue); // faces not measurable this session: not retried on every scan
+      expect(sc('demo-x', tried: {'demo-x'}, has: {'demo-x'}), isFalse); // no scan record: never counts
+    });
+    test('needsScan: a chosen year without analysed photos', () {
+      final a = [demoShot(0, 2024), demoShot(1, 2023)];
+      expect(needsScan([2024, 2023], a), isFalse); expect(needsScan([2024, 2022], a), isTrue); expect(needsScan([2024], const []), isTrue); expect(needsScan(const [], const []), isFalse);
+    });
   });
 
   test('mergeGallery keeps the known Shot objects and lists the new ones', () {
