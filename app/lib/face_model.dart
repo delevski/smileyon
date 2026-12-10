@@ -1,0 +1,111 @@
+// Face embedding model: turns an aligned 112x112 RGB face crop into a unit-length vector.
+//
+// This is the only file that knows the model's file name, input layout, normalisation
+// and output size. To replace the model, change this file and assets/models/ only.
+//
+// Model: MobileFaceNet, Qualcomm AI Hub export v0.68.0, "tflite-float" (face_recognizer.tflite
+// from mobile_facenet-tflite-float.zip). Source, hash and licence notes: assets/models/SOURCE.txt.
+// The training-data licence is not cleared for commercial distribution; the model is replaceable.
+//
+// Interface, read from the file's tensors (TFL3 flatbuffer, one subgraph, all float32,
+// no quantisation, builtin ops only) and from qai_hub_models/models/mobile_facenet/model.py:
+//   inputs  img1, img2: float32 [1, 3, 112, 112]  (NCHW, channels R, G, B, values in [0, 1])
+//   output  embeddings: float32 [2, 128]          (row 0 = img1, row 1 = img2, not normalised)
+// Inside the graph: ImageNet mean/std normalisation (mean 0.485/0.456/0.406, std 0.229/0.224/0.225),
+// and a horizontal-flip test-time augmentation (embedding = f(img) + f(flip(img))). So the caller
+// only scales bytes to [0, 1]; no mean/std here. The export takes two faces per call (it was
+// built for verification pairs); embed() puts the same crop in both slots and reads row 0.
+// Expected crop: aligned by 5 landmarks (eyes, nose, mouth corners) as in the export's app.py
+// (warp_and_crop_face, inner_padding_factor 0.25, default_square), RGB order.
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter_litert/flutter_litert.dart';
+
+const String kFaceModelId = 'qc-mobilefacenet-0.68.0-float';
+const int kFaceIn = 112, kFaceDim = 128;
+const String _kAsset = 'assets/models/mobile_facenet.tflite';
+const Duration _kRunTimeout = Duration(seconds: 30);
+
+class FaceModel {
+  FaceModel._(this._interp, this._iso);
+  Interpreter? _interp;
+  IsolateInterpreter? _iso;
+  Future<void> _tail = Future.value();
+  bool _closed = false, _hung = false;
+
+  /// Loads the model from the asset, or from [bytes] when given (tests). Never throws:
+  /// on any failure the returned model has ok == false.
+  static Future<FaceModel> load({Uint8List? bytes}) async {
+    Interpreter? interp;
+    try {
+      final b = bytes ?? (await rootBundle.load(_kAsset)).buffer.asUint8List();
+      interp = Interpreter.fromBuffer(b);
+      interp.allocateTensors();
+      if (!_shapesOk(interp)) { interp.close(); return FaceModel._(null, null); }
+      final iso = await IsolateInterpreter.create(address: interp.address, debugName: 'FaceModel');
+      return FaceModel._(interp, iso);
+    } catch (_) {
+      try { interp?.close(); } catch (_) {}
+      return FaceModel._(null, null);
+    }
+  }
+
+  static bool _shapesOk(Interpreter it) {
+    final ins = it.getInputTensors(), outs = it.getOutputTensors();
+    const inShape = [1, 3, kFaceIn, kFaceIn];
+    bool same(List<int> a, List<int> b) => a.length == b.length && List.generate(a.length, (i) => a[i] == b[i]).every((e) => e);
+    return ins.length == 2 && outs.length == 1 &&
+        ins.every((t) => t.type == TensorType.float32 && same(t.shape, inShape)) &&
+        outs[0].type == TensorType.float32 && same(outs[0].shape, const [2, kFaceDim]);
+  }
+
+  /// False when loading failed, after close(), or after a run hung.
+  bool get ok => _iso != null && !_closed && !_hung;
+
+  /// [rgb112]: kFaceIn*kFaceIn*3 bytes, row-major, R G B per pixel, an aligned face crop.
+  /// Returns a unit-length vector of kFaceDim, or null on any failure. Runs off the UI isolate.
+  Future<Float32List?> embed(Uint8List rgb112) {
+    if (!ok || rgb112.length != kFaceIn * kFaceIn * 3) return Future.value(null);
+    final r = _tail.then((_) => _run(rgb112));
+    _tail = r.then((_) {}, onError: (_) {});
+    return r;
+  }
+
+  Future<Float32List?> _run(Uint8List rgb) async {
+    if (!ok) return null;
+    try {
+      const plane = kFaceIn * kFaceIn;
+      final x = Float32List(3 * plane);
+      for (int p = 0, i = 0; p < plane; p++, i += 3) {
+        x[p] = rgb[i] / 255.0; x[plane + p] = rgb[i + 1] / 255.0; x[2 * plane + p] = rgb[i + 2] / 255.0;
+      }
+      final out = Float32List(2 * kFaceDim);
+      await _iso!.runForMultipleInputs([x, x], {0: out}).timeout(_kRunTimeout);
+      final v = Float32List.sublistView(out, 0, kFaceDim);
+      double s = 0;
+      for (final e in v) { s += e * e; }
+      final n = math.sqrt(s);
+      if (!n.isFinite || n < 1e-6) return null;
+      return Float32List.fromList([for (final e in v) e / n]);
+    } on TimeoutException {
+      _hung = true; // the native run may still be going: never free the interpreter under it
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Frees the model once queued runs finish. Safe to call more than once.
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    final iso = _iso, interp = _interp;
+    _iso = null; _interp = null;
+    _tail.whenComplete(() async {
+      try { await iso?.close(); } catch (_) {}
+      if (!_hung) { try { interp?.close(); } catch (_) {} }
+    });
+  }
+}

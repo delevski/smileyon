@@ -1,0 +1,28 @@
+Model: MobileFaceNet (face embedding), Qualcomm AI Hub export, precision float (not quantised)
+Version: v0.68.0
+URL: https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/mobile_facenet/releases/v0.68.0/mobile_facenet-tflite-float.zip
+Downloaded: 2026-12-10
+File in this folder: mobile_facenet.tflite = face_recognizer.tflite from the zip (the zip's face_detector.tflite and metadata.json are not used and not copied)
+Size: 3988392 bytes
+sha256: 739531feb8a527658d8719bc2b2f058f6629f650fe47e4c5200a8260942be6e0
+Licence (model card, huggingface.co/qualcomm/MobileFaceNet): apache-2.0
+Original implementation licence: https://github.com/foamliu/MobileFaceNet/blob/master/LICENSE
+Training-data licence not cleared for commercial distribution; replaceable, see face_model.dart.
+
+Interface (read from the file's tensors, TFL3 flatbuffer, 1 subgraph, all tensors float32, no quantisation, builtin ops only:
+ADD, CONCATENATION, CONV_2D, DEPTHWISE_CONV_2D, MUL, PAD, RESHAPE, STRIDED_SLICE, SUB, TRANSPOSE):
+  input  img1        float32 [1, 3, 112, 112]
+  input  img2        float32 [1, 3, 112, 112]
+  output embeddings  float32 [2, 128]   row 0 = img1, row 1 = img2
+The zip's metadata.json states the same shapes, value_range [0, 1] and color_format RGB for both inputs.
+
+Preprocessing (qai_hub_models, src/qai_hub_models/models/mobile_facenet/model.py and app.py on GitHub, read 2026-12-10):
+  - Input is an aligned RGB face crop, NCHW, values scaled to [0, 1] (byte / 255). Channel order R, G, B.
+  - The exported graph itself applies the torchvision ImageNet normalisation (mean 0.485, 0.456, 0.406;
+    std 0.229, 0.224, 0.225) and a horizontal-flip test-time augmentation: each output row is
+    f(img) + f(flip(img)). The caller must NOT apply mean/std again.
+  - Output rows are not L2-normalised; the reference app normalises them and compares by cosine.
+  - Reference alignment: 5 landmarks (left eye, right eye, nose, left mouth, right mouth) warped to the
+    standard 112x112 template (warp_and_crop_face, inner_padding_factor 0.25, outer_padding (0, 0), default_square True).
+  - The two inputs exist because the export was built for verification pairs; one face per call works by
+    putting the same crop in both inputs and reading row 0.
