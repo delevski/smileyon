@@ -629,7 +629,7 @@ class _HomeState extends State<Home> {
   Widget _header(BuildContext c) { final fg = fgOf(c); return Padding(padding: const EdgeInsets.fromLTRB(20, 4, 12, 0), child: Row(children: [
         const Wordmark(size: 20),
         const SizedBox(width: 10),
-        Text('v0.10.0 (13)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
+        Text('v0.11.0 (14)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
         const Spacer(),
         if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), child: Text('יציאה', style: tx(14, w: 600, color: fg.withValues(alpha: 0.72))))),
       ])); }
@@ -1204,7 +1204,7 @@ class _HomeState extends State<Home> {
   Widget _personRow() => ClipRRect(borderRadius: BorderRadius.circular(20), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: Container(
       constraints: const BoxConstraints(minHeight: 46), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.32), border: Border.all(color: kPaper.withValues(alpha: 0.14)), borderRadius: BorderRadius.circular(20)),
       child: Builder(builder: (_) { final ch = st.usePeople ? _chosen() : const <Person>[]; return Row(children: [
-        if (ch.isEmpty) Expanded(child: Text('ללא סינון לפי אדם', maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.86))))
+        if (ch.isEmpty) Expanded(child: Text('ללא סינון לפי אנשים', maxLines: 1, overflow: TextOverflow.ellipsis, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.86))))
         else ...[
           Text('מסוננות לפי', maxLines: 1, style: tx(13, w: 500, color: kPaper.withValues(alpha: 0.86))),
           const SizedBox(width: 8),

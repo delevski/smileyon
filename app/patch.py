@@ -16,3 +16,8 @@ open(p, 'w').write(t)
 pf = 'ios/Podfile'
 if os.path.exists(pf):
     t = open(pf).read(); t = re.sub(r"#?\s*platform :ios, '[^']*'", "platform :ios, '15.5'", t, count=1); open(pf, 'w').write(t)
+gp = 'android/gradle.properties'
+if os.path.exists(gp):
+    t = open(gp).read()
+    if 'flutterLitert.bundleGpuAccelerator' not in t:
+        open(gp, 'w').write(t.rstrip('\n') + '\nflutterLitert.bundleGpuAccelerator=false\n')

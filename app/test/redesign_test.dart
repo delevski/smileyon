@@ -41,7 +41,7 @@ void main() {
 
   testWidgets('header shows the new version label', (t) async {
     await t.pumpWidget(host(demo(Stage.years), reduce: true)); await t.pumpAndSettle();
-    expect(find.text('v0.10.0 (13)'), findsOneWidget);
+    expect(find.text('v0.11.0 (14)'), findsOneWidget);
   });
 
   testWidgets('StoryBars fills earlier bars and the active one to value', (t) async {
@@ -431,7 +431,7 @@ void main() {
 
   testWidgets('results: the person row, upload card and messages keep their conditions', (t) async {
     phoneView(t); final st = demo(Stage.results)..msg = 'מגבלת הסוכן הושגה, נסו שוב בעוד דקה או מחר'; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
-    expect(find.text('ללא סינון לפי אדם'), findsOneWidget); expect(find.text(st.msg), findsOneWidget);
+    expect(find.text('ללא סינון לפי אנשים'), findsOneWidget); expect(find.text(st.msg), findsOneWidget);
     await t.tap(find.text('בחרו אנשים')); await t.pumpAndSettle(); expect(st.calls, contains('openPeople')); expect(st.stage, Stage.faces);
     final s2 = demo(Stage.results)..upOk = 6..upMsg = 'הועלו 6 תמונות. הן ממתינות בענן הפרטי שלכם.'; await t.pumpWidget(host(s2, reduce: true)); await t.pumpAndSettle();
     expect(find.text('העלו שוב'), findsOneWidget); await t.drag(find.byKey(const ValueKey('hero-2024')), const Offset(0, -3000)); await t.pumpAndSettle();
@@ -749,7 +749,7 @@ void main() {
   });
 
   test('no English UI strings were added', () {
-    const allow = ['ML Kit', 'Cloud Storage', 'v0.10.0 (13)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
+    const allow = ['ML Kit', 'Cloud Storage', 'v0.11.0 (14)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
     final ctx = RegExp(r'''\b(Text|TextSpan|text|label|tooltip|hintText|labelText|helperText|semanticsLabel|semanticLabel|barrierLabel|title)\s*[:(]\s*(const\s+)?(?=['"])''');
     // The literal starting at [i] with every interpolation (${...} and $name) removed.
     String lit(String s, int i) {

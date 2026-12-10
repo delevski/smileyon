@@ -1,4 +1,4 @@
-// Screenshot harness (renders only, not a device test). Every stage and tab, plus the sign-in sheet, the new-photos row, the reason screen (also with smile and eyes not measured), the cover editor, the layout picker and the prompt sheet, at 390x844 with motion on.
+// Screenshot harness (renders only, not a device test). Every stage and tab, plus the people screen, the years and results with chosen people (and the scan coverage row), the sign-in sheet, the new-photos row, the reason screen (also with smile and eyes not measured), the cover editor, the layout picker and the prompt sheet, at 390x844 with motion on.
 // Demo data, fictional: photos are scenes painted in code, served through a mocked photo_manager channel (no plugin, no network).
 // Runs only with --update-goldens: `flutter test --update-goldens test/shots_test.dart`; PNGs land in test/shots/ (git-ignored, never committed). A plain `flutter test` skips it.
 import 'dart:io';
@@ -56,6 +56,9 @@ DemoState painted(Stage s, {int tab = 0}) {
   return st;
 }
 
+/// Two demo people chosen and the filter on.
+DemoState _chosen(DemoState st) { final ps = st.people.shown(); st.people..on = true..choose({ps[0].id, ps[2].id}); return st; }
+
 void main() {
   const ch = MethodChannel('com.fluttercandies/photo_manager');
   final big = <int, Uint8List>{};
@@ -86,10 +89,11 @@ void main() {
   s('01_login', () => painted(Stage.login));
   s('02_years', () => painted(Stage.years));
   s('03_scanning', () => painted(Stage.scanning)..msg = 'מנתח תמונה 137 מתוך 326', from: Stage.years);
-  s('04_faces', () => painted(Stage.faces), act: (t) async { await t.tap(find.byKey(const ValueKey('face-1'))); });
+  s('04_people', () => painted(Stage.faces), act: (t) async { await t.tap(find.byKey(const ValueKey('person-0'))); await t.tap(find.byKey(const ValueKey('person-2'))); });
   s('05_ranking', () => painted(Stage.ranking)..msg = 'הסוכן בוחר את הטובות ביותר ל-2024', from: Stage.years);
   s('06_prompt_sheet', () => painted(Stage.scanning), act: (t) async { await t.tap(find.text('הנחיית הסוכן')); });
   s('07_results', () => painted(Stage.results));
+  s('07a_results_people', () => _chosen(painted(Stage.results)..demoScanned = 240..demoTotal = 1459));
   s('08_results_2023', () => painted(Stage.results), act: (t) async { await t.drag(find.byKey(const ValueKey('hero-2024')), const Offset(0, -560)); });
   s('09_why', () => painted(Stage.results), act: (t) async { await t.tap(find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text))); });
   s('10_album', () => painted(Stage.results, tab: 1));
@@ -99,5 +103,6 @@ void main() {
   s('14_cart', () => painted(Stage.results, tab: 3));
   s('15_signin_sheet', () => painted(Stage.results)..token = null, act: (t) async { await t.tap(find.text('העלו את הנבחרות')); });
   s('16_results_new_photos', () => painted(Stage.results)..newCount = 7);
+  s('02a_years_people', () => _chosen(painted(Stage.years)), act: (t) async { await t.drag(find.text('תמונות לשנה:'), const Offset(0, -300)); });
   s('17_why_not_measured', () => painted(Stage.results)..results[2024]!.first.s.smile = null..results[2024]!.first.s.eyes = null, act: (t) async { await t.tap(find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text))); });
 }
