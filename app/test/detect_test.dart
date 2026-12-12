@@ -122,6 +122,21 @@ void main() {
     for (final v in kSceneHe.values) { expect(RegExp(r'[A-Za-z]').hasMatch(v), isFalse, reason: v); }
   });
 
+  test('quickOk: the quick pass settles a photo only when it found a face and every face it found is at least kQuickMinPx wide', () {
+    RawFace f(double w) => (l: 10, t: 10, r: 10 + w, b: 10 + w, yaw: null, eyeL: null, eyeR: null, nose: null, mouthL: null, mouthR: null, smile: null, eyes: null);
+    expect(kQuickMinPx, 100);
+    expect(quickOk([]), false); // nobody found: the large image decides
+    expect(quickOk([f(100)]), true); expect(quickOk([f(240), f(130)]), true);
+    expect(quickOk([f(99.9)]), false); expect(quickOk([f(240), f(60)]), false); // a smaller face next to a close one: the large image
+  });
+
+  test('scanTimeLine: nothing when no photo was analysed; total, mean per photo, the parts and the quick-pass count in Hebrew', () {
+    expect(scanTimeLine((n: 0, quickN: 0, base: 0, quick: 0, bigImg: 0, bigDet: 0, people: 0)), '');
+    final l = scanTimeLine((n: 100, quickN: 40, base: 20000, quick: 5000, bigImg: 30000, bigDet: 60000, people: 10000));
+    expect(l, 'ניתוח 100 תמונות ארך 2:05 דקות, 1.3 שניות לתמונה\nמתוכן: הכנה 0.2, זיהוי מהיר 0.1, תמונה גדולה 0.3, זיהוי מדויק 0.6, אנשים 0.1. 40 תמונות זוהו בשלב המהיר');
+    expect(RegExp('[A-Za-z]').hasMatch(l), false);
+  });
+
   test('detFailLine: nothing for 0, Hebrew for one and for many', () {
     expect(detFailLine(0), ''); expect(detFailLine(1), 'זיהוי הפנים נכשל בתמונה אחת'); expect(detFailLine(7), 'זיהוי הפנים נכשל ב-7 תמונות');
   });

@@ -105,6 +105,19 @@ List<double> normBox(double l, double t, double r, double b, int w, int h) => [(
   return (faces: fs.length, smile: pr.smile, eyes: pr.eyes, faceArea: (big.r - big.l) * (big.b - big.t) / (w * h), fb: normBox(big.l, big.t, big.r, big.b, w, h));
 }
 
+/// Quick pass (0.11.4): before the large image, fast-mode detection runs on the 640px thumbnail that the pixel statistics already loaded. Its result is
+/// kept only when it found a face and every face it found is at least this many pixels wide there (about 12-16% of the picture's width: close-ups);
+/// then the large image is never requested. Fast mode searches heads from 8% of the width, so a face it found below this size, or no face at all,
+/// sends the photo to the large image as before (group photos and photos without people cost one quick pass more). Faces smaller than 8% of the width next to a
+/// close face are not looked for in such a photo. An opening value, not measured on a device.
+const double kQuickMinPx = 100;
+/// True when the quick pass's faces [fs] (pixels of the 640px thumbnail) are the photo's result. Pure.
+bool quickOk(List<RawFace> fs) => fs.isNotEmpty && fs.every((f) => f.r - f.l >= kQuickMinPx);
+
+/// Where a scan's analysis time went, in milliseconds summed over [n] analysed photos: [base] the 640px thumbnail and the pixel statistics, [quick] the quick pass,
+/// [bigImg] fetching the large image, [bigDet] detection on it, [people] aligning and embedding; [quickN] photos settled by the quick pass.
+typedef ScanTiming = ({int n, int quickN, int base, int quick, int bigImg, int bigDet, int people});
+
 /// Characters kept of a detection error's text.
 const int kErrChars = 220;
 
@@ -199,7 +212,7 @@ class Analyzer {
   static FaceModel? model;
   /// Photo analysis: accurate mode (ML Kit: "tends to detect more faces"; Euler Y is guaranteed only in it), small faces searched ([kDetectMinFace]).
   static final FaceDetector _det = FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.accurate, minFaceSize: kDetectMinFace));
-  /// Book layout focus ([faceUnion]) only: the 0.11.1 settings, fast, on page images.
+  /// The quick pass of [analyze] and the book layout focus ([faceUnion]): the 0.11.1 settings, fast.
   static final FaceDetector _detFast = FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08));
   /// Longest wait for one detection; a hang then counts as a failed detection, not as "no faces".
   static const Duration _detTimeout = Duration(seconds: 30);
@@ -207,7 +220,16 @@ class Analyzer {
   /// Detection timeouts in a row in this scan ([detTimeoutStreak]) and the first one's text; reset by [newScan].
   static int _timeouts = 0; static String _firstTimeout = '';
   /// Starts a scan's detection afresh: an earlier scan's timeouts do not skip this one.
-  static void newScan() { _timeouts = 0; _firstTimeout = ''; }
+  static void newScan() { _timeouts = 0; _firstTimeout = ''; _tn = 0; _tq = 0; _tBase = 0; _tQuick = 0; _tImg = 0; _tDet = 0; _tPeople = 0; }
+  static int _tn = 0, _tq = 0, _tBase = 0, _tQuick = 0, _tImg = 0, _tDet = 0, _tPeople = 0;
+  /// Time spent by [analyze] since [newScan].
+  static ScanTiming get timing => (n: _tn, quickN: _tq, base: _tBase, quick: _tQuick, bigImg: _tImg, bigDet: _tDet, people: _tPeople);
+  /// One detection on [bytes] through a file of its own (a late native read never sees the next photo); the file is deleted also when the call is abandoned on a timeout (the plugin decodes the file before it queues the detection).
+  static Future<List<RawFace>> _detect(FaceDetector d, Uint8List bytes) async {
+    final f = File('${(await _tmpDir()).path}/smy_det_${_seq++}.jpg');
+    try { await f.writeAsBytes(bytes, flush: true); return [for (final e in await d.processImage(InputImage.fromFilePath(f.path)).timeout(_detTimeout)) _raw(e)]; }
+    finally { try { f.deleteSync(); } catch (_) {} }
+  }
   static int _seq = 0;
   /// The temp directory, emptied of detection files left by an earlier process (killed between writing and deleting one) on first use.
   static Future<Directory> _tmpDir() async {
@@ -274,32 +296,38 @@ class Analyzer {
   }
 
   /// Gallery thumbnails and ML Kit on this isolate (plugins); pixel maths through Isolate.run. Pixel statistics on the 640px thumbnail (false when it fails:
-  /// a failed analysis). Faces on a second thumbnail of [kDetectPx] short side ([capPx]), in accurate mode; smile and eyes come from the prominent faces only.
+  /// a failed analysis). Faces: first the quick pass on that thumbnail ([quickOk]); when it does not settle the photo, a second thumbnail of [kDetectPx] short
+  /// side ([capPx]) in accurate mode. Smile and eyes come from the prominent faces only. [Shot.dw] x [Shot.dh] is the image the kept faces were found on.
   /// A detection that fails (no image, an ML Kit error, a hang) leaves the faces not measured and keeps [errText] in [Shot.detErr]: never "0 faces".
   /// With a working [model], also the eligible faces with their embeddings ([Shot.faceRecs]); a failure there leaves the other measurements as they are.
   /// The detection image stays inside this method (the agent gets its own small thumbnails, see _rankThumb in main.dart).
   static Future<bool> analyze(Shot s) async {
+    final sw = Stopwatch()..start(); int lap() { final t = sw.elapsedMilliseconds; sw..reset()..start(); return t; }
     final data = await thumb(s.a, 640); if (data == null) return false;
     final p = await _stats(data); if (p == null) return false;
+    _tn++; _tBase += lap();
     s.sharp = p.sharp; s.expo = p.expo; s.hash = p.hash; s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; s.faceRecs = null; s.dw = 0; s.dh = 0; s.detErr = null;
-    Uint8List? big; List<RawFace>? raws;
     if (detSkip(_timeouts)) { s.detErr = skipText(_firstTimeout); s.score(); return true; } // ML Kit hung in this scan: no image, no call (counts as a failed detection)
-    File? f; var timedOut = false;
-    try {
-      big = await thumb(s.a, capPx(kDetectPx, s.a.width, s.a.height), q: kDetectQ); if (big == null) throw StateError('no detection image from the gallery');
-      final sz = jpegSize(big); if (sz == null) throw StateError('detection image is not a readable JPEG (${big.length} bytes)');
-      s.dw = sz.w; s.dh = sz.h;
-      f = File('${(await _tmpDir()).path}/smy_det_${_seq++}.jpg'); await f.writeAsBytes(big, flush: true); // a file per call: a late native read never sees the next photo
-      final faces = await _det.processImage(InputImage.fromFilePath(f.path)).timeout(_detTimeout);
-      raws = [for (final e in faces) _raw(e)];
-      final fs = faceSummary(raws, sz.w, sz.h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb;
-    } catch (e) {
-      s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null;
-      timedOut = e is TimeoutException; if (timedOut && _timeouts == 0) _firstTimeout = s.detErr!;
-    } finally { try { f?.deleteSync(); } catch (_) {} } // also when abandoned on a timeout (the plugin decodes the file before it queues the detection)
+    Uint8List? src; List<RawFace>? raws; var timedOut = false; // src: the image the kept faces [raws] were found on
+    void fail(Object e) { s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null; timedOut = e is TimeoutException; if (timedOut && _timeouts == 0) _firstTimeout = s.detErr!; }
+    void keep(List<RawFace> r, Uint8List im, int w, int h) { raws = r; src = im; s.dw = w; s.dh = h; final fs = faceSummary(r, w, h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb; }
+    var quick = false;
+    try { final q = await _detect(_detFast, data); if (quickOk(q)) { final z = jpegSize(data); keep(q, data, z?.w ?? p.w, z?.h ?? p.h); quick = true; _tq++; } }
+    catch (e) { if (e is TimeoutException) fail(e); } // a hang ends detection for this photo; any other quick-pass error leaves the photo to the large image
+    _tQuick += lap();
+    if (!quick && !timedOut) {
+      try {
+        final big = await thumb(s.a, capPx(kDetectPx, s.a.width, s.a.height), q: kDetectQ); if (big == null) throw StateError('no detection image from the gallery');
+        final sz = jpegSize(big); if (sz == null) throw StateError('detection image is not a readable JPEG (${big.length} bytes)');
+        s.dw = sz.w; s.dh = sz.h; _tImg += lap();
+        keep(await _detect(_det, big), big, sz.w, sz.h);
+      } catch (e) { fail(e); }
+      _tDet += lap();
+    }
     _timeouts = detTimeoutStreak(_timeouts, timedOut: timedOut);
-    final m = model;
-    if (raws != null && big != null && m != null && m.ok) { try { s.faceRecs = await _recs(m, big, raws, s.dw, s.dh, s.sharp); } catch (_) {} }
+    final m = model, r = raws, im = src;
+    if (r != null && im != null && m != null && m.ok) { try { s.faceRecs = await _recs(m, im, r, s.dw, s.dh, s.sharp); } catch (_) {} }
+    _tPeople += lap();
     s.score();
     return true;
   }

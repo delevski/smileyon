@@ -130,6 +130,16 @@ String sceneHe(String scene) { final k = scene.trim().toLowerCase(); final he = 
 /// The scan's one line about photos whose face detection failed ('' when none).
 String detFailLine(int n) => n <= 0 ? '' : n == 1 ? 'זיהוי הפנים נכשל בתמונה אחת' : 'זיהוי הפנים נכשל ב-$n תמונות';
 
+/// The scan's lines about how long the analysis took ('' when no photo was analysed): the total and the mean per photo, then where the mean went
+/// and how many photos the quick pass settled. Seconds with one decimal.
+String scanTimeLine(ScanTiming t) {
+  if (t.n <= 0) return '';
+  String s(int ms) => (ms / 1000 / t.n).toStringAsFixed(1);
+  final all = t.base + t.quick + t.bigImg + t.bigDet + t.people, sec = (all / 1000).round();
+  return 'ניתוח ${t.n} תמונות ארך ${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')} דקות, ${s(all)} שניות לתמונה\n'
+      'מתוכן: הכנה ${s(t.base)}, זיהוי מהיר ${s(t.quick)}, תמונה גדולה ${s(t.bigImg)}, זיהוי מדויק ${s(t.bigDet)}, אנשים ${s(t.people)}. ${t.quickN} תמונות זוהו בשלב המהיר';
+}
+
 /// The footnote lines of the reason screen about faces: found by the device (not measured when detection failed) and by the agent, the size of the
 /// detection image (when known), and when detection failed the Hebrew line and the technical error text ([err], the one non-Hebrew text on screen).
 ({String counts, String? size, String? err}) whyFaceLines(Shot s, RankRow r) => (
@@ -413,7 +423,7 @@ class AppState extends ChangeNotifier {
         if (c != null && (i + 1) % 50 == 0) await c.save();
         if (fs != null && peopleReady && (i + 1) % 200 == 0) unawaited(fs.save(kFaceModelId)); // faces of a long scan survive a killed process; not awaited (saves run in order), so the loop does not wait for the file
       }
-      _detNote = detFailLine(detFailed); // shown under the picks after the ranking (the photos themselves are analysed and can be picked; their faces are not measured)
+      _detNote = [detFailLine(detFailed), scanTimeLine(Analyzer.timing)].where((x) => x.isNotEmpty).join('\n'); // shown under the picks after the ranking (the photos themselves are analysed and can be picked; their faces are not measured)
       if (c != null && keepFailures(_tried.length)) { for (final s in failed) { c.putFail(s.a.id, s.a.modifiedDateSecond ?? 0); } } // counted towards giving up only when this session analysed something (_tried: successes only, see _store)
       if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
       if (fs != null && peopleReady) { msg = 'מקבץ את האנשים שזוהו...'; notifyListeners(); try { fs.people = await peopleOff(fs.people, 0); } catch (_) {} await fs.save(kFaceModelId); }
@@ -722,7 +732,7 @@ class _HomeState extends State<Home> {
   Widget _header(BuildContext c) { final fg = fgOf(c); return Padding(padding: const EdgeInsets.fromLTRB(20, 4, 12, 0), child: Row(children: [
         const Wordmark(size: 20),
         const SizedBox(width: 10),
-        Text('v0.11.3 (17)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
+        Text('v0.11.4 (18)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
         const Spacer(),
         if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), child: Text('יציאה', style: tx(14, w: 600, color: fg.withValues(alpha: 0.72))))),
       ])); }
