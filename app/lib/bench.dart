@@ -47,6 +47,7 @@ const String kBenchTooFew = 'במדגם צריכות להיות 200 תמונות
 const String kBenchNoBest = 'קודם סמנו פנים ובחרו גודל';
 const String kBenchNeedP1 = 'קודם השלימו את כל הרצות שלב 1';
 const String kBenchLocked = 'אי אפשר לשנות את הגודל אחרי שהרצות שלב 2 התחילו';
+const String kBenchLeft = 'המדידה נעצרה כי האפליקציה יצאה מהמסך. ההרצה שנקטעה תתחיל מחדש';
 
 /// One finished run as read from its file: the photos (by sample position) and the figures the comparison needs beside them.
 class _Run {
@@ -89,9 +90,13 @@ class Bench extends ChangeNotifier {
   /// [cooling]: in the cool-down or waiting for the hold file before a run. [runPos] of [runCnt]: the run in progress among those this [runQueue] call runs.
   bool running = false, cooling = false; String? runName; int done = 0, total = 0, runPos = 0, runCnt = 0; String msg = '';
   int? bestPx;
-  List<String>? _sample; final Map<String, _Run> _runs = {}; List<_Mark> _marks = []; bool _stop = false;
+  List<String>? _sample; final Map<String, _Run> _runs = {}; List<_Mark> _marks = []; bool _stop = false; String _why = '';
   /// The sample's asset ids in order (null before [prepare]); position i is "photo i" everywhere else.
   List<String>? get sample => _sample;
+  /// [stop] was asked and the run has not ended yet (the photo(s) in flight finish first).
+  bool get stopping => running && _stop;
+  /// Marks stored (answers given so far, also those that no longer attach to a face).
+  int get answered => _marks.length;
 
   static int _wallNow() => DateTime.now().millisecondsSinceEpoch;
   static int _procRss() => ProcessInfo.currentRss;
@@ -149,7 +154,7 @@ class Bench extends ChangeNotifier {
     if (phase == 2 && !phase1Done) { msg = kBenchNeedP1; notifyListeners(); return; }
     if (phase == 2 && bestPx == null) { msg = kBenchNoBest; notifyListeners(); return; }
     final todo = [for (final r in planned(phase)) if (!_has(r.name)) r];
-    running = true; _stop = false; msg = ''; runCnt = todo.length; runPos = 0; notifyListeners();
+    running = true; _stop = false; _why = ''; msg = ''; runCnt = todo.length; runPos = 0; notifyListeners();
     try {
       for (final r in todo) {
         runPos++; runName = r.name; done = 0; total = _sample!.length; notifyListeners();
@@ -157,11 +162,11 @@ class Bench extends ChangeNotifier {
       }
       if (!_stop && msg.isEmpty) msg = 'השלב הסתיים';
     } catch (_) { if (msg.isEmpty) msg = 'המדידה נכשלה'; }
-    finally { if (_stop) msg = 'המדידה נעצרה'; running = false; cooling = false; runName = null; _stop = false; notifyListeners(); }
+    finally { if (_stop) msg = _why.isNotEmpty ? _why : 'המדידה נעצרה'; running = false; cooling = false; runName = null; _stop = false; _why = ''; notifyListeners(); }
   }
 
-  /// Ends after the photo(s) in flight; the partial run is discarded.
-  void stop() { if (!running) return; _stop = true; notifyListeners(); }
+  /// Ends after the photo(s) in flight; the partial run is discarded. [why], when given, is the [msg] once the run has ended (otherwise 'המדידה נעצרה').
+  void stop([String why = '']) { if (!running) return; _stop = true; if (why.isNotEmpty) _why = why; notifyListeners(); }
 
   /// The cool-down ([coolMs], in steps of a second), then every 5 s while pub/bench/hold exists. False when stopped meanwhile.
   Future<bool> _coolDown() async {

@@ -30,23 +30,45 @@ Widget _head(BuildContext c, String t) => Row(children: [
 
 Widget _page(List<Widget> children) => Scaffold(backgroundColor: kCream, body: Surface(dark: false, child: SafeArea(child: ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 24), children: children))));
 
+/// The people load as the benchmark screen sees it: [on] notifies when it changes, [done] = the load has ended (either way), [ok] = the face model loaded.
+class BenchPeople { const BenchPeople(this.on, this.done, this.ok); final Listenable on; final bool Function() done, ok; }
+const String kBenchWaitPeople = 'ממתינים לטעינת זיהוי האנשים';
+const String kBenchNoPeople = 'זיהוי האנשים לא זמין: מדדי האנשים לא יימדדו';
+
 class BenchScreen extends StatelessWidget {
-  const BenchScreen({super.key, required this.bench, this.crop = benchCrop, this.photo = benchPhoto});
-  final Bench bench; final BenchCrop crop; final BenchPhoto photo;
+  /// [people]: null counts as loaded and available (widget tests).
+  const BenchScreen({super.key, required this.bench, this.people, this.crop = benchCrop, this.photo = benchPhoto});
+  final Bench bench; final BenchPeople? people; final BenchCrop crop; final BenchPhoto photo;
+  @override
+  Widget build(BuildContext context) => _BenchBody(bench: bench, people: people, crop: crop, photo: photo);
+}
+
+class _BenchBody extends StatefulWidget {
+  const _BenchBody({required this.bench, required this.people, required this.crop, required this.photo});
+  final Bench bench; final BenchPeople? people; final BenchCrop crop; final BenchPhoto photo;
+  @override State<_BenchBody> createState() => _BenchBodyState();
+}
+class _BenchBodyState extends State<_BenchBody> {
+  // The finished runs and phase-1 state are file checks: during a run they are read once per run (when runPos or runName changes), not on every photo.
+  String? _at; List<String> _fin = const []; bool _p1 = false;
+  @override void initState() { super.initState(); final b = widget.bench; if (b.sample == null && !b.running) WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted && b.sample == null && !b.running) b.prepare(); }); }
 
   void _askStop(BuildContext context) => showDialog<void>(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('לעצור את המדידה?', style: dx(22, color: kInk, h: 1.25)),
-      actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('המשיכו', style: dx(16, color: kInk))), TextButton(onPressed: () { Navigator.pop(c); bench.stop(); Navigator.of(context).pop(); }, child: Text('עצרו', style: dx(16, color: kBad)))])));
+      actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('המשיכו', style: dx(16, color: kInk))), TextButton(onPressed: () { Navigator.pop(c); widget.bench.stop(); Navigator.of(context).pop(); }, child: Text('עצרו', style: dx(16, color: kBad)))])));
 
   @override
-  Widget build(BuildContext context) => _Prep(bench: bench, child: ListenableBuilder(listenable: bench, builder: (c, _) {
-        final b = bench, s = b.sample, run = b.running, mut = kInk.withValues(alpha: 0.62);
-        final p2Why = b.bestPx == null ? kBenchNoBest : (!b.phase1Done ? kBenchNeedP1 : null);
-        final idle = s != null && !run, nDisp = idle ? b.disputes().length : null; // not counted during a run: the comparison would cost time inside the measurement
+  Widget build(BuildContext context) { final pp = widget.people; return ListenableBuilder(listenable: Listenable.merge([widget.bench, if (pp != null) pp.on]), builder: (c, _) {
+        final b = widget.bench, s = b.sample, run = b.running, mut = kInk.withValues(alpha: 0.62);
+        final at = run ? '${b.runPos}|${b.runName}' : null; if (at == null || at != _at) { _fin = b.finished; _p1 = b.phase1Done; } _at = at;
+        final pDone = pp == null || pp.done(), pOk = pp == null || pp.ok();
+        final p2Why = b.bestPx == null ? kBenchNoBest : (!_p1 ? kBenchNeedP1 : null);
+        final idle = s != null && !run, go = idle && pDone, nDisp = idle ? b.disputes().length : null; // not counted during a run: the comparison would cost time inside the measurement
         Widget line(String t, {Key? key, Color? color}) => Padding(padding: const EdgeInsets.only(top: 8), child: Text(t, key: key, style: tx(14, h: 1.4, color: color)));
         return PopScope(canPop: !run, onPopInvokedWithResult: (did, _) { if (!did && b.running) _askStop(c); }, child: _page([
           _head(c, 'מדידת מהירות הסריקה'),
           line(s != null ? 'המדגם: ${s.length} תמונות' : (b.msg.isNotEmpty ? b.msg : 'מכין את המדגם...'), key: const ValueKey('bench-sample')),
           if (s != null && b.msg.isNotEmpty) line(b.msg, key: const ValueKey('bench-msg'), color: kInk),
+          if (!pDone) line(kBenchWaitPeople, key: const ValueKey('bench-people'), color: mut) else if (!pOk) line(kBenchNoPeople, key: const ValueKey('bench-people'), color: mut),
           if (run) Panel(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('הרצה ${b.runPos} מתוך ${b.runCnt} · ${b.runName ?? ''}', style: tx(15, w: 700)),
             const SizedBox(height: 8), LinearProgressIndicator(value: b.total <= 0 ? 0 : b.done / b.total, minHeight: 6, borderRadius: BorderRadius.circular(99)),
@@ -54,31 +76,24 @@ class BenchScreen extends StatelessWidget {
             if (b.cooling) Padding(padding: const EdgeInsets.only(top: 4), child: Text('ממתינים להתקררות', style: tx(14, color: mut))),
           ])),
           const SizedBox(height: 16),
-          BrandButton('הריצו את שלב 1', key: const ValueKey('bench-p1'), icon: Icons.play_arrow_rounded, onTap: idle ? () => b.runQueue(1) : null),
+          BrandButton('הריצו את שלב 1', key: const ValueKey('bench-p1'), icon: Icons.play_arrow_rounded, onTap: go ? () => b.runQueue(1) : null),
           const SizedBox(height: 10),
-          BrandButton('הריצו את שלב 2', key: const ValueKey('bench-p2'), icon: Icons.play_arrow_rounded, onTap: idle && p2Why == null ? () => b.runQueue(2) : null),
+          BrandButton('הריצו את שלב 2', key: const ValueKey('bench-p2'), icon: Icons.play_arrow_rounded, onTap: go && p2Why == null ? () => b.runQueue(2) : null),
           if (p2Why != null) line(p2Why, color: mut),
           const SizedBox(height: 10),
-          BrandButton('עצרו', key: const ValueKey('bench-stop'), ghost: true, icon: Icons.stop_rounded, onTap: run ? b.stop : null),
+          BrandButton(b.stopping ? 'עוצרים...' : 'עצרו', key: const ValueKey('bench-stop'), ghost: true, icon: Icons.stop_rounded, onTap: run && !b.stopping ? b.stop : null),
           const SizedBox(height: 18),
           Text('הגודל הטוב ביותר', style: tx(14, w: 700)), const SizedBox(height: 8),
           Wrap(spacing: 8, runSpacing: 8, children: [for (final px in kBenchSizes) Pill('$px', key: ValueKey('bench-best-$px'), selected: b.bestPx == px, onTap: () { if (idle) b.setBest(px); })]),
           const SizedBox(height: 18),
           BrandButton(nDisp == null ? 'סימון פנים' : 'סימון פנים ($nDisp)', key: const ValueKey('bench-mark'), ghost: true, icon: Icons.face_rounded,
-              onTap: idle ? () => Navigator.of(c).push(MaterialPageRoute<void>(builder: (_) => MarkScreen(bench: b, crop: crop, photo: photo))) : null),
+              onTap: idle ? () => Navigator.of(c).push(MaterialPageRoute<void>(builder: (_) => MarkScreen(bench: b, crop: widget.crop, photo: widget.photo))) : null),
           const SizedBox(height: 10),
           BrandButton('ייצוא התוצאות', key: const ValueKey('bench-export'), ghost: true, icon: Icons.ios_share_rounded, onTap: idle ? b.writeExport : null),
           const SizedBox(height: 18),
-          _Runs(bench: b, names: b.finished),
+          _Runs(bench: b, names: _fin),
         ]));
-      }));
-}
-
-/// Calls [Bench.prepare] once after the first frame when there is no sample yet and nothing runs.
-class _Prep extends StatefulWidget { const _Prep({required this.bench, required this.child}); final Bench bench; final Widget child; @override State<_Prep> createState() => _PrepState(); }
-class _PrepState extends State<_Prep> {
-  @override void initState() { super.initState(); final b = widget.bench; if (b.sample == null && !b.running) WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted && b.sample == null && !b.running) b.prepare(); }); }
-  @override Widget build(BuildContext context) => widget.child;
+      }); }
 }
 
 /// One line per finished run [names], read from its file under priv/bench: name, total minutes, seconds per photo ('לא נקרא' when the file cannot be read).
@@ -116,25 +131,33 @@ class MarkScreen extends StatelessWidget {
 
 class _MarkBody extends StatefulWidget { const _MarkBody({required this.bench, required this.crop, required this.photo}); final Bench bench; final BenchCrop crop; final BenchPhoto photo; @override State<_MarkBody> createState() => _MarkBodyState(); }
 class _MarkBodyState extends State<_MarkBody> {
-  int _m = 0; bool _busy = false; // _m: faces to mark since the screen opened (grows if an undo brings back one answered before)
-  String _for = ''; Future<Uint8List?>? _crop; Future<({Uint8List bytes, double ratio})?>? _photo;
+  bool _busy = false;
+  /// The current face (asset id and box), its crop once loaded, whether that load ended, and whether the crop cannot be shown (null, a throw, or bytes that do not decode).
+  String _for = ''; Uint8List? _cropB; bool _cropDone = false, _cropBad = false; Future<({Uint8List bytes, double ratio})?>? _photo;
+  void _load(String k, String id, List<double> box) {
+    _for = k; _cropB = null; _cropDone = false; _cropBad = false; _photo = widget.photo(id);
+    widget.crop(id, box).then<Uint8List?>((v) => v, onError: (_) => null).then((v) { if (!mounted || _for != k) return; setState(() { _cropB = v; _cropDone = true; _cropBad = v == null; }); });
+  }
+  void _broken(String k) => WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted && _for == k && !_cropBad) setState(() => _cropBad = true); });
   Future<void> _do(Future<void> Function() f) async { if (_busy) return; setState(() => _busy = true); try { await f(); } finally { if (mounted) setState(() => _busy = false); } }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(listenable: widget.bench, builder: (c, _) {
-        final b = widget.bench, d = b.disputes(), s = b.sample; if (d.length > _m) _m = d.length;
+        final b = widget.bench, d = b.disputes(), s = b.sample, given = b.answered;
         final cur = d.isEmpty || s == null ? null : d.first, id = cur == null ? null : s![cur.photo];
-        if (cur != null) { final k = '$id ${cur.box.join(',')}'; if (k != _for) { _for = k; _crop = widget.crop(id!, cur.box); _photo = widget.photo(id); } }
-        Widget ans(String label, String key, String v, {bool ghost = false}) => Expanded(child: BrandButton(label, key: ValueKey(key), ghost: ghost, onTap: _busy ? null : () => _do(() => b.mark(cur!.photo, cur.box, v))));
+        if (cur != null) { final k = '$id ${cur.box.join(',')}'; if (k != _for) _load(k, id!, cur.box); }
+        final k = _for, blind = _cropBad;
+        Widget ans(String label, String key, String v, {bool ghost = false}) => Expanded(child: BrandButton(label, key: ValueKey(key), ghost: ghost, onTap: _busy || (blind && v != 'u') ? null : () => _do(() => b.mark(cur!.photo, cur.box, v))));
         final undo = TextButton(key: const ValueKey('mark-undo'), onPressed: _busy ? null : () => _do(b.unmarkLast), child: Text('בטלו את האחרון', style: tx(14, w: 700)));
         return _page([
           _head(c, 'סימון פנים'),
           if (cur == null) ...[const SizedBox(height: 40), Center(child: Text('אין עוד פנים לסימון', style: dx(20))), const SizedBox(height: 12), Center(child: undo)]
           else ...[
-            Padding(padding: const EdgeInsets.only(top: 4, bottom: 12), child: Text('${_m - d.length + 1} מתוך $_m', key: const ValueKey('mark-count'), style: tx(14, color: kInk.withValues(alpha: 0.62)))),
-            Center(child: ClipRRect(borderRadius: BorderRadius.circular(16), child: SizedBox(width: 192, height: 192, child: FutureBuilder<Uint8List?>(future: _crop, builder: (_, sn) => sn.data == null
-                ? ColoredBox(color: kInk.withValues(alpha: 0.08), child: sn.connectionState == ConnectionState.done ? const Icon(Icons.image_not_supported_rounded) : null)
-                : Image.memory(sn.data!, fit: BoxFit.cover, gaplessPlayback: true))))),
+            Padding(padding: const EdgeInsets.only(top: 4, bottom: 12), child: Text('${given + 1} מתוך ${given + d.length}', key: const ValueKey('mark-count'), style: tx(14, color: kInk.withValues(alpha: 0.62)))),
+            Center(child: ClipRRect(borderRadius: BorderRadius.circular(16), child: SizedBox(width: 192, height: 192, child: _cropB == null || blind
+                ? ColoredBox(color: kInk.withValues(alpha: 0.08), child: _cropDone ? const Icon(Icons.image_not_supported_rounded) : null)
+                : Image.memory(_cropB!, fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, __, ___) { _broken(k); return ColoredBox(color: kInk.withValues(alpha: 0.08)); })))),
+            if (blind) Padding(padding: const EdgeInsets.only(top: 8), child: Center(child: Text('לא ניתן לטעון את התמונה', key: const ValueKey('mark-bad'), style: tx(14, w: 700, color: kBad)))),
             const SizedBox(height: 14),
             Center(child: SizedBox(width: 200, child: FutureBuilder<({Uint8List bytes, double ratio})?>(future: _photo, builder: (_, sn) { final p = sn.data; if (p == null) return const SizedBox(height: 40);
               return AspectRatio(aspectRatio: p.ratio, child: Stack(fit: StackFit.expand, children: [Image.memory(p.bytes, fit: BoxFit.fill, gaplessPlayback: true), CustomPaint(painter: _BoxPaint(cur.box))])); }))),

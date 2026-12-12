@@ -3,10 +3,12 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:smileyon_app/analyzer.dart';
 import 'package:smileyon_app/bench.dart';
+import 'package:smileyon_app/main.dart' show AppState;
 import 'package:smileyon_app/people.dart';
 
 /// A square face at ([l], [t]) of width [w] px; with [eyes] both eye landmarks (eligible from 40 px), without them never eligible.
@@ -125,6 +127,37 @@ void main() {
     final again = e.calls.sublist(before);
     expect(again.first.run, 's1536'); expect(again.first.i, 0); expect(again.where((c) => c.run == 'ref-a'), isEmpty);
     expect(e.b.finished, phase1);
+  });
+
+  test('stop with a reason: stopping until the photo in flight ends, then the reason in msg', () async {
+    e = Env(); await e.b.prepare(); String? during; bool? stoppingDuring;
+    e.hook = (run, i) { if (run == 's1536' && i == 50) { e.b.stop('סיבה לדוגמה'); during = e.b.msg; stoppingDuring = e.b.stopping; } return null; };
+    await e.b.runQueue(1);
+    expect(during, isNot('סיבה לדוגמה')); expect(stoppingDuring, isTrue); expect(e.b.msg, 'סיבה לדוגמה'); expect(e.b.stopping, isFalse); expect(e.b.running, isFalse);
+    expect(e.run('s1536').existsSync(), false);
+  });
+
+  test('the app leaving the foreground stops and discards the run in progress; inactive alone does not; finished runs stay and the queue restarts that run from photo 0', () async {
+    e = Env(); await e.b.prepare(); final st = AppState()..useBench(e.b);
+    e.hook = (run, i) { if (run == 's1536' && i == 40) st.onLifecycle(AppLifecycleState.inactive); if (run == 's1536' && i == 50) st.onLifecycle(AppLifecycleState.paused); return null; };
+    await e.b.runQueue(1);
+    expect(e.b.finished, ['ref-a']); expect(e.run('s1536').existsSync(), false); expect(e.run('ref-a').existsSync(), true); expect(e.b.msg, kBenchLeft);
+    expect(e.calls.where((c) => c.run == 's1536').length, 51, reason: 'inactive at photo 40 did not stop it; paused at 50 did, after the photo in flight');
+    e.hook = null; st.onLifecycle(AppLifecycleState.resumed); final before = e.calls.length;
+    await e.b.runQueue(1);
+    final again = e.calls.sublist(before); expect(again.first.run, 's1536'); expect(again.first.i, 0); expect(e.b.finished, phase1);
+    // hidden and detached stop it too
+    for (final s in [AppLifecycleState.hidden, AppLifecycleState.detached]) {
+      e.drop('ref-b'); st.onLifecycle(AppLifecycleState.resumed);
+      e.hook = (run, i) { if (run == 'ref-b' && i == 5) st.onLifecycle(s); return null; };
+      await e.b.runQueue(1); expect(e.run('ref-b').existsSync(), false, reason: '$s'); expect(e.b.msg, kBenchLeft);
+    }
+  });
+
+  test('answered counts the stored marks', () async {
+    e = Env(); await e.b.prepare(); await e.b.runQueue(1);
+    expect(e.b.answered, 0); await e.b.mark(0, [0.05, 0.05, 0.15, 0.2], 'f'); await e.b.mark(1, [0.05, 0.05, 0.15, 0.2], 'n'); expect(e.b.answered, 2);
+    await e.b.unmarkLast(); expect(e.b.answered, 1);
   });
 
   test('a missing sample photo stops the run with the Hebrew message and saves nothing', () async {

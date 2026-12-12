@@ -300,7 +300,8 @@ class AppState extends ChangeNotifier {
     try { await _relist(); } finally { busy = false; msg = ''; rescorePicks(); notifyListeners(); }
   }
   /// Back in the foreground on the results: re-list the gallery and recount the new photos (no restore, no scan).
-  Future<void> onResume() async { if (stage != Stage.results || busy || _listing) return; await _relist(); newCount = _countNew(); notifyListeners(); }
+  Future<void> onResume() async { if (stage != Stage.results || busy || _listing) return; if (Bench.enabled && bench?.running == true) return; // no re-list or prune inside a benchmark measurement
+    await _relist(); newCount = _countNew(); notifyListeners(); }
 
   /// Brings back the last picks (years, picks with their uploaded obj) from the cache. True when something came back; the stage is then results.
   Future<bool> restore() async {
@@ -455,6 +456,7 @@ class AppState extends ChangeNotifier {
   /// Refused while busy, listing or a run holds the guard. When the gallery cannot be read (no access, or an empty listing) the job stays and [msg] says so.
   Future<void> continueJob() async {
     if (job == null || busy || _listing || _job.on) return;
+    if (Bench.enabled && bench?.running == true) return; // also while a stopped run finishes its photo in flight
     await _job.run(() async {
       final j = job; if (j == null) return;
       var fresh = <Shot>[]; busy = true; _listing = true; msg = 'בודק תמונות חדשות בגלריה...'; notifyListeners();
@@ -501,6 +503,8 @@ class AppState extends ChangeNotifier {
   /// The app's lifecycle: paused, hidden or detached hold the scan (the system may stop the process at any moment); resumed releases the hold.
   /// inactive changes nothing (a permission dialog or the notification shade must not hold the scan).
   void onLifecycle(AppLifecycleState s) {
+    // dev builds: a benchmark run measured partly in the background would be wrong, so it is stopped and discarded (it starts again from its first photo)
+    if (Bench.enabled && (s == AppLifecycleState.paused || s == AppLifecycleState.hidden || s == AppLifecycleState.detached) && bench?.running == true) bench!.stop(kBenchLeft);
     if (s == AppLifecycleState.paused || s == AppLifecycleState.hidden || s == AppLifecycleState.detached) { if (!held) { held = true; _holdN++; eta = ''; notifyListeners(); } }
     else if (s == AppLifecycleState.resumed && held) { held = false; _open(); notifyListeners(); }
   }
@@ -622,6 +626,7 @@ class AppState extends ChangeNotifier {
   /// Refused while a scan or ranking runs, so a second tap cannot start a second ranking.
   Future<void> confirmPeople(Set<int> ids) async {
     final fs = faceStore; if (fs == null || busy || _job.on) return;
+    if (Bench.enabled && bench?.running == true) return; // its rescan would analyse beside a benchmark run
     await _job.run(() async {
       fs.people..choose(ids)..on = ids.isNotEmpty; unawaited(fs.save(kFaceModelId)); // saves run in order; the ranking need not wait for the file
       _recount();
@@ -877,7 +882,7 @@ class _HomeState extends State<Home> {
       ])); }
 
   /// Dev builds only: the benchmark screen, when nothing scans, ranks or lists.
-  void _openBench() { if (!Bench.enabled) return; final b = st.bench; if (b == null || !st.benchOk) return; Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => BenchScreen(bench: b))); }
+  void _openBench() { if (!Bench.enabled) return; final b = st.bench; if (b == null || !st.benchOk) return; Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => BenchScreen(bench: b, people: BenchPeople(st, () => st.peopleDone, () => st.peopleReady)))); }
 
   // Gallery tile: square photo, radius 6. Selected: 3px sun border inside the tile and a tick that springs in. No bytes yet: faint sun surface (spinner unless reduced motion). Undecodable bytes: icon placeholder.
   Widget _tile(String o, {bool sel = false, VoidCallback? onTap, int i = 0}) => Builder(builder: (c) {
