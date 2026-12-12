@@ -1,0 +1,192 @@
+import copy
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(__file__))
+import report as R  # noqa: E402
+
+NM = R.NM
+T0_MS = 1_000_000
+
+
+def cmp_(**kw):
+    c = dict(found=100, foundEl=80, lost=0, lostEl=0, added=0, addedEl=0, missed=10, missedEl=8, falseN=2, falseEl=1,
+             markedF=50, markedFEl=40, markedN=10, unmarked=3, pairN=100, pairChange=0.0, simN=90, simMean=0.9, simP10=0.8)
+    c.update(kw)
+    return c
+
+
+def run(name, start, wall=100_000, cmp=None, rss=500_000_000, over32=10, frames=1000, par=1, **kw):
+    r = dict(name=name, phase=1, cfg={'par': par}, start=start, end=start + wall, wallMs=wall,
+             timing=dict(n=200, quickN=100, base=1, quick=1, bigImg=1, bigDet=1, people=1),
+             rssMax=rss, frames=dict(n=frames, worstMs=50.0, over32=over32), people=5, n=200, errors=0, faces=100, eligible=80,
+             cmp=cmp if cmp is not None else cmp_())
+    r.update(kw)
+    return r
+
+
+def export(runs):
+    return dict(v=1, photos=200, runs=runs, marks=dict(disputed=20, asked=20, marked=15, mf=10, mn=3, mu=2),
+                dup=dict(all=dict(groups=5, skipped=8, savedMs=4000, savedBigMs=3000, differ=1, worse=0, peopleLose=1, peopleUnder3=0),
+                         g3=dict(groups=2, skipped=3, savedMs=None, savedBigMs=None, differ=0, worse=0, peopleLose=None, peopleUnder3=None)))
+
+
+def samples_csv(rows):
+    p = tempfile.NamedTemporaryFile('w', suffix='.csv', delete=False)
+    p.write('epoch_ms,level,charge_uah,batt_temp_c,thermal_status,pss_kb\n')
+    for r in rows:
+        p.write(','.join('' if x is None else str(x) for x in r) + '\n')
+    p.close()
+    self_path = p.name
+    return self_path
+
+
+def steady(t_from, t_to, level0=80, charge0=3_000_000, temp=30.0, thermal=0, pss=400_000):
+    rows, k = [], 0
+    for ts in range(t_from, t_to + 1, 10_000):
+        rows.append([ts, level0 - k // 6, None if charge0 is None else charge0 - k * 1000, temp, thermal, pss])
+        k += 1
+    return rows
+
+
+class ReportTest(unittest.TestCase):
+    def render(self, runs, rows):
+        path = samples_csv(rows)
+        self.addCleanup(os.unlink, path)
+        return R.render(export(runs), R.load_samples(path))
+
+    # --- thresholds (spec): 2 points, 1 point, 2%, thermal above light, memory 1.5x, slow frames
+    def evaluate(self, r_cmp=None, rss=500_000_000, over32=10, thermal=0, ref_cmp=None):
+        ref = run('ref-a', T0_MS, cmp=ref_cmp)
+        r = run('s1536', T0_MS + 200_000, cmp=r_cmp, rss=rss, over32=over32)
+        rows = steady(T0_MS, T0_MS + 400_000, thermal=0)
+        rows = [x if not (r['start'] <= x[0] <= r['end']) else x[:4] + [thermal, x[5]] for x in rows]
+        s = R.load_samples(samples_csv(rows))
+        dev = R.device(r, s, R.first_temp(s))
+        return R.evaluate(r, ref, dev)
+
+    def test_missed_threshold_two_points(self):
+        # reference 8/40 = 20%; run 9/40 = 22.5% -> +2.5 points fails; 8.8?: use 40 denominators: 9 -> +2.5
+        self.assertIs(self.evaluate(cmp_(missedEl=9))['missed'][1], False)
+        # exactly +2.0 points: 80 denominator, ref 16 -> 20%, run 18 -> 22.5? use 40: ref 8, run 8.8 impossible; use markedFEl=50: ref 10 (20%), run 11 (22%)
+        ev = self.evaluate(cmp_(missedEl=11, markedFEl=50), ref_cmp=cmp_(missedEl=10, markedFEl=50))
+        self.assertIs(ev['missed'][1], True)
+        self.assertIs(self.evaluate(cmp_(missedEl=7))['missed'][1], True)
+
+    def test_false_threshold_one_point(self):
+        # share of eligible found faces: ref 1/80 = 1.25%; run 3/80 = 3.75% -> +2.5 fails; 2/80 = 2.5% -> +1.25 fails
+        self.assertIs(self.evaluate(cmp_(falseEl=2))['false'][1], False)
+        # +1.0 exactly: foundEl 100, ref 1, run 2
+        ev = self.evaluate(cmp_(falseEl=2, foundEl=100), ref_cmp=cmp_(falseEl=1, foundEl=100))
+        self.assertIs(ev['false'][1], True)
+
+    def test_pairs_threshold_two_percent(self):
+        self.assertIs(self.evaluate(cmp_(pairChange=0.021))['pairs'][1], False)
+        self.assertIs(self.evaluate(cmp_(pairChange=0.02))['pairs'][1], True)
+        self.assertEqual(self.evaluate(cmp_(pairN=0, pairChange=0.0))['pairs'], (NM, None))
+
+    def test_thermal_above_light_fails(self):
+        self.assertIs(self.evaluate(thermal=2)['thermal'][1], False)
+        self.assertIs(self.evaluate(thermal=1)['thermal'][1], True)
+
+    def test_memory_one_and_a_half(self):
+        self.assertIs(self.evaluate(rss=750_000_001)['mem'][1], False)
+        self.assertIs(self.evaluate(rss=750_000_000)['mem'][1], True)
+
+    def test_slow_frames_not_worse_than_reference(self):
+        self.assertIs(self.evaluate(over32=11)['slow'][1], False)
+        self.assertIs(self.evaluate(over32=10)['slow'][1], True)
+        self.assertIs(self.evaluate(over32=3)['slow'][1], True)
+
+    def test_unmeasured_threshold_is_not_zero_and_not_pass(self):
+        ev = self.evaluate(cmp_(markedFEl=0))
+        self.assertEqual(ev['missed'], (NM, None))
+        self.assertEqual(R.verdict(ev).startswith('לא הוכרע'), True)
+
+    def test_verdict(self):
+        ev = self.evaluate()
+        self.assertEqual(R.verdict(ev), 'עובר')
+        self.assertEqual(R.verdict(self.evaluate(rss=900_000_000)), 'לא עובר')
+
+    # --- samples
+    def test_missing_charge_counter_prints_not_measured(self):
+        rows = steady(T0_MS, T0_MS + 400_000, charge0=None)
+        text = self.render([run('ref-a', T0_MS), run('s1536', T0_MS + 200_000)], rows)
+        line = [l for l in text.splitlines() if l.startswith('| s1536 |') and 'mAh' not in l and 'MB' in l][0]
+        self.assertIn(NM, line)
+        self.assertNotIn('0.0 mAh', line)
+        self.assertIn('נק׳ אחוז', line)  # the level still shows
+
+    def test_charge_counter_present(self):
+        d = R.device(run('ref-a', T0_MS), R.load_samples(samples_csv(steady(T0_MS, T0_MS + 100_000))), 30.0)
+        self.assertAlmostEqual(d['charge_used_mah'], 10.0)
+
+    def test_no_thermal_status_is_not_measured(self):
+        rows = [x[:4] + [None, x[5]] for x in steady(T0_MS, T0_MS + 400_000)]
+        s = R.load_samples(samples_csv(rows))
+        d = R.device(run('ref-a', T0_MS), s, 30.0)
+        self.assertIsNone(d['thermal_max'])
+        self.assertEqual(R.evaluate(run('s', T0_MS), run('ref-a', T0_MS), d)['thermal'], (NM, None))
+
+    def test_hot_start_marked_for_repeat(self):
+        rows = steady(T0_MS, T0_MS + 190_000, temp=30.0) + steady(T0_MS + 200_000, T0_MS + 400_000, temp=31.5)
+        text = self.render([run('ref-a', T0_MS), run('s1536', T0_MS + 200_000)], rows)
+        hot = [l for l in text.splitlines() if l.startswith('| s1536 |') and 'לחזור על ההרצה' in l]
+        self.assertTrue(hot)
+        cool = [l for l in text.splitlines() if l.startswith('| ref-a |') and 'לחזור על ההרצה' in l]
+        self.assertFalse(cool)
+
+    def test_exactly_one_degree_is_not_hot(self):
+        rows = steady(T0_MS, T0_MS + 190_000, temp=30.0) + steady(T0_MS + 200_000, T0_MS + 400_000, temp=31.0)
+        s = R.load_samples(samples_csv(rows))
+        self.assertFalse(R.device(run('s1536', T0_MS + 200_000), s, R.first_temp(s))['hot'])
+
+    # --- times
+    def test_983_photos_time_is_seconds_per_photo_times_983(self):
+        r = run('ref-a', T0_MS, wall=280_000)  # 1.4 s per photo
+        self.assertAlmostEqual(R.sec_per_photo(r), 1.4)
+        text = self.render([r], steady(T0_MS, T0_MS + 300_000))
+        # 1.4 x 983 = 1376.2 s -> 22:56, labelled as an extrapolation
+        self.assertIn('22:56', text)
+        self.assertIn('הערכה', text)
+
+    def test_parallel_run_uses_wall_time_not_per_photo_times(self):
+        r = run('p2-2048', T0_MS, wall=100_000, par=2)
+        r['ms'] = [900] * 200  # overlapping per-photo times must be ignored
+        self.assertAlmostEqual(R.sec_per_photo(r), 0.5)
+
+    def test_null_figures_print_not_measured(self):
+        r = run('s1536', T0_MS + 200_000, cmp=cmp_(simMean=None, simP10=None, simN=0))
+        r['rssMax'] = None
+        r['frames'] = dict(n=0, worstMs=0, over32=0)
+        text = self.render([run('ref-a', T0_MS), r], steady(T0_MS, T0_MS + 400_000))
+        line = [l for l in text.splitlines() if l.startswith('| s1536 |') and 'MB' in l][0]
+        self.assertTrue(line.split('|')[2].strip() == NM)  # memory
+        self.assertIn(NM, [c.strip() for c in line.split('|')])
+        self.assertNotIn('| 0 MB', line)
+
+    def test_missing_reference_does_not_crash(self):
+        text = self.render([run('s1536', T0_MS)], steady(T0_MS, T0_MS + 100_000))
+        self.assertIn(NM, text)
+
+    def test_report_has_sections_and_dup(self):
+        text = self.render([run('ref-a', T0_MS), run('ref-b', T0_MS + 200_000)], steady(T0_MS, T0_MS + 400_000))
+        for s in ('## זמנים', '## רעש מדידה', '## סימולציית דילוג', '## סף פתיחה', '## הערות והגדרות'):
+            self.assertIn(s, text)
+        self.assertIn(NM, text)  # g3 dup savedMs null
+
+    def test_main_writes_file(self):
+        import json
+        d = tempfile.mkdtemp()
+        e, c, o = os.path.join(d, 'e.json'), samples_csv(steady(T0_MS, T0_MS + 400_000)), os.path.join(d, 'o.md')
+        with open(e, 'w') as f:
+            json.dump(export([run('ref-a', T0_MS), run('s1536', T0_MS + 200_000)]), f)
+        self.assertEqual(R.main(['report.py', e, c, o]), 0)
+        with open(o, encoding='utf-8') as f:
+            self.assertIn('דוח מדידת מהירות', f.read())
+
+
+if __name__ == '__main__':
+    unittest.main()
