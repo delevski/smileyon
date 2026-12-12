@@ -73,6 +73,34 @@ class ParseTest(unittest.TestCase):
             rc = subprocess.run(['bash', '-c', '. "%s/parse.sh"; temp_above "%s" "%s"' % (HERE, t, t0)]).returncode
             self.assertEqual(rc, want, (t, t0))
 
+    def test_hold_wanted(self):
+        for t, t0, want in (('31.3', '30.2', 'yes'), ('31.2', '30.2', 'no'), ('30.0', '30.2', 'no'), ('', '30.0', 'no'), ('31', '', 'no')):
+            out = subprocess.run(['bash', '-c', '. "%s/parse.sh"; hold_wanted "%s" "%s"' % (HERE, t, t0)], capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out, want, (t, t0))
+
+    def test_csv_line(self):
+        def line(*a):
+            return subprocess.run(['bash', '-c', '. "%s/parse.sh"; csv_line %s' % (HERE, ' '.join('"%s"' % x for x in a))], capture_output=True, text=True).stdout
+        self.assertEqual(line('1700', '87', '3012345', '31.2', '1', '412345'), '1700,87,3012345,31.2,1,412345\n')
+        self.assertEqual(line('1700', '', '', '', '', ''), '1700,,,,,\n')
+        self.assertEqual(line('1700'), '1700,,,,,\n')
+
+    def test_reading_failed(self):
+        for v, want in (('', 0), ('87', 1)):
+            rc = subprocess.run(['bash', '-c', '. "%s/parse.sh"; reading_failed "%s"' % (HERE, v)]).returncode
+            self.assertEqual(rc, want)
+
+    def test_sample_refuses_existing_file_without_append(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        f = os.path.join(d, 'x.csv')
+        open(f, 'w').close()
+        r = subprocess.run(['bash', os.path.join(HERE, 'sample.sh'), f], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('--append', r.stderr)
+        r = subprocess.run(['bash', os.path.join(HERE, 'sample.sh')], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 2)
+
 
 if __name__ == '__main__':
     unittest.main()

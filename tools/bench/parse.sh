@@ -33,3 +33,12 @@ parse_pss() {
 
 # parse_hot <temp> <t0>: succeeds when temp is above t0 + 1.0
 temp_above() { awk -v t="$1" -v t0="$2" 'BEGIN { exit !(t != "" && t0 != "" && t + 0 > t0 + 1.0) }'; }
+
+# hold_wanted <temp> <t0>: prints "yes" when the hold file should exist (temperature known and above t0 + 1.0), else "no". A missing temperature means "no".
+hold_wanted() { if temp_above "$1" "$2"; then echo yes; else echo no; fi; }
+
+# csv_line <epoch_ms> <level> <charge> <temp> <thermal> <pss>: one CSV line; every value may be empty
+csv_line() { printf '%s,%s,%s,%s,%s,%s\n' "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}"; }
+
+# failed_reading: succeeds when the battery text has no level (adb returned nothing usable)
+reading_failed() { [ -z "$1" ]; }

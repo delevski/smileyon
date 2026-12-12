@@ -5,7 +5,7 @@ Nothing here is device-tested: the scripts were checked only against fictional t
 
 ## sample.sh
 
-`tools/bench/sample.sh <out.csv>` reads the phone over adb every 10 s (`SAMPLE_INTERVAL` changes it) and appends
+`tools/bench/sample.sh [--append] <out.csv>` reads the phone over adb every 10 s (`SAMPLE_INTERVAL` changes it) and appends
 `epoch_ms,level,charge_uah,batt_temp_c,thermal_status,pss_kb`:
 
 - `dumpsys battery`: `level`, `Charge counter` (microampere-hours), `temperature` / 10.
@@ -59,3 +59,20 @@ the CSV) is marked `לחזור על ההרצה`. The verdict is `עובר` (all 
 ## Tests
 
 `python3 -m unittest discover -s tools/bench -p 'test_*.py'` and `bash -n tools/bench/sample.sh`. All fixtures are fictional.
+
+## After a crash: the hold file
+
+If `sample.sh` is killed, or adb is unreachable when it exits, `bench/hold` may stay on the phone and the app keeps waiting. `sample.sh` removes it
+at start (before the first reading) and on exit, and prints a warning on stderr with the exact command when a removal fails. By hand:
+
+    adb shell rm -f /sdcard/Android/data/app.smileyon.smileyon_app.dev/files/bench/hold
+
+The stop button in the app (`עצרו`) also ends the wait.
+
+## Sessions and T0
+
+`sample.sh` refuses to write to an existing CSV unless `--append` is given. One benchmark phase should be one sampling session: `report.py` takes T0 as
+the first temperature in the CSV, so an appended file would have a T0 different from the one `sample.sh` used for the hold decisions.
+A reading where adb returned nothing is still written (timestamp only) and a line with `קריאה נכשלה` and the time goes to stderr; if the phone becomes
+plugged in a warning goes to stderr and the reading is written as usual (the report prints `לא נמדד` for a battery that rose, with a footnote).
+The report is in Hebrew; only run names, numbers and the units mAh, MB, ms and °C stay in Latin letters.

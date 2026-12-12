@@ -11,7 +11,7 @@ import sys
 NM = 'לא נמדד'
 REF = 'ref-a'
 EXTRAP_PHOTOS = 983
-THERMAL_NAMES = {0: 'none', 1: 'light', 2: 'moderate', 3: 'severe', 4: 'critical', 5: 'emergency', 6: 'shutdown'}
+THERMAL_NAMES = {0: 'ללא', 1: 'קל', 2: 'בינוני', 3: 'חמור', 4: 'קריטי', 5: 'חירום', 6: 'כיבוי'}
 # opening thresholds of the spec
 T_MISSED_PP, T_FALSE_PP, T_PAIRS, T_THERMAL, T_MEM, HOT_DEG = 2.0, 1.0, 0.02, 1, 1.5, 1.0
 NEAR_MS = 30000  # a sample this close before a run's start counts as its start reading
@@ -60,7 +60,7 @@ def first_temp(samples):
 def device(run, samples, t0):
     """What the samples say about one run (between its start and end); None for what they do not say."""
     st, en = _num(run.get('start')), _num(run.get('end'))
-    d = {'temp_start': None, 'temp_end': None, 'thermal_max': None, 'pss_max': None, 'level_used': None, 'charge_used_mah': None, 'hot': False}
+    d = {'temp_start': None, 'temp_end': None, 'thermal_max': None, 'pss_max': None, 'level_used': None, 'charge_used_mah': None, 'hot': False, 'battery_rose': False}
     if st is None or en is None:
         return d
     win = [s for s in samples if st <= s['ts'] <= en]
@@ -80,9 +80,15 @@ def device(run, samples, t0):
     lv = [s['level'] for s in win if s['level'] is not None]
     if len(lv) >= 2:
         d['level_used'] = lv[0] - lv[-1]
+        if d['level_used'] < 0:
+            d['level_used'] = None
+            d['battery_rose'] = True
     ch = [s['charge'] for s in win if s['charge'] is not None]
     if len(ch) >= 2:
         d['charge_used_mah'] = (ch[0] - ch[-1]) / 1000.0
+        if d['charge_used_mah'] < 0:
+            d['charge_used_mah'] = None
+            d['battery_rose'] = True
     if d['temp_start'] is not None and t0 is not None and d['temp_start'] > t0 + HOT_DEG + EPS:
         d['hot'] = True
     return d
@@ -122,7 +128,7 @@ def evaluate(run, ref, dev, marks=None):
     tm = dev['thermal_max']
     out['thermal'] = (NM, None) if tm is None else ('%d (%s)' % (tm, THERMAL_NAMES.get(tm, '?')), tm <= T_THERMAL)
     ratio = _div(r['mem'], b['mem'])
-    out['mem'] = (NM, None) if ratio is None else ('x%.2f' % ratio, ratio <= T_MEM + EPS)
+    out['mem'] = (NM, None) if ratio is None else ('×%.2f' % ratio, ratio <= T_MEM + EPS)
     if r['slow'] is None or b['slow'] is None:
         out['slow'] = (NM, None)
     else:
@@ -181,8 +187,8 @@ def render(export, samples):
     t0 = first_temp(samples)
     dev = {r['name']: device(r, samples, t0) for r in runs}
     L = ['# דוח מדידת מהירות סריקה', '',
-         'מספרים מצטברים בלבד. ערך שלא נמדד מסומן `%s` ואינו אפס. זמן צפוי ל-%d תמונות הוא הערכה מהמדגם (extrapolation), לא מדידה.' % (NM, EXTRAP_PHOTOS), '',
-         'תמונות במדגם: %s. הרצות: %d. טמפרטורת ההתחלה הראשונה בקובץ הדגימות (T0): %s.' % (fmt_int(export.get('photos')), len(runs), fmt(t0, 1, ' C')), '']
+         'מספרים מצטברים בלבד. ערך שלא נמדד מסומן `%s` ואינו אפס. זמן צפוי ל-%d תמונות הוא חישוב מהמדגם (אקסטרפולציה), לא מדידה.' % (NM, EXTRAP_PHOTOS), '',
+         'תמונות במדגם: %s. הרצות: %d. טמפרטורת ההתחלה הראשונה בקובץ הדגימות (טמפרטורת הייחוס לחימום): %s.' % (fmt_int(export.get('photos')), len(runs), fmt(t0, 1, ' °C')), '']
     if ref is None:
         L += ['**הרצת הייחוס `%s` חסרה בייצוא, ולכן כל ההשוואות לייחוס מסומנות `%s`.**' % (REF, NM), '']
     spp = {r['name']: sec_per_photo(r) for r in runs}
@@ -231,11 +237,14 @@ def render(export, samples):
         flag = 'לחזור על ההרצה' if d['hot'] else ''
         rows.append([r['name'], fmt(None if mem is None else mem / 1048576.0, 0, ' MB'), fmt(None if d['pss_max'] is None else d['pss_max'] / 1024.0, 0, ' MB'),
                      fmt(d['charge_used_mah'], 1, ' mAh'), fmt(d['level_used'], 0, ' נק׳ אחוז'),
-                     fmt(d['temp_start'], 1, ' C'), fmt(d['temp_end'], 1, ' C'),
+                     fmt(d['temp_start'], 1, ' °C'), fmt(d['temp_end'], 1, ' °C'),
                      NM if d['thermal_max'] is None else '%d (%s)' % (d['thermal_max'], THERMAL_NAMES.get(d['thermal_max'], '?')),
                      fmt_pct(slow), flag])
-    L += table(['הרצה', 'זיכרון שיא (RSS)', 'זיכרון שיא (PSS, דגימות)', 'סוללה (מטען)', 'סוללה (אחוזים)', 'טמפ׳ בהתחלה', 'טמפ׳ בסוף', 'מצב תרמי גבוה ביותר', 'פריימים איטיים', 'הערה'], rows) + ['']
+    L += table(['הרצה', 'זיכרון שיא (דיווח האפליקציה)', 'זיכרון שיא (דגימות מהטלפון)', 'סוללה (מטען)', 'סוללה (אחוזים)', 'טמפ׳ בהתחלה', 'טמפ׳ בסוף', 'מצב תרמי גבוה ביותר', 'פריימים איטיים', 'הערה'], rows) + ['']
     # 5. noise
+    for r in runs:
+        if dev[r['name']]['battery_rose']:
+            L += ['הסוללה עלתה במהלך ההרצה (ייתכן שהטלפון היה בטעינה): `%s`.' % r['name'], '']
     L += ['## רעש מדידה (ייחוס מול חזרות)', '']
     base = spp.get(REF)
     rows = []
@@ -294,17 +303,17 @@ def render(export, samples):
             v += ' (לחזור על ההרצה)'
         rows.append([r['name'], cell('missed'), cell('false'), cell('pairs'), cell('thermal'), cell('mem'), cell('slow'), v])
     L += table(['הרצה', 'הוחמצו: עד +%g נק׳' % T_MISSED_PP, 'שגויות: עד +%g נק׳' % T_FALSE_PP, 'זוגות שהשתנו: עד %g%%' % (T_PAIRS * 100),
-                'מצב תרמי: עד light (1)', 'זיכרון: עד x%g' % T_MEM, 'פריימים איטיים: לא גרוע מהייחוס', 'מסקנה'], rows) + ['']
+                'מצב תרמי: עד קל (1)', 'זיכרון: עד ×%g' % T_MEM, 'פריימים איטיים: לא גרוע מהייחוס', 'מסקנה'], rows) + ['']
     L += ['## הערות והגדרות', '',
-          '- שניות לתמונה = זמן הקיר של ההרצה / מספר התמונות, תמיד, גם בהרצות של 2 או 3 ניתוחים במקביל (זמני התמונות חופפים שם). זמן צפוי ל-%d תמונות = שניות לתמונה x %d, הערכה מהמדגם בלבד.' % (EXTRAP_PHOTOS, EXTRAP_PHOTOS),
-          '- הוחמצו (נק׳) = (פנים בנות זיהוי באחת ההרצות שהעורך סימן כפנים ולא נמצאו בהרצה הזו, missedEl) / (כל הפנים האמיתיות בנות הזיהוי, marks.realEl), פחות אותו יחס בייחוס, בנקודות אחוז. העמודה "הוחמצו / כל הפנים האמיתיות" היא missed / marks.real בלי הסינון לבנות זיהוי. פנים אמיתיות = פנים שכל ההרצות מצאו (מניחים שהן אמיתיות) ועוד פנים שנויות במחלוקת שהבעלים סימן כפנים. לכן פנים שגויות שכל ההרצות מוצאות, ופנים שכל ההרצות מחמיצות, בלתי נראות.',
+          '- שניות לתמונה = זמן הקיר של ההרצה / מספר התמונות, תמיד, גם בהרצות של 2 או 3 ניתוחים במקביל (זמני התמונות חופפים שם). זמן צפוי ל-%d תמונות = שניות לתמונה × %d, חישוב מהמדגם בלבד.' % (EXTRAP_PHOTOS, EXTRAP_PHOTOS),
+          '- הוחמצו (נק׳) = (פנים בנות זיהוי באחת ההרצות שהעורך סימן כפנים ולא נמצאו בהרצה הזו) / (כל הפנים האמיתיות בנות הזיהוי), פחות אותו יחס בייחוס, בנקודות אחוז. העמודה "הוחמצו / כל הפנים האמיתיות" היא היחס בין כל הפנים שהוחמצו לכל הפנים האמיתיות, בלי הסינון לבנות זיהוי. פנים אמיתיות = פנים שכל ההרצות מצאו (מניחים שהן אמיתיות) ועוד פנים שנויות במחלוקת שהבעלים סימן כפנים. לכן פנים שגויות שכל ההרצות מוצאות, ופנים שכל ההרצות מחמיצות, בלתי נראות.',
           '- שגויות (נק׳) = (פנים בנות זיהוי שההרצה מצאה וסומנו "לא פנים" / כל הפנים בנות הזיהוי שההרצה מצאה) פחות אותו יחס בייחוס. זה חסם תחתון, כי רק פנים שנויות במחלוקת נשאלו.',
-          '- זוגות שהשתנו = חלק מזוגות הפנים (בנות זיהוי בשתי ההרצות, שנמצאו בשתיהן ויש להן וקטור בשתיהן; המכנה pairN מוצג בטבלת האנשים) שתשובת "אותו אדם / אדם אחר" שלהם השתנתה מול הייחוס. סף: 2% מוחלט.',
-          '- מצב תרמי = הגבוה ביותר בדגימות שבין תחילת ההרצה לסופה (0 none, 1 light, 2 moderate, 3 severe, 4 critical, 5 emergency, 6 shutdown). סף: לא מעל 1.',
-          '- זיכרון: RSS שיא מהייצוא של האפליקציה, יחס לייחוס, סף x%g. עמודת PSS לקוחה מדגימות adb בכל 10 שניות ולכן עשויה לפספס שיא קצר; היא אינה נכנסת לסף.' % T_MEM,
+          '- זוגות שהשתנו = חלק מזוגות הפנים (בנות זיהוי בשתי ההרצות, שנמצאו בשתיהן ויש להן וקטור בשתיהן; מספר הזוגות שנבדקו מוצג בטבלת האנשים) שתשובת "אותו אדם / אדם אחר" שלהם השתנתה מול הייחוס. סף: 2% מוחלט.',
+          '- מצב תרמי = הגבוה ביותר בדגימות שבין תחילת ההרצה לסופה (0 ללא, 1 קל, 2 בינוני, 3 חמור, 4 קריטי, 5 חירום, 6 כיבוי). סף: לא מעל 1.',
+          '- זיכרון: שיא שדווח באפליקציה, יחס לייחוס, סף ×%g. העמודה השנייה לקוחה מדגימות הטלפון (דרך כבל הניפוי) כל 10 שניות ולכן עשויה לפספס שיא קצר; היא אינה נכנסת לסף.' % T_MEM,
           '- פריימים איטיים = פריימים מעל 32 מילישניות / כל הפריימים של ההרצה; הסף: לא גרוע מהייחוס.',
           '- סוללה: ירידת מונה המטען (mAh) בין הדגימה הראשונה לאחרונה בהרצה, רק אם הטלפון מדווח עליו; ירידת האחוזים גסה (מספר שלם).',
-          '- הרצה שטמפרטורת ההתחלה שלה גבוהה מ-T0 ביותר מ-%g מעלות מסומנת "לחזור על ההרצה".' % HOT_DEG,
+          '- הרצה שטמפרטורת ההתחלה שלה גבוהה מהטמפרטורה ההתחלתית של הדגימה הראשונה ביותר מ-%g מעלות מסומנת "לחזור על ההרצה".' % HOT_DEG,
           '- אנשים שמוצגים, זוגות שהשתנו ודמיון וקטורים הם `%s` כשהקובץ הפרטי או מודל הפנים חסרים להרצה.' % NM,
           '- מסקנה "לא הוכרע" = לפחות סף אחד לא נמדד ואף סף לא נכשל. הסף הוא הצעה פותחת, והבעלים מחליט.',
           '- הדוח מנתח את הייצוא כפי שהוא, בלי להוסיף מזהים של תמונות או אנשים.', '']

@@ -233,6 +233,39 @@ class ReportTest(unittest.TestCase):
         text = self.render([run('ref-a', T0_MS)], steady(T0_MS, T0_MS + 100_000))
         self.assertIn('בלתי נראות', text)
 
+    def test_battery_rise_is_not_shown_as_use(self):
+        rise_charge = [[T0_MS + i * 10_000, 80, 3_000_000 + i * 1000, 30.0, 0, 400_000] for i in range(11)]
+        rise_level = [[T0_MS + i * 10_000, 70 + i, None, 30.0, 0, 400_000] for i in range(11)]
+        for rows, col in ((rise_charge, 'mAh'), (rise_level, 'אחוז')):
+            text = self.render([run('ref-a', T0_MS, wall=100_000)], rows)
+            line = [l for l in text.splitlines() if l.startswith('| ref-a |') and 'MB' in l][0]
+            self.assertNotIn('-', line.replace('ref-a', ''), col)
+            self.assertIn(NM, line)
+            self.assertIn('הסוללה עלתה במהלך ההרצה (ייתכן שהטלפון היה בטעינה): `ref-a`', text)
+        d = R.device(run('ref-a', T0_MS), R.load_samples(samples_csv(rise_charge)), 30.0)
+        self.assertIsNone(d['charge_used_mah'])
+        self.assertTrue(d['battery_rose'])
+        ok = self.render([run('ref-a', T0_MS)], steady(T0_MS, T0_MS + 100_000))
+        self.assertNotIn('הסוללה עלתה', ok)
+
+    def test_report_is_hebrew_except_run_names_numbers_units(self):
+        import re
+        runs = [run('ref-a', T0_MS), run('s1536', T0_MS + 200_000, noVec=2, cmp=cmp_(missedEl=12)), run('p2-2048', T0_MS + 400_000, par=2),
+                run('ref-b', T0_MS + 600_000)]
+        rows = steady(T0_MS, T0_MS + 800_000)
+        rows = [x[:4] + [2, x[5]] if x[0] > T0_MS + 450_000 else x for x in rows]
+        text = self.render(runs, rows)
+        text += R.render(export([run('ref-a', T0_MS)], dict(unmarked=3)), [])  # no samples at all
+        text += R.render(export([run('s1536', T0_MS)]), [])  # no reference
+        text += R.render(export([run('ref-a', T0_MS), run('ref-b', T0_MS)]), [])
+        names = {r['name'] for r in runs} | {'ref-a', 'ref-b', 'ref-c'}
+        for n in sorted(names, key=len, reverse=True):
+            text = text.replace(n, '')
+        text = text.replace('ref-a', '')
+        units = {'mAh', 'MB', 'ms', 'C', 'px'}
+        bad = sorted({w for w in re.findall(r'[A-Za-z]+', text) if w not in units})
+        self.assertEqual(bad, [])
+
     def test_main_writes_file(self):
         import json
         d = tempfile.mkdtemp()
