@@ -37,6 +37,36 @@ temp_above() { awk -v t="$1" -v t0="$2" 'BEGIN { exit !(t != "" && t0 != "" && t
 # hold_wanted <temp> <t0>: prints "yes" when the hold file should exist (temperature known and above t0 + 1.0), else "no". A missing temperature means "no".
 hold_wanted() { if temp_above "$1" "$2"; then echo yes; else echo no; fi; }
 
+# hold_step <temp> <t0> <state> <since_s> <now_s> [cap_s]: the hold decision for one sample. Prints "<state> <since_s>".
+# States: off (no hold), on (hold since <since_s>), capped (a continuous hold reached cap_s, default 900 s = 15 minutes: released until the
+# temperature has dropped to t0 + 1.0 or below once). A missing temperature means no hold, but does not end a capped state (it is not a drop).
+hold_step() {
+  local t="${1:-}" t0="${2:-}" st="${3:-off}" since="${4:-}" now="$5" cap="${6:-900}"
+  if [ -z "$t" ] || [ -z "$t0" ]; then
+    if [ "$st" = capped ]; then echo "capped $since"; else echo "off $now"; fi
+    return 0
+  fi
+  if temp_above "$t" "$t0"; then
+    case "$st" in
+      on) if [ $((now - since)) -ge "$cap" ]; then echo "capped $since"; else echo "on $since"; fi ;;
+      capped) echo "capped $since" ;;
+      *) echo "on $now" ;;
+    esac
+  else
+    echo "off $now"
+  fi
+}
+
+# hold_on <state>: prints "yes" when the hold file should exist in that state (only "on"), else "no"
+hold_on() { if [ "${1:-}" = on ]; then echo yes; else echo no; fi; }
+
+# status_line <time> <temp> <t0> <state>: the one status line sample.sh prints to stderr on every sample (Hebrew; T0 and °C stay in Latin)
+status_line() {
+  local t="${2:-}" t0="${3:-}" h
+  case "${4:-}" in on) h='פעילה' ;; capped) h='בוטלה אחרי 15 דקות, עד שהטמפרטורה תרד' ;; *) h='כבויה' ;; esac
+  printf '%s · טמפ׳ %s · T0 %s · השהיה: %s\n' "$1" "${t:+$t °C}${t:-לא נמדד}" "${t0:+$t0 °C}${t0:-לא נמדד}" "$h"
+}
+
 # csv_line <epoch_ms> <level> <charge> <temp> <thermal> <pss>: one CSV line; every value may be empty
 csv_line() { printf '%s,%s,%s,%s,%s,%s\n' "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}"; }
 

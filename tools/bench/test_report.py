@@ -13,7 +13,8 @@ T0_MS = 1_000_000
 
 def cmp_(**kw):
     c = dict(found=100, foundEl=80, lost=0, lostEl=0, added=0, addedEl=0, missed=10, missedEl=8, falseN=2, falseEl=1,
-             markedF=50, markedFEl=40, markedN=10, unmarked=3, pairN=100, pairChange=0.0, simN=90, simMean=0.9, simP10=0.8)
+             markedF=50, markedFEl=40, markedN=10, unmarked=3, pairN=100, pairChange=0.0, simN=90, simMean=0.9, simP10=0.8,
+             refEl=100, elLost=0, unkLost=0, unkElLost=0, unkFound=0, unkFoundEl=0)
     c.update(kw)
     return c
 
@@ -71,21 +72,99 @@ class ReportTest(unittest.TestCase):
         return R.evaluate(r, ref, dev, MARKS)
 
     def test_missed_threshold_two_points(self):
-        # ref 8/100 = 8% of all real eligible faces; run 11/100 = 11% -> +3 fails; 10/100 -> +2.0 exactly passes
-        self.assertIs(self.evaluate(cmp_(missedEl=11))['missed'][1], False)
-        self.assertIs(self.evaluate(cmp_(missedEl=10))['missed'][1], True)
-        self.assertIs(self.evaluate(cmp_(missedEl=7))['missed'][1], True)
+        # lost for recognition / real faces eligible in ref-a (0 for ref-a by definition): 3/100 fails, 2/100 exactly passes
+        self.assertIs(self.evaluate(cmp_(elLost=3))['missed'][1], False)
+        self.assertIs(self.evaluate(cmp_(elLost=2))['missed'][1], True)
+        self.assertIs(self.evaluate(cmp_(elLost=0))['missed'][1], True)
+        # missedEl no longer decides: a run that finds faces but not as eligible fails although it missed nothing
+        self.assertIs(self.evaluate(cmp_(missedEl=0, elLost=5))['missed'][1], False)
 
-    def test_missed_denominator_is_all_real_eligible_faces_not_marked_faces(self):
-        # markedFEl is 40 here; with that denominator 10 vs 8 would be +5 points and fail
-        self.assertIs(self.evaluate(cmp_(missedEl=10, markedFEl=40))['missed'][1], True)
+    def test_missed_denominator_is_ref_el_of_the_run(self):
+        # 2 of 80 = 2.5% fails; the same 2 of 100 passes
+        self.assertIs(self.evaluate(cmp_(elLost=2, refEl=80))['missed'][1], False)
+        self.assertIs(self.evaluate(cmp_(elLost=2, refEl=100), ref_cmp=cmp_(elLost=0, refEl=80))['missed'][1], True)
 
-    def test_missed_unmeasured_without_real_count(self):
+    def test_missed_unmeasured_without_ref_el(self):
         ref = run('ref-a', T0_MS)
-        r = run('s1536', T0_MS)
+        r = run('s1536', T0_MS, cmp=cmp_(refEl=0))
         dev = R.device(r, [], None)
-        self.assertEqual(R.evaluate(r, ref, dev, dict(MARKS, realEl=0))['missed'], (NM, None))
-        self.assertEqual(R.evaluate(r, ref, dev, None)['missed'], (NM, None))
+        self.assertEqual(R.evaluate(r, ref, dev, MARKS)['missed'], (NM, None))
+        r2 = run('s1536', T0_MS, cmp=cmp_(refEl=None))
+        self.assertEqual(R.evaluate(r2, ref, dev, MARKS)['missed'], (NM, None))
+
+    def test_missed_best_and_worst_case(self):
+        # best: unanswered faces count as found (1%); worst: (elLost + unkElLost) / refEl
+        ev = self.evaluate(cmp_(elLost=1, unkElLost=1))
+        self.assertIs(ev['missed'][1], True)
+        ev = self.evaluate(cmp_(elLost=1, unkElLost=2))
+        self.assertEqual(ev['missed'][1], R.MORE)
+        self.assertIn('לא הוכרע (נדרש סימון נוסף)', ev['missed'][0])
+        self.assertIn('1.0%', ev['missed'][0])
+        self.assertIn('3.0%', ev['missed'][0])
+        self.assertEqual(R.verdict(ev), 'לא הוכרע (נדרש סימון נוסף)')
+        ev = self.evaluate(cmp_(elLost=3, unkElLost=2))
+        self.assertIs(ev['missed'][1], False)
+        self.assertEqual(R.verdict(ev), 'לא עובר')
+
+    def test_false_best_and_worst_case(self):
+        ref = cmp_(falseEl=1, foundEl=100)
+        self.assertIs(self.evaluate(cmp_(falseEl=1, foundEl=100, unkFoundEl=1), ref_cmp=ref)['false'][1], True)
+        ev = self.evaluate(cmp_(falseEl=1, foundEl=100, unkFoundEl=2), ref_cmp=ref)
+        self.assertEqual(ev['false'][1], R.MORE)
+        self.assertIs(self.evaluate(cmp_(falseEl=3, foundEl=100, unkFoundEl=0), ref_cmp=ref)['false'][1], False)
+
+    def test_more_errors_than_reference_is_undecided_with_a_warning(self):
+        runs = [run('ref-a', T0_MS, errors=1), run('s1024', T0_MS + 200_000, errors=4, wall=50_000), run('s1280', T0_MS + 300_000, errors=1)]
+        text = self.render(runs, steady(T0_MS, T0_MS + 400_000))
+        thr = [l for l in text.splitlines() if l.startswith('| s1024 |')][-1]
+        self.assertIn('לא הוכרע (שגיאות בהרצה)', thr)
+        self.assertIn('`s1024`', text)
+        self.assertIn('4 שגיאות', text)
+        self.assertNotIn('`s1280` היו', text)
+        self.assertNotIn('שגיאות בהרצה', [l for l in text.splitlines() if l.startswith('| s1280 |')][-1])
+
+    def test_lost_and_unanswered_columns_in_faces_table(self):
+        text = self.render([run('ref-a', T0_MS), run('s1024', T0_MS + 200_000, cmp=cmp_(elLost=4, refEl=80, unkElLost=3, unkFoundEl=2))], steady(T0_MS, T0_MS + 400_000))
+        line = [l for l in text.splitlines() if l.startswith('| s1024 |')][1]
+        self.assertIn('| 80 | 4 | 5.0% | 3 | 2 |', line)
+
+    def test_footnotes_explain_best_and_worst(self):
+        text = self.render([run('ref-a', T0_MS)], steady(T0_MS, T0_MS + 100_000))
+        self.assertIn('במקרה הטוב', text)
+        self.assertIn('במקרה הגרוע', text)
+
+    def test_speed_ratios_and_large_image_time(self):
+        runs = [run('ref-a', T0_MS, wall=200_000), run('s1024', T0_MS + 200_000, wall=100_000), run('ref-b', T0_MS + 400_000, wall=250_000)]
+        runs[1]['timing'] = dict(n=200, quickN=0, base=1, quick=1, bigImg=40_000, bigDet=1, people=1)
+        text = self.render(runs, steady(T0_MS, T0_MS + 700_000))
+        line = [l for l in text.splitlines() if l.startswith('| s1024 |')][0]
+        self.assertIn('×0.50', line)
+        self.assertIn('×0.40', line)
+        self.assertIn('| 200 |', line)  # 40,000 ms / 200 photos
+        self.assertIn('ref-b', [l for l in text.splitlines() if 'שניות לתמונה' in l][0])
+        self.assertIn('מטמון', text)
+        self.assertIn('סדר ההרצות', text)
+        # without ref-b there is no column for it
+        text = self.render(runs[:2], steady(T0_MS, T0_MS + 700_000))
+        self.assertNotIn('מול ref-b', [l for l in text.splitlines() if 'שניות לתמונה' in l][0])
+
+    def test_several_sample_files_each_with_its_own_t0(self):
+        rows1 = steady(T0_MS, T0_MS + 300_000, temp=30.0)
+        rows2 = steady(T0_MS + 1_000_000, T0_MS + 1_400_000, temp=35.0)
+        rows2 = [x[:3] + [35.5] + x[4:] if x[0] >= T0_MS + 1_090_000 else x for x in rows2]
+        p1, p2 = samples_csv(rows1), samples_csv(rows2)
+        self.addCleanup(os.unlink, p1)
+        self.addCleanup(os.unlink, p2)
+        sets = [R.load_samples(p1), R.load_samples(p2)]
+        runs = [run('ref-a', T0_MS), run('mf04-B', T0_MS + 1_100_000), run('fast-B', T0_MS + 600_000)]
+        text = R.render(export(runs), sets)
+        rows = [l for l in text.splitlines() if 'MB' in l and l.startswith('| mf04-B |')]
+        self.assertIn('35.5 °C', rows[0])
+        self.assertNotIn('לחזור על ההרצה', rows[0])  # 0.5 above its own file's T0, not 5.5 above the first file's
+        gap = [l for l in text.splitlines() if 'MB' in l and l.startswith('| fast-B |')][0]
+        self.assertNotIn('°C', gap)  # starts in no file's span: no samples
+        self.assertIn('35.0 °C', text)
+        self.assertIn('30.0 °C', text)
 
     def test_missed_all_shown_next_to_eligible_rate(self):
         text = self.render([run('ref-a', T0_MS), run('s1536', T0_MS + 200_000, cmp=cmp_(missed=12, missedEl=10))], steady(T0_MS, T0_MS + 400_000))
@@ -224,7 +303,7 @@ class ReportTest(unittest.TestCase):
         text = R.render(export(runs, dict(unmarked=4, orphanMarks=2, asked=14)), R.load_samples(path))
         self.assertIn('## סימון', text)
         self.assertIn('4 פנים שנויות במחלוקת לא סומנו', text)
-        self.assertIn('חסם תחתון', text)
+        self.assertIn('במקרה הגרוע', text)
         self.assertIn('| 20 | 14 | 15 | 4 | 2 |', text)
         text = R.render(export(runs), R.load_samples(path))
         self.assertNotIn('לא סומנו, ולכן', text)
@@ -284,9 +363,12 @@ class ReportTest(unittest.TestCase):
         e, c, o = os.path.join(d, 'e.json'), samples_csv(steady(T0_MS, T0_MS + 400_000)), os.path.join(d, 'o.md')
         with open(e, 'w') as f:
             json.dump(export([run('ref-a', T0_MS), run('s1536', T0_MS + 200_000)]), f)
-        self.assertEqual(R.main(['report.py', e, c, o]), 0)
+        self.assertEqual(R.main(['report.py', e, o, c]), 0)
         with open(o, encoding='utf-8') as f:
             self.assertIn('דוח מדידת מהירות', f.read())
+        c2 = samples_csv(steady(T0_MS + 1_000_000, T0_MS + 1_100_000))
+        self.assertEqual(R.main(['report.py', e, o, c, c2]), 0)
+        self.assertEqual(R.main(['report.py', e, o]), 2)
 
 
 if __name__ == '__main__':

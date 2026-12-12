@@ -117,6 +117,62 @@ class ParseTest(unittest.TestCase):
         self.assertLess(time.time() - t, 5)
         self.assertEqual(subprocess.run(['bash', '-c', '. "%s/parse.sh"; bounded 2 true' % HERE]).returncode, 0)
 
+    def test_hold_step_caps_a_continuous_wait_at_15_minutes(self):
+        def step(t, t0, st, since, now):
+            return run('hold_step "%s" "%s" "%s" "%s" "%s"' % (t, t0, st, since, now), '')
+        self.assertEqual(step('30.5', '30.0', 'off', '', '100'), 'off 100')
+        self.assertEqual(step('31.5', '30.0', 'off', '', '100'), 'on 100')
+        self.assertEqual(step('31.5', '30.0', 'on', '100', '999'), 'on 100')     # 14:59 of waiting
+        self.assertEqual(step('31.5', '30.0', 'on', '100', '1000'), 'capped 100')  # 15:00: released
+        self.assertEqual(step('31.5', '30.0', 'capped', '100', '5000'), 'capped 100')  # still hot: stays released
+        self.assertEqual(step('31.0', '30.0', 'capped', '100', '5010'), 'off 5010')  # dropped below the limit once
+        self.assertEqual(step('31.5', '30.0', 'off', '5010', '5020'), 'on 5020')    # a new wait, a new 15 minutes
+        self.assertEqual(step('31.0', '30.0', 'on', '100', '200'), 'off 200')
+        self.assertEqual(step('', '30.0', 'on', '100', '200'), 'off 200')          # unknown temperature: no hold
+        self.assertEqual(step('', '30.0', 'capped', '100', '200'), 'capped 100')   # unknown is not a drop
+
+    def test_hold_on_only_in_state_on(self):
+        for st, want in (('on', 'yes'), ('off', 'no'), ('capped', 'no')):
+            self.assertEqual(run('hold_on "%s"' % st, ''), want)
+
+    def test_status_line(self):
+        out = run('status_line 12:34:56 31.2 30.1 on', '')
+        for part in ('12:34:56', '31.2', '30.1', 'T0', 'פעילה'):
+            self.assertIn(part, out)
+        self.assertIn('בוטלה', run('status_line 12:34:56 31.2 30.1 capped', ''))
+        self.assertIn('כבויה', run('status_line 12:34:56 30.2 30.1 off', ''))
+        self.assertIn('לא נמדד', run('status_line 12:34:56 "" "" off', ''))
+        self.assertEqual(len(out.splitlines()), 1)
+
+    def test_every_adb_call_in_sample_sh_is_bounded(self):
+        with open(os.path.join(HERE, 'sample.sh')) as f:
+            lines = [l for l in f if not l.lstrip().startswith('#') and 'adb ' in l and 'RM_CMD=' not in l and 'echo' not in l]
+        self.assertTrue(lines)
+        for l in lines:
+            self.assertRegex(l, r'bounded "?\$?\{?ADB_T', l)
+
+    def test_sample_sh_with_a_hanging_adb_still_samples_and_prints_status(self):
+        import tempfile
+        import time
+        d = tempfile.mkdtemp()
+        fake = os.path.join(d, 'adb')
+        with open(fake, 'w') as f:
+            f.write('#!/bin/bash\ncase "$*" in\n  *"dumpsys battery"*) printf "%s" "$BAT" ;;\n  *thermalservice*) exec sleep 30 ;;\n'
+                    '  *meminfo*) echo "TOTAL PSS: 1000" ;;\n  *) exit 1 ;;\nesac\n')
+        os.chmod(fake, 0o755)
+        out = os.path.join(d, 's.csv')
+        env = dict(os.environ, PATH=d + ':' + os.environ['PATH'], BAT=BATTERY, SAMPLE_INTERVAL='0', ADB_TIMEOUT='1')
+        p = subprocess.Popen(['bash', os.path.join(HERE, 'sample.sh'), out], env=env, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
+        time.sleep(4.5)
+        p.terminate()
+        err = p.communicate(timeout=15)[1]
+        with open(out) as f:
+            data = [l for l in f.read().splitlines()[1:] if l]
+        self.assertGreaterEqual(len(data), 2, err)  # the hanging thermal call was cut, sampling went on
+        self.assertTrue(all(l.split(',')[4] == '' for l in data))
+        self.assertIn('T0 31.2', err)
+        self.assertGreaterEqual(err.count('T0 '), 2)
+
 
 if __name__ == '__main__':
     unittest.main()
