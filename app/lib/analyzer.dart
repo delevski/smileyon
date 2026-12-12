@@ -220,7 +220,9 @@ class Analyzer {
   /// Detection timeouts in a row in this scan ([detTimeoutStreak]) and the first one's text; reset by [newScan].
   static int _timeouts = 0; static String _firstTimeout = '';
   /// Starts a scan's detection afresh: an earlier scan's timeouts do not skip this one.
-  static void newScan() { _timeouts = 0; _firstTimeout = ''; _tn = 0; _tq = 0; _tBase = 0; _tQuick = 0; _tImg = 0; _tDet = 0; _tPeople = 0; }
+  static void newScan() { resetTimeouts(); _tn = 0; _tq = 0; _tBase = 0; _tQuick = 0; _tImg = 0; _tDet = 0; _tPeople = 0; }
+  /// Ends the detection timeout streak only ([detSkip] reads it); [timing] is left as it is.
+  static void resetTimeouts() { _timeouts = 0; _firstTimeout = ''; }
   static int _tn = 0, _tq = 0, _tBase = 0, _tQuick = 0, _tImg = 0, _tDet = 0, _tPeople = 0;
   /// Time spent by [analyze] since [newScan].
   static ScanTiming get timing => (n: _tn, quickN: _tq, base: _tBase, quick: _tQuick, bigImg: _tImg, bigDet: _tDet, people: _tPeople);

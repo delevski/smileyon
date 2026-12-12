@@ -17,7 +17,7 @@ class ScanState extends AppState {
   final String dir;
   final List<String> calls = []; List<Shot> gallery = []; bool access = true; Completer<void>? listGate;
   final Map<int, Completer<bool>> _pend = {}; final List<int> analysed = []; final List<bool> awake = [];
-  int? inFlight; int maxInFlight = 0, _flying = 0, rankCalls = 0, newScanCalls = 0, clock = 1000000;
+  int? inFlight; int maxInFlight = 0, _flying = 0, rankCalls = 0, newScanCalls = 0, resetCalls = 0, clock = 1000000;
   @override Future<({bool access, bool full})> askGallery() async => (access: access, full: access);
   @override Future<List<Shot>> listGallery() async { final g = listGate; if (g != null) await g.future; return access ? gallery : <Shot>[]; }
   @override Future<String> docsDir() async => dir;
@@ -25,6 +25,7 @@ class ScanState extends AppState {
   @override Future<void> keepAwake(bool on) async => awake.add(on);
   @override int nowMs() => clock;
   @override void newScan() { newScanCalls++; super.newScan(); }
+  @override void resetTimeouts() { resetCalls++; super.resetTimeouts(); }
   @override Future<void> rankStep() async { rankCalls++; stage = Stage.results; }
   @override Future<bool> analyzeShot(Shot s) async {
     final i = int.parse(s.a.id.split('-')[1]); calls.add('analyze:$i'); inFlight = i; _flying++; if (_flying > maxInFlight) maxInFlight = _flying;
@@ -42,6 +43,17 @@ final List<Directory> _dirs = [];
 String _tmp() { final d = Directory.systemTemp.createTempSync('smy_scan_'); _dirs.add(d); return d.path; }
 /// Lets the loop run until it waits again (file writes are real).
 Future<void> tick() => Future<void>.delayed(const Duration(milliseconds: 40));
+/// Polls [read] until it gives a value that [ok] accepts; fails after [max]. For state that real file writes (and the cache's isolate) reach in their own time.
+Future<T> until<T>(Future<T?> Function() read, bool Function(T) ok, {Duration max = const Duration(seconds: 5)}) async {
+  final end = DateTime.now().add(max);
+  while (true) { final v = await read(); if (v != null && ok(v)) return v; if (DateTime.now().isAfter(end)) { fail('state not reached within $max (last: $v)'); } await Future<void>.delayed(const Duration(milliseconds: 5)); }
+}
+/// The job file after every write queued so far (cache first: a pause saves the cache, then the job).
+Future<ScanJob?> disk(ScanState st) async { await st.cache!.pending; await st.jobFile!.pending; return st.jobFile!.load(); }
+/// The cache file's record count after every cache write queued so far.
+Future<int> cacheOnDisk(ScanState st) async { await st.cache!.pending; final c = ScanCache('${st.dir}/scan_cache.json'); await c.load(); return c.shotCount; }
+/// Waits until photo [i] is in flight (the loop has finished everything before it).
+Future<void> flying(ScanState st, int i) => until<int>(() async => st.inFlight, (v) => v == i);
 /// Finishes whatever photo is in flight until [run] completes.
 Future<void> drain(ScanState st, Future<void> run) async { var end = false; unawaited(run.whenComplete(() => end = true)); while (!end) { await tick(); final i = st.inFlight; if (i != null) st.finish(i); } }
 /// 6 demo shots of 2024 (all created at the same time, so 'all' keeps this order).
@@ -68,7 +80,7 @@ void main() {
 
   test('loadYears on a first start runs no scan', () async {
     final st = ScanState()..stage = Stage.years; await st.loadYearsFrom(_gallery());
-    expect(st.stage, Stage.years); expect(st.calls, isEmpty, reason: 'no photo analysed'); expect(st.job, isNull); expect(await st.jobFile!.load(), isNull); expect(st.all, hasLength(9));
+    expect(st.stage, Stage.years); expect(st.calls, isEmpty, reason: 'no photo analysed'); expect(st.job, isNull); expect(await disk(st), isNull); expect(st.all, hasLength(9));
   });
 
   test('scanPreview counts to-do and skipped, and changes nothing', () async {
@@ -84,7 +96,7 @@ void main() {
     final st = ScanState(); await st.loadYearsFrom(_gallery()); st.chosenYears..clear()..add(2024);
     var run = st.startScan('years'); await tick(); // the loop runs: the first photo is in flight
     var j = st.job!; expect(j.m, 'years'); expect(j.y, [2024]); expect(j.f, isFalse); expect(j.ids.length, j.n); expect(j.n, 6); expect(j.ids.every((id) => int.parse(id.split('-')[1]) < 6), isTrue);
-    expect(st.inFlight, isNotNull); expect((await st.jobFile!.load())!.ids, j.ids);
+    expect(st.inFlight, isNotNull); expect((await disk(st))!.ids, j.ids);
     await drain(st, run); expect(st.analysed, hasLength(6));
     final a = ScanState(); await a.loadYearsFrom(_gallery()); a.chosenYears..clear()..add(2024);
     run = a.startScan('all'); await tick();
@@ -107,13 +119,13 @@ void main() {
   // Task 5: the real loop with a scripted analysis.
   test('pause takes effect after the photo in work, saves, releases the screen; resume continues without repeating a photo', () async {
     final st = await _st();
-    final run = st.startScan('all'); await tick(); st.finish(0); await tick(); // photo 0 done
-    st.pauseScan(); st.finish(1); await tick(); // photo 1 was in work
-    expect(st.paused, isTrue); expect(st.analysed, [0, 1]); expect((await st.jobFile!.load())!.st, 'pause'); expect((await st.jobFile!.load())!.d, 2);
+    final run = st.startScan('all'); await flying(st, 0); st.finish(0); await flying(st, 1); // photo 0 done
+    st.pauseScan(); st.finish(1); // photo 1 was in work
+    await until<bool>(() async => st.awake.last, (v) => !v); expect(st.paused, isTrue); expect(st.analysed, [0, 1]); final jp = (await disk(st))!; expect(jp.st, 'pause'); expect(jp.d, 2); // the screen is released after the pause saves were awaited
     expect(st.awake.last, isFalse); expect(st.eta, ''); expect(st.inFlight, isNull, reason: 'nothing is analysed while paused');
     expect(st.scanDone, 2); expect(st.scanLeft, 4); expect(st.jobLeftover, isFalse, reason: 'a paused loop is alive, not a leftover');
     st.resumeScan(); for (var i = 2; i < 6; i++) { await tick(); st.finish(i); } await run;
-    expect(st.analysed, [0, 1, 2, 3, 4, 5]); expect(st.job, isNull); expect(await st.jobFile!.load(), isNull);
+    expect(st.analysed, [0, 1, 2, 3, 4, 5]); expect(st.job, isNull); expect(await disk(st), isNull);
     expect(st.paused, isFalse); expect(st.rankCalls, 1); expect(st.stage, Stage.results);
   });
 
@@ -121,8 +133,8 @@ void main() {
     final st = await _st();
     final run = st.startScan('all'); await tick(); st.finish(0); await tick(); st.cancelScan(); st.finish(1); await run;
     expect(st.rankCalls, 0); expect(st.stage, Stage.years); expect(st.cache!.shotIds.length, 2); expect(st.job, isNull);
-    expect(await st.jobFile!.load(), isNull); expect(st.msg, ''); expect(st.paused, isFalse); expect(st.analysed, [0, 1]);
-    final c = ScanCache('${st.dir}/scan_cache.json'); await c.load(); expect(c.shotCount, 2, reason: 'saved, as at a normal end');
+    expect(await disk(st), isNull); expect(st.msg, ''); expect(st.paused, isFalse); expect(st.analysed, [0, 1]);
+    expect(await cacheOnDisk(st), 2, reason: 'saved, as at a normal end');
   });
 
   test('cancel from the results goes back to the picks', () async {
@@ -136,7 +148,7 @@ void main() {
     final run = st.startScan('all'); await tick();
     st.onLifecycle(AppLifecycleState.paused); st.fail(0); await tick(); // result arrives while held
     expect(st.cache!.shotIds, isEmpty); expect(st.failedNow, isEmpty); expect(st.job!.d, 0);
-    expect(st.held, isTrue); expect(st.inFlight, isNull); expect(st.awake.last, isFalse); expect((await st.jobFile!.load())!.st, 'run', reason: 'held, not paused by the customer');
+    expect(st.held, isTrue); expect(st.inFlight, isNull); expect(st.awake.last, isFalse); await until<bool>(() async => st.awake.last, (v) => !v); expect((await disk(st))!.st, 'run', reason: 'held, not paused by the customer'); expect((await disk(st))!.d, 0);
     st.onLifecycle(AppLifecycleState.inactive); await tick(); expect(st.inFlight, isNull, reason: 'inactive does not release a hold');
     st.onLifecycle(AppLifecycleState.resumed); await tick(); st.finish(0); await drain(st, run);
     expect(st.analysed.first, 0); expect(st.analysed.where((i) => i == 0).length, 1); expect(st.analysed, [0, 1, 2, 3, 4, 5]); expect(st.failedNow, isEmpty);
@@ -162,11 +174,11 @@ void main() {
 
   test('cache and job are saved when 20 seconds passed, not per 50 photos', () async {
     final st = await _st();
-    final run = st.startScan('all'); await tick(); st.finish(0); await tick(); st.finish(1); await tick();
-    expect((await st.jobFile!.load())!.d, 0, reason: 'no save per photo'); var c = ScanCache('${st.dir}/scan_cache.json'); await c.load(); expect(c.shotCount, 0);
-    st.clock += 20000; st.finish(2); await tick();
-    expect((await st.jobFile!.load())!.d, 3); c = ScanCache('${st.dir}/scan_cache.json'); await c.load(); expect(c.shotCount, 3);
-    st.clock += 19999; st.finish(3); await tick(); expect((await st.jobFile!.load())!.d, 3, reason: 'not yet 20 s since the last save');
+    final run = st.startScan('all'); await flying(st, 0); st.finish(0); await flying(st, 1); st.finish(1); await flying(st, 2); // the loop has passed photo 1: any save of it is queued by now
+    expect((await disk(st))!.d, 0, reason: 'no save per photo'); expect(await cacheOnDisk(st), 0);
+    st.clock += 20000; st.finish(2); await flying(st, 3);
+    expect((await disk(st))!.d, 3); expect(await cacheOnDisk(st), 3);
+    st.clock += 19999; st.finish(3); await flying(st, 4); expect((await disk(st))!.d, 3, reason: 'not yet 20 s since the last save');
     await drain(st, run);
   });
 
@@ -179,13 +191,13 @@ void main() {
     expect(st2.jobLeftover, isTrue); expect(st2.inFlight, isNull); expect(st2.stage, isNot(Stage.scanning)); expect(st2.job!.st, 'pause'); expect(st2.calls, isEmpty);
     expect(st2.scanDone, 3); expect(st2.scanLeft, 3);
     final run = st2.continueJob(); await tick(); expect(st2.jobLeftover, isFalse); await drain(st2, run);
-    expect(st2.analysed, [3, 4, 5]); expect(st2.job, isNull); expect(await st2.jobFile!.load(), isNull); expect(st2.rankCalls, 1);
+    expect(st2.analysed, [3, 4, 5]); expect(st2.job, isNull); expect(await disk(st2), isNull); expect(st2.rankCalls, 1);
   });
 
   test('continueJob with an empty gallery listing keeps the job', () async {
     final st = await _st(); final j = ScanJob(m: 'all', y: [2024], f: false, n: 6, d: 2, st: 'pause', t: 1); st.job = j; await st.jobFile!.save(j);
     st.gallery = []; await st.continueJob();
-    expect(st.job, isNotNull); expect(st.msg, 'אין גישה לתמונות כרגע. הסריקה שלא הסתיימה נשמרה.'); expect((await st.jobFile!.load())!.d, 2); expect(st.calls, isEmpty); expect(st.busy, isFalse);
+    expect(st.job, isNotNull); expect(st.msg, 'אין גישה לתמונות כרגע. הסריקה שלא הסתיימה נשמרה.'); expect((await disk(st))!.d, 2); expect(st.calls, isEmpty); expect(st.busy, isFalse);
     st..gallery = _six()..access = false; await st.continueJob(); expect(st.job, same(j)); expect(st.msg, 'אין גישה לתמונות כרגע. הסריקה שלא הסתיימה נשמרה.');
   });
 
@@ -205,7 +217,7 @@ void main() {
   test('an empty to-do goes straight to ranking and leaves no job', () async {
     final g = _six(), st = ScanState(); for (final s in g) { st.cache!.putShot(s.a.id, s.toRec()); } st.stage = Stage.years; await st.loadYearsFrom(g);
     await st.startScan('all');
-    expect(st.rankCalls, 1); expect(await st.jobFile!.load(), isNull); expect(st.job, isNull); expect(st.calls, isEmpty);
+    expect(st.rankCalls, 1); expect(await disk(st), isNull); expect(st.job, isNull); expect(st.calls, isEmpty);
   });
 
   test('reset is refused during a pause and deletes a leftover job', () async {
@@ -214,7 +226,7 @@ void main() {
     await st.resetCache(); expect(st.cache!.shotIds.length, 1, reason: 'refused: nothing deleted'); expect(st.job, isNotNull); expect(st.paused, isTrue);
     await st.cancelScan(); await run;
     final j = ScanJob(m: 'all', y: [2024], f: false, n: 6, d: 1, st: 'pause', t: 1); st.job = j; await st.jobFile!.save(j);
-    await st.resetCache(); expect(st.job, isNull); expect(await st.jobFile!.load(), isNull); expect(st.cache!.shotIds, isEmpty); expect(st.jobLeftover, isFalse);
+    await st.resetCache(); expect(st.job, isNull); expect(await disk(st), isNull); expect(st.cache!.shotIds, isEmpty); expect(st.jobLeftover, isFalse);
   });
 
   test('a resumed job uses its own filter flag, not the toggle of the moment', () async {
@@ -234,19 +246,33 @@ void main() {
     final pc = ScanState(); final bc = _Boom('${pc.dir}/scan_cache.json'); pc..cache = bc..stage = Stage.years; await pc.loadYearsFrom(_six()); // throw: a checkpoint save fails
     final rc = pc.startScan('all'); await tick(); bc.boom = true; pc.clock += 20000; pc.finish(0); await rc;
     expect(pc.awake.last, isFalse); expect(pc.msg, 'הסריקה נכשלה, נסו שוב'); expect(pc.stage, Stage.years); expect(pc.paused, isFalse);
-    expect(pc.job, isNotNull, reason: 'kept, so the card offers to continue'); expect((await pc.jobFile!.load())!.st, 'pause'); expect(pc.jobLeftover, isTrue); expect(pc.rankCalls, 0);
+    expect(pc.job, isNotNull, reason: 'kept, so the card offers to continue'); expect((await disk(pc))!.st, 'pause'); expect(pc.jobLeftover, isTrue); expect(pc.rankCalls, 0);
   });
 
   test('a 30 s detection timeout streak of an earlier run does not skip a resumed run', () async {
     final st = await _st();
-    final run = st.startScan('all'); await tick(); st.pauseScan(); st.finish(0); await tick(); st.resumeScan(); await drain(st, run);
-    expect(st.newScanCalls, 2);
+    final run = st.startScan('all'); await flying(st, 0); st.pauseScan(); st.finish(0); await tick(); st.resumeScan(); // a pause wait
+    await flying(st, 1); st.onLifecycle(AppLifecycleState.paused); st.finish(1); await tick(); st.onLifecycle(AppLifecycleState.resumed); // photo 1 spanned a hold: discarded, then a hold wait
+    await drain(st, run);
+    expect(st.newScanCalls, 1, reason: 'once at the start of the run: the run\'s timing goes on');
+    expect(st.resetCalls, 3, reason: 'after the pause wait, for the discarded photo 1, after the hold wait'); expect(st.calls.where((c) => c == 'analyze:1').length, 2, reason: 'photo 1 again after its discarded result'); expect(st.cache!.shotIds.length, 6);
+  });
+
+  test('a hold that begins and ends while a photo is in flight: its result is thrown away, the timeout streak is reset, the photo is analysed again', () async {
+    final st = await _st();
+    final run = st.startScan('all'); await flying(st, 0);
+    st.onLifecycle(AppLifecycleState.paused); st.onLifecycle(AppLifecycleState.resumed); // back before the result: no wait happens
+    st.fail(0); await until<int>(() async => st.calls.length, (n) => n == 2); // the result (a failure, as a timeout gives) arrives; photo 0 is asked again
+    expect(st.resetCalls, 1, reason: 'the discarded result must not count towards the skip streak'); expect(st.newScanCalls, 1);
+    expect(st.cache!.shotIds, isEmpty); expect(st.failedNow, isEmpty); expect(st.job!.d, 0); expect(st.calls, ['analyze:0', 'analyze:0']); expect(st.inFlight, 0);
+    st.finish(0); await drain(st, run);
+    expect(st.analysed.first, 0); expect(st.analysed.where((i) => i == 0).length, 1); expect(st.failedNow, isEmpty);
   });
 
   test('a refused startScan leaves no job and keeps the chosen years', () async {
     final st = await _st(g: _gallery()); st.chosenYears..clear()..add(2024);
     final t = st.scanAll(); await tick(); expect(st.inFlight, isNotNull); // a scan without a job holds the guard
-    await st.startScan('all'); expect(st.chosenYears, {2024}); expect(st.job, isNull); expect(await st.jobFile!.load(), isNull);
+    await st.startScan('all'); expect(st.chosenYears, {2024}); expect(st.job, isNull); expect(await disk(st), isNull);
     await drain(st, t);
     final b = await _st(g: _gallery()); b.chosenYears..clear()..add(2024); b.listGate = Completer();
     final rb = b.startScan('all'); await tick(); expect(b.busy, isTrue); await b.startScan('all'); b.listGate!.complete(); await tick(); await drain(b, rb);
@@ -258,12 +284,12 @@ void main() {
     final j = ScanJob(m: 'all', y: [2024], f: true, n: 6, d: 1, st: 'pause', t: 1); st.job = j; await st.jobFile!.save(j);
     await drain(st, st.confirmPeople({st.people.shown().first.id})); // no analysed photo of 2024 yet: the scan runs first
     expect(st.analysed, hasLength(6)); expect(st.rankCalls, 1);
-    expect(st.job, same(j)); expect(j.d, 1); expect(j.n, 6); final f = (await st.jobFile!.load())!; expect(f.d, 1); expect(f.st, 'pause'); expect(st.jobLeftover, isTrue);
+    expect(st.job, same(j)); expect(j.d, 1); expect(j.n, 6); final f = (await disk(st))!; expect(f.d, 1); expect(f.st, 'pause'); expect(st.jobLeftover, isTrue);
     // the same with a cancel and a pause in it
     final b = await _st(); b..faceStore = demoPeople()..peopleReady = true..stage = Stage.faces; b.chosenYears..clear()..add(2024);
     final jb = ScanJob(m: 'all', y: [2024], f: false, n: 6, d: 1, st: 'pause', t: 1); b.job = jb; await b.jobFile!.save(jb);
     final rb = b.confirmPeople({b.people.shown().first.id}); await tick(); b.pauseScan(); b.finish(0); await tick(); await b.cancelScan(); await rb;
-    expect(b.job, same(jb)); expect((await b.jobFile!.load())!.d, 1); expect(b.stage, isNot(Stage.scanning));
+    expect(b.job, same(jb)); expect((await disk(b))!.d, 1); expect(b.stage, isNot(Stage.scanning));
   });
 
   testWidgets('the years screen has two scan actions and each asks before it starts', (t) async {

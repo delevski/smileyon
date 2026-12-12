@@ -495,6 +495,8 @@ class AppState extends ChangeNotifier {
   @visibleForTesting int nowMs() => DateTime.now().millisecondsSinceEpoch;
   /// Detection timeouts of an earlier run (or before a pause or hold) do not skip this one. A seam for tests.
   @visibleForTesting void newScan() => Analyzer.newScan();
+  /// Ends the detection timeout streak only (timing kept): after a pause or hold, and when a result is thrown away because a hold happened during it. A seam for tests.
+  @visibleForTesting void resetTimeouts() => Analyzer.resetTimeouts();
   /// The ranking step of a scan. A seam for tests.
   @visibleForTesting Future<void> rankStep() => _rank();
   /// Photos whose analysis failed this session. For tests.
@@ -531,11 +533,12 @@ class AppState extends ChangeNotifier {
                 lastSave = nowMs(); await keepAwake(false); eta = ''; notifyListeners();
                 while ((paused || held) && !_cancel) { final g = _gate = Completer<void>(); await g.future; } // checked again after every wake: a released hold does not end a pause
                 if (_cancel) break;
-                await keepAwake(true); newScan(); j.st = 'run'; continue; // the plugins may have been stopped meanwhile: no timeout streak carries over
+                await keepAwake(true); resetTimeouts(); j.st = 'run'; continue; // the plugins may have been stopped meanwhile: no timeout streak carries over (the run's timing goes on)
               }
               final s = todo[i], h = _holdN, t0 = nowMs(); var ok = false;
               try { ok = await analyzeShot(s); } catch (_) {} // a throw counts as a failed analysis
-              if (_holdN != h) continue; // the app went to the background meanwhile: the result is not trusted, the same photo again
+              // the app went to the background meanwhile: the result is not trusted, the same photo again; a timeout it caused must not count towards the skip streak
+              if (_holdN != h) { resetTimeouts(); continue; } // Analyzer.timing keeps the discarded photo's time (not subtracted)
               // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [isScanned])
               if (ok) { final had = _done.contains(s.a.id); _store(s); if (s.detErr != null) detFailed++; if (!had) { analyzed.add(s); if (s.faces > 0) facesSeen++; } } else { _failed.add(s.a.id); failed.add(s); }
               i++; j.d++; times.add(nowMs() - t0); if (times.length > 30) times.removeAt(0);

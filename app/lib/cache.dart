@@ -126,6 +126,8 @@ class ScanCache {
 
   /// Writes the current data (as it is when this write starts) to a temp file, then renames it over the cache file. Saves run one after the other, never overlapping on the temp file.
   Future<void> save() => _pending = _pending.then((_) => _write());
+  /// The writes queued so far (tests await it before reading the file).
+  Future<void> get pending => _pending;
 
   /// Encoding and file write run in another isolate: with 20,000 records the encoding alone took 99-150 ms on the development Mac (test in cache_test.dart), more on a phone,
   /// and a save runs every 20 s of a scan. The isolate gets copies taken now (the records are immutable; the maps and the last run are copied), so later changes do not reach this write.
@@ -238,6 +240,8 @@ class ScanJobFile {
     final data = jsonEncode(j.toJson());
     return _pending = _pending.then((_) async { try { final tmp = File('$path.tmp'); await tmp.writeAsString(data, flush: true); await tmp.rename(path); } catch (_) {} });
   }
+  /// The writes queued so far (tests await it before reading the file).
+  Future<void> get pending => _pending;
   Future<void> clear() => _pending = _pending.then((_) async { try { final f = File(path); if (await f.exists()) await f.delete(); } catch (_) {} });
 }
 
