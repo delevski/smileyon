@@ -88,15 +88,17 @@ def device(run, samples, t0):
     return d
 
 
-def rates(run):
+def rates(run, marks=None):
     """The percentages the thresholds use (definitions in the footnotes); None when the export lacks the denominator."""
     c = run.get('cmp')
     fr = run.get('frames') or {}
     if not isinstance(c, dict):
         c = {}
+    m = marks if isinstance(marks, dict) else {}
     pairs = c.get('pairChange') if (_num(c.get('pairN')) or 0) > 0 else None
     return {
-        'missed': _div(c.get('missedEl'), c.get('markedFEl')),
+        'missed': _div(c.get('missedEl'), m.get('realEl')),
+        'missed_all': _div(c.get('missed'), m.get('real')),
         'false': _div(c.get('falseEl'), c.get('foundEl')),
         'pairs': _num(pairs),
         'slow': _div(fr.get('over32'), fr.get('n')),
@@ -104,9 +106,9 @@ def rates(run):
     }
 
 
-def evaluate(run, ref, dev):
+def evaluate(run, ref, dev, marks=None):
     """Each threshold: (shown text, ok) with ok True / False / None (not measured). Against the reference run."""
-    r, b = rates(run), rates(ref)
+    r, b = rates(run, marks), rates(ref, marks)
     out = {}
 
     def pp(key, limit):
@@ -200,19 +202,24 @@ def render(export, samples):
     for r in runs:
         c = r.get('cmp') if isinstance(r.get('cmp'), dict) else {}
         g = lambda k: fmt_int(c.get(k))
+        rt = rates(r, export.get('marks'))
         rows.append([r['name'], g('found'), g('lost'), g('added'), g('missed'), g('falseN'),
-                     g('foundEl'), g('lostEl'), g('addedEl'), g('missedEl'), g('falseEl')])
+                     g('foundEl'), g('lostEl'), g('addedEl'), g('missedEl'), g('falseEl'), fmt_pct(rt['missed_all']), fmt_pct(rt['missed'])])
     L += table(['הרצה', 'נמצאו', 'אבדו', 'נוספו', 'הוחמצו', 'שגויות',
-                'נמצאו (בנות זיהוי)', 'אבדו (בנות זיהוי)', 'נוספו (בנות זיהוי)', 'הוחמצו (בנות זיהוי)', 'שגויות (בנות זיהוי)'], rows) + ['']
+                'נמצאו (בנות זיהוי)', 'אבדו (בנות זיהוי)', 'נוספו (בנות זיהוי)', 'הוחמצו (בנות זיהוי)', 'שגויות (בנות זיהוי)', 'הוחמצו / כל הפנים האמיתיות', 'הוחמצו בנות זיהוי / כל הפנים האמיתיות בנות הזיהוי'], rows) + ['']
     # 3. people
     L += ['## אנשים', '']
     rows = []
     for r in runs:
         c = r.get('cmp') if isinstance(r.get('cmp'), dict) else {}
         pr = rates(r)['pairs']
-        rows.append([r['name'], fmt_pct(pr), fmt_int(c.get('pairN')) if c else NM, fmt_int(r.get('people')),
+        rows.append([r['name'], fmt_pct(pr), fmt_int(c.get('pairN')) if c else NM, fmt_int(r.get('people')), fmt_int(r.get('noVec')),
                      fmt(c.get('simMean'), 3), fmt(c.get('simP10'), 3), fmt_int(c.get('simN')) if c else NM])
-    L += table(['הרצה', 'זוגות שהשתנו', 'זוגות שנבדקו', 'אנשים שמוצגים', 'דמיון וקטורים (ממוצע)', 'דמיון וקטורים (עשירון תחתון)', 'פנים שהושוו'], rows) + ['']
+    L += table(['הרצה', 'זוגות שהשתנו', 'זוגות שנבדקו', 'אנשים שמוצגים', 'תמונות עם פנים בנות זיהוי בלי וקטורים', 'דמיון וקטורים (ממוצע)', 'דמיון וקטורים (עשירון תחתון)', 'פנים שהושוו'], rows) + ['']
+    for r in runs:
+        nv = _num(r.get('noVec'))
+        if nv is not None and nv > 0:
+            L += ['**אזהרה: בהרצה `%s` יש %d תמונות עם פנים בנות זיהוי בלי וקטורים, ולכן נתוני האנשים שלה (אנשים שמוצגים, זוגות, דמיון) חלקיים.**' % (r['name'], nv), '']
     # 4. device
     L += ['## מכשיר', '']
     rows = []
@@ -239,7 +246,7 @@ def render(export, samples):
             continue
         s = spp[nm]
         rel = None if s is None or not base else (s - base) / base
-        ev = evaluate(r, ref, dev[nm]) if ref else {}
+        ev = evaluate(r, ref, dev[nm], export.get('marks')) if ref else {}
         rows.append([nm, fmt(s, 2), NM if rel is None else '%+.1f%%' % (rel * 100), ev.get('missed', (NM,))[0], ev.get('false', (NM,))[0], ev.get('pairs', (NM,))[0]])
     L += table(['הרצה', 'שניות לתמונה', 'הפרש זמן מול %s' % REF, 'הוחמצו (נק׳ מול הייחוס)', 'שגויות (נק׳ מול הייחוס)', 'זוגות שהשתנו'], rows)
     L += ['', 'שינויים קטנים מהרעש הזה אינם הבדל אמיתי בין ההגדרות.', '']
@@ -258,9 +265,16 @@ def render(export, samples):
                          fmt(None if big is None else big / 1000.0, 1, ' שנ׳'), fmt_int(x.get('differ')), fmt_int(x.get('worse')),
                          fmt_int(x.get('peopleLose')), fmt_int(x.get('peopleUnder3'))])
         L += table(['כלל', 'קבוצות', 'תמונות שדולגו', 'זמן שנחסך', 'מזה תמונה גדולה וזיהוי', 'קבוצות שהבחירה בהן שונה', 'מהן עיניים/חיוך גרועים', 'אנשים שמאבדים פנים', 'אנשים שיורדים מתחת ל-3'], rows) + ['']
+    L += ['## סימון', '']
     mk = export.get('marks')
     if isinstance(mk, dict):
-        L += ['סימוני הבעלים: שנויות במחלוקת %s, נשאלו %s, סומנו %s (פנים %s, לא פנים %s, לא בטוח %s).' % tuple(fmt_int(mk.get(k)) for k in ('disputed', 'asked', 'marked', 'mf', 'mn', 'mu')), '']
+        L += table(['פנים שנויות במחלוקת', 'תשובות שניתנו', 'סומנו', 'לא סומנו', 'סימונים יתומים', 'פנים (תשובה)', 'לא פנים (תשובה)', 'לא בטוח (תשובה)', 'פנים אמיתיות', 'פנים אמיתיות בנות זיהוי'],
+                   [[fmt_int(mk.get(k)) for k in ('disputed', 'asked', 'marked', 'unmarked', 'orphanMarks', 'mf', 'mn', 'mu', 'real', 'realEl')]]) + ['']
+        um = _num(mk.get('unmarked'))
+        if um is not None and um > 0:
+            L += ['**%d פנים שנויות במחלוקת לא סומנו, ולכן נתוני ההחמצות והפנים השגויות הם חסם תחתון.**' % um, '']
+        elif um is None:
+            L += ['מספר הפנים שלא סומנו: %s.' % NM, '']
     else:
         L += ['סימוני הבעלים: %s.' % NM, '']
     # 7. thresholds
@@ -273,7 +287,7 @@ def render(export, samples):
         if ref is None:
             rows.append([r['name']] + [NM] * 6 + ['לא הוכרע (חסר מדד)'])
             continue
-        ev = evaluate(r, ref, dev[r['name']])
+        ev = evaluate(r, ref, dev[r['name']], export.get('marks'))
         cell = lambda k: '%s %s' % (ev[k][0], {True: 'עובר', False: 'נכשל', None: ''}[ev[k][1]]) if ev[k][1] is not None else NM
         v = verdict(ev)
         if dev[r['name']]['hot']:
@@ -283,14 +297,15 @@ def render(export, samples):
                 'מצב תרמי: עד light (1)', 'זיכרון: עד x%g' % T_MEM, 'פריימים איטיים: לא גרוע מהייחוס', 'מסקנה'], rows) + ['']
     L += ['## הערות והגדרות', '',
           '- שניות לתמונה = זמן הקיר של ההרצה / מספר התמונות, תמיד, גם בהרצות של 2 או 3 ניתוחים במקביל (זמני התמונות חופפים שם). זמן צפוי ל-%d תמונות = שניות לתמונה x %d, הערכה מהמדגם בלבד.' % (EXTRAP_PHOTOS, EXTRAP_PHOTOS),
-          '- הוחמצו (נק׳) = (פנים שסומנו "פנים", בנות זיהוי באחת ההרצות ולא נמצאו בהרצה הזו / כל הפנים שסומנו "פנים" ובנות זיהוי באחת ההרצות) של ההרצה, פחות אותו יחס בייחוס, באחוזים. הסימונים נשאלו רק על פנים שנויות במחלוקת בין ההרצות.',
+          '- הוחמצו (נק׳) = (פנים בנות זיהוי באחת ההרצות שהעורך סימן כפנים ולא נמצאו בהרצה הזו, missedEl) / (כל הפנים האמיתיות בנות הזיהוי, marks.realEl), פחות אותו יחס בייחוס, בנקודות אחוז. העמודה "הוחמצו / כל הפנים האמיתיות" היא missed / marks.real בלי הסינון לבנות זיהוי. פנים אמיתיות = פנים שכל ההרצות מצאו (מניחים שהן אמיתיות) ועוד פנים שנויות במחלוקת שהבעלים סימן כפנים. לכן פנים שגויות שכל ההרצות מוצאות, ופנים שכל ההרצות מחמיצות, בלתי נראות.',
           '- שגויות (נק׳) = (פנים בנות זיהוי שההרצה מצאה וסומנו "לא פנים" / כל הפנים בנות הזיהוי שההרצה מצאה) פחות אותו יחס בייחוס. זה חסם תחתון, כי רק פנים שנויות במחלוקת נשאלו.',
-          '- זוגות שהשתנו = חלק מזוגות הפנים (בנות זיהוי בשתי ההרצות, שנמצאו בשתיהן) שתשובת "אותו אדם / אדם אחר" שלהם השתנתה מול הייחוס. סף: 2% מוחלט.',
+          '- זוגות שהשתנו = חלק מזוגות הפנים (בנות זיהוי בשתי ההרצות, שנמצאו בשתיהן ויש להן וקטור בשתיהן; המכנה pairN מוצג בטבלת האנשים) שתשובת "אותו אדם / אדם אחר" שלהם השתנתה מול הייחוס. סף: 2% מוחלט.',
           '- מצב תרמי = הגבוה ביותר בדגימות שבין תחילת ההרצה לסופה (0 none, 1 light, 2 moderate, 3 severe, 4 critical, 5 emergency, 6 shutdown). סף: לא מעל 1.',
           '- זיכרון: RSS שיא מהייצוא של האפליקציה, יחס לייחוס, סף x%g. עמודת PSS לקוחה מדגימות adb בכל 10 שניות ולכן עשויה לפספס שיא קצר; היא אינה נכנסת לסף.' % T_MEM,
           '- פריימים איטיים = פריימים מעל 32 מילישניות / כל הפריימים של ההרצה; הסף: לא גרוע מהייחוס.',
           '- סוללה: ירידת מונה המטען (mAh) בין הדגימה הראשונה לאחרונה בהרצה, רק אם הטלפון מדווח עליו; ירידת האחוזים גסה (מספר שלם).',
           '- הרצה שטמפרטורת ההתחלה שלה גבוהה מ-T0 ביותר מ-%g מעלות מסומנת "לחזור על ההרצה".' % HOT_DEG,
+          '- אנשים שמוצגים, זוגות שהשתנו ודמיון וקטורים הם `%s` כשהקובץ הפרטי או מודל הפנים חסרים להרצה.' % NM,
           '- מסקנה "לא הוכרע" = לפחות סף אחד לא נמדד ואף סף לא נכשל. הסף הוא הצעה פותחת, והבעלים מחליט.',
           '- הדוח מנתח את הייצוא כפי שהוא, בלי להוסיף מזהים של תמונות או אנשים.', '']
     return '\n'.join(L)

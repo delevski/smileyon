@@ -40,12 +40,18 @@ Reference = `ref-a`. Opening thresholds from the spec (the owner decides):
 
 | Threshold | Definition used |
 |---|---|
-| Missed eligible faces up by at most 2 points | `cmp.missedEl / cmp.markedFEl` of the run minus the same ratio of `ref-a`, in points. Denominator: faces the owner marked "face" that are recognition-eligible in at least one run. Only faces disputed between runs were asked, so it is a share of the marked ones. `לא נמדד` when `markedFEl` is 0 |
+| Missed eligible faces up by at most 2 points | `cmp.missedEl / marks.realEl` of the run minus the same ratio of `ref-a`, in percentage points. Denominator `marks.realEl`: all real recognition-eligible faces = faces every run found (assumed real) plus disputed faces the owner marked as faces. The report also shows `cmp.missed / marks.real` (not limited to eligible faces). `לא נמדד` when `realEl` is 0 or absent |
 | False detections up by at most 1 point | `cmp.falseEl / cmp.foundEl` minus the same for `ref-a`. Denominator: recognition-eligible faces the run found. Only disputed faces were asked, so the numerator is a lower bound. `לא נמדד` when `foundEl` is 0 |
-| Changed person pairs at most 2% | `cmp.pairChange` (share of face pairs whose same-person answer changed, over faces matched to the reference and eligible in both), absolute, not relative to the reference. `לא נמדד` when `pairN` is 0 |
+| Changed person pairs at most 2% | `cmp.pairChange` (share of face pairs whose same-person answer changed, over faces matched to the reference, eligible in both and with a vector in both; the denominator `cmp.pairN` is shown next to it), absolute, not relative to the reference. `לא נמדד` when `pairChange` is null (no private file, no model, or under 2 pairs) |
 | No thermal status above "light" | highest `thermal_status` among the samples between the run's `start` and `end`, at most 1. `לא נמדד` when no sample has it |
 | Peak memory at most 1.5x the reference | `rssMax` of the run / `rssMax` of `ref-a` (RSS from the app's export; the PSS column from adb is shown but not used) |
 | Slow frames no worse than the reference | `frames.over32 / frames.n` of the run at most that of `ref-a` (frames over 32 ms). Strict: no tolerance |
+
+Limits, also in the report footnotes: faces every run found are assumed real, so a false detection all runs make and a face all runs miss are invisible.
+`marks.unmarked` above 0 (disputed faces the owner did not answer) makes the missed and false figures lower bounds; the report's "סימון" section shows
+`asked`, `unmarked` and `orphanMarks`. A run with `noVec` above 0 (photos with eligible faces but no face vectors) gets a warning: its people figures are partial.
+People shown, changed pairs and similarity are null in the export when the run lacks its private file or the face model, and print `לא נמדד`;
+a threshold that needs one is `לא הוכרע (חסר מדד)`.
 
 A run whose start temperature (last sample up to 30 s before `start`, else the first one in the run) is more than 1.0 C above `T0` (first reading in
 the CSV) is marked `לחזור על ההרצה`. The verdict is `עובר` (all measured and passed), `לא עובר` (any failed) or `לא הוכרע (חסר מדד)`.

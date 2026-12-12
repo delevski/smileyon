@@ -21,14 +21,17 @@ def cmp_(**kw):
 def run(name, start, wall=100_000, cmp=None, rss=500_000_000, over32=10, frames=1000, par=1, **kw):
     r = dict(name=name, phase=1, cfg={'par': par}, start=start, end=start + wall, wallMs=wall,
              timing=dict(n=200, quickN=100, base=1, quick=1, bigImg=1, bigDet=1, people=1),
-             rssMax=rss, frames=dict(n=frames, worstMs=50.0, over32=over32), people=5, n=200, errors=0, faces=100, eligible=80,
+             rssMax=rss, frames=dict(n=frames, worstMs=50.0, over32=over32), people=5, noVec=0, n=200, errors=0, faces=100, eligible=80,
              cmp=cmp if cmp is not None else cmp_())
     r.update(kw)
     return r
 
 
-def export(runs):
-    return dict(v=1, photos=200, runs=runs, marks=dict(disputed=20, asked=20, marked=15, mf=10, mn=3, mu=2),
+MARKS = dict(disputed=20, asked=15, marked=15, unmarked=0, orphanMarks=0, real=120, realEl=100, mf=10, mn=3, mu=2)
+
+
+def export(runs, marks=None):
+    return dict(v=1, photos=200, runs=runs, marks=dict(MARKS, **(marks or {})),
                 dup=dict(all=dict(groups=5, skipped=8, savedMs=4000, savedBigMs=3000, differ=1, worse=0, peopleLose=1, peopleUnder3=0),
                          g3=dict(groups=2, skipped=3, savedMs=None, savedBigMs=None, differ=0, worse=0, peopleLose=None, peopleUnder3=None)))
 
@@ -65,15 +68,30 @@ class ReportTest(unittest.TestCase):
         rows = [x if not (r['start'] <= x[0] <= r['end']) else x[:4] + [thermal, x[5]] for x in rows]
         s = R.load_samples(samples_csv(rows))
         dev = R.device(r, s, R.first_temp(s))
-        return R.evaluate(r, ref, dev)
+        return R.evaluate(r, ref, dev, MARKS)
 
     def test_missed_threshold_two_points(self):
-        # reference 8/40 = 20%; run 9/40 = 22.5% -> +2.5 points fails; 8.8?: use 40 denominators: 9 -> +2.5
-        self.assertIs(self.evaluate(cmp_(missedEl=9))['missed'][1], False)
-        # exactly +2.0 points: 80 denominator, ref 16 -> 20%, run 18 -> 22.5? use 40: ref 8, run 8.8 impossible; use markedFEl=50: ref 10 (20%), run 11 (22%)
-        ev = self.evaluate(cmp_(missedEl=11, markedFEl=50), ref_cmp=cmp_(missedEl=10, markedFEl=50))
-        self.assertIs(ev['missed'][1], True)
+        # ref 8/100 = 8% of all real eligible faces; run 11/100 = 11% -> +3 fails; 10/100 -> +2.0 exactly passes
+        self.assertIs(self.evaluate(cmp_(missedEl=11))['missed'][1], False)
+        self.assertIs(self.evaluate(cmp_(missedEl=10))['missed'][1], True)
         self.assertIs(self.evaluate(cmp_(missedEl=7))['missed'][1], True)
+
+    def test_missed_denominator_is_all_real_eligible_faces_not_marked_faces(self):
+        # markedFEl is 40 here; with that denominator 10 vs 8 would be +5 points and fail
+        self.assertIs(self.evaluate(cmp_(missedEl=10, markedFEl=40))['missed'][1], True)
+
+    def test_missed_unmeasured_without_real_count(self):
+        ref = run('ref-a', T0_MS)
+        r = run('s1536', T0_MS)
+        dev = R.device(r, [], None)
+        self.assertEqual(R.evaluate(r, ref, dev, dict(MARKS, realEl=0))['missed'], (NM, None))
+        self.assertEqual(R.evaluate(r, ref, dev, None)['missed'], (NM, None))
+
+    def test_missed_all_shown_next_to_eligible_rate(self):
+        text = self.render([run('ref-a', T0_MS), run('s1536', T0_MS + 200_000, cmp=cmp_(missed=12, missedEl=10))], steady(T0_MS, T0_MS + 400_000))
+        line = [l for l in text.splitlines() if l.startswith('| s1536 |') and '10.0%' in l][0]
+        self.assertIn('10.0%', line)  # 12/120
+        self.assertIn('| 10.0% | 10.0% |', line)  # 10/100
 
     def test_false_threshold_one_point(self):
         # share of eligible found faces: ref 1/80 = 1.25%; run 3/80 = 3.75% -> +2.5 fails; 2/80 = 2.5% -> +1.25 fails
@@ -86,6 +104,7 @@ class ReportTest(unittest.TestCase):
         self.assertIs(self.evaluate(cmp_(pairChange=0.021))['pairs'][1], False)
         self.assertIs(self.evaluate(cmp_(pairChange=0.02))['pairs'][1], True)
         self.assertEqual(self.evaluate(cmp_(pairN=0, pairChange=0.0))['pairs'], (NM, None))
+        self.assertEqual(self.evaluate(cmp_(pairN=50, pairChange=None))['pairs'], (NM, None))
 
     def test_thermal_above_light_fails(self):
         self.assertIs(self.evaluate(thermal=2)['thermal'][1], False)
@@ -101,8 +120,8 @@ class ReportTest(unittest.TestCase):
         self.assertIs(self.evaluate(over32=3)['slow'][1], True)
 
     def test_unmeasured_threshold_is_not_zero_and_not_pass(self):
-        ev = self.evaluate(cmp_(markedFEl=0))
-        self.assertEqual(ev['missed'], (NM, None))
+        ev = self.evaluate(cmp_(pairN=0, pairChange=None))
+        self.assertEqual(ev['pairs'], (NM, None))
         self.assertEqual(R.verdict(ev).startswith('לא הוכרע'), True)
 
     def test_verdict(self):
@@ -176,6 +195,43 @@ class ReportTest(unittest.TestCase):
         for s in ('## זמנים', '## רעש מדידה', '## סימולציית דילוג', '## סף פתיחה', '## הערות והגדרות'):
             self.assertIn(s, text)
         self.assertIn(NM, text)  # g3 dup savedMs null
+
+    def test_null_people_pairs_similarity_print_not_measured(self):
+        r = run('s1536', T0_MS + 200_000, cmp=cmp_(pairN=0, pairChange=None, simN=0, simMean=None, simP10=None), people=None)
+        r['frames'] = dict(n=1000, worstMs=None, over32=None)
+        text = self.render([run('ref-a', T0_MS), r], steady(T0_MS, T0_MS + 400_000))
+        line = [l for l in text.splitlines() if l.startswith('| s1536 |') and 'לא נמדד' in l]
+        self.assertTrue(line)
+        row = [l for l in text.splitlines() if l.startswith('| s1536 |')][2]
+        self.assertEqual([c.strip() for c in row.split('|')[2:9]], [NM, '0', NM, '0', NM, NM, '0'])  # pairs, pairN (a count), people, noVec, sims, simN
+        thr = [l for l in text.splitlines() if l.startswith('| s1536 |')][-1]
+        self.assertIn('לא הוכרע (חסר מדד)', thr)
+
+    def test_pairs_denominator_shown(self):
+        text = self.render([run('ref-a', T0_MS), run('s1536', T0_MS + 200_000, cmp=cmp_(pairN=77, pairChange=0.01))], steady(T0_MS, T0_MS + 400_000))
+        self.assertIn('| 1.0% | 77 |', text)
+
+    def test_novec_warning_only_when_above_zero(self):
+        rows = steady(T0_MS, T0_MS + 400_000)
+        text = self.render([run('ref-a', T0_MS), run('s1536', T0_MS + 200_000, noVec=3)], rows)
+        self.assertIn('בהרצה `s1536` יש 3 תמונות', text)
+        self.assertNotIn('בהרצה `ref-a` יש', text)
+
+    def test_marking_section_and_lower_bound_warning(self):
+        runs = [run('ref-a', T0_MS)]
+        path = samples_csv(steady(T0_MS, T0_MS + 100_000))
+        self.addCleanup(os.unlink, path)
+        text = R.render(export(runs, dict(unmarked=4, orphanMarks=2, asked=14)), R.load_samples(path))
+        self.assertIn('## סימון', text)
+        self.assertIn('4 פנים שנויות במחלוקת לא סומנו', text)
+        self.assertIn('חסם תחתון', text)
+        self.assertIn('| 20 | 14 | 15 | 4 | 2 |', text)
+        text = R.render(export(runs), R.load_samples(path))
+        self.assertNotIn('לא סומנו, ולכן', text)
+
+    def test_footnote_assumed_real(self):
+        text = self.render([run('ref-a', T0_MS)], steady(T0_MS, T0_MS + 100_000))
+        self.assertIn('בלתי נראות', text)
 
     def test_main_writes_file(self):
         import json
