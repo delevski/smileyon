@@ -207,6 +207,18 @@ List<FaceRec>? faceRecsOf(List<RawFace> el, List<int> idx, List<Float32List?> vs
 
 double? _eyesOf(double? l, double? r) => (l != null && r != null) ? math.min(l, r) : (l ?? r);
 
+/// Detection settings of [Analyzer.analyze] (dev benchmark): [px] short side of the large image, [accurate] ML Kit mode and [minFace] of the large-image pass,
+/// [quickPass] whether the quick pass runs. [par] is not read by [Analyzer.analyze]; callers use it as the number of photos analysed at once. The default is the product.
+class DetCfg {
+  final int px; final bool accurate; final double minFace; final bool quickPass; final int par;
+  const DetCfg({this.px = kDetectPx, this.accurate = true, this.minFace = kDetectMinFace, this.quickPass = true, this.par = 1});
+  static const product = DetCfg();
+  Map<String, dynamic> toJson() => {'px': px, 'accurate': accurate, 'minFace': minFace, 'quickPass': quickPass, 'par': par};
+  static DetCfg fromJson(Map<String, dynamic> j) => DetCfg(px: (j['px'] as num?)?.toInt() ?? kDetectPx, accurate: j['accurate'] as bool? ?? true, minFace: (j['minFace'] as num?)?.toDouble() ?? kDetectMinFace, quickPass: j['quickPass'] as bool? ?? true, par: (j['par'] as num?)?.toInt() ?? 1);
+}
+/// Called once per analysed photo whose detection ran: the faces kept and the size of the image they were found on ([quick]: found by the quick pass).
+typedef FacesOut = void Function(List<RawFace> raws, int w, int h, bool quick);
+
 class Analyzer {
   /// The face embedding model, set once by the app. Null or not ok: no embeddings (faceRecs stays null).
   static FaceModel? model;
@@ -214,6 +226,12 @@ class Analyzer {
   static final FaceDetector _det = FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.accurate, minFaceSize: kDetectMinFace));
   /// The quick pass of [analyze] and the book layout focus ([faceUnion]): the 0.11.1 settings, fast.
   static final FaceDetector _detFast = FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08));
+  /// Large-image detectors by (accurate, minFace, slot), created on first use; the product's key holds [_det]. Quick-pass detectors by slot (0 is [_detFast]).
+  static final Map<String, FaceDetector> _dets = {_dk(true, kDetectMinFace, 0): _det};
+  static final Map<int, FaceDetector> _quicks = {0: _detFast};
+  static String _dk(bool acc, double minFace, int slot) => '$acc|$minFace|$slot';
+  static FaceDetector _bigDet(DetCfg c, int slot) => _dets.putIfAbsent(_dk(c.accurate, c.minFace, slot), () => FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: c.accurate ? FaceDetectorMode.accurate : FaceDetectorMode.fast, minFaceSize: c.minFace)));
+  static FaceDetector _quickDet(int slot) => _quicks.putIfAbsent(slot, () => FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08)));
   /// Longest wait for one detection; a hang then counts as a failed detection, not as "no faces".
   static const Duration _detTimeout = Duration(seconds: 30);
   static Directory? _tmp;
@@ -303,7 +321,7 @@ class Analyzer {
   /// A detection that fails (no image, an ML Kit error, a hang) leaves the faces not measured and keeps [errText] in [Shot.detErr]: never "0 faces".
   /// With a working [model], also the eligible faces with their embeddings ([Shot.faceRecs]); a failure there leaves the other measurements as they are.
   /// The detection image stays inside this method (the agent gets its own small thumbnails, see _rankThumb in main.dart).
-  static Future<bool> analyze(Shot s) async {
+  static Future<bool> analyze(Shot s, {DetCfg cfg = DetCfg.product, int slot = 0, FacesOut? onFaces}) async {
     final sw = Stopwatch()..start(); int lap() { final t = sw.elapsedMilliseconds; sw..reset()..start(); return t; }
     final data = await thumb(s.a, 640); if (data == null) return false;
     final p = await _stats(data); if (p == null) return false;
@@ -312,17 +330,19 @@ class Analyzer {
     if (detSkip(_timeouts)) { s.detErr = skipText(_firstTimeout); s.score(); return true; } // ML Kit hung in this scan: no image, no call (counts as a failed detection)
     Uint8List? src; List<RawFace>? raws; var timedOut = false; // src: the image the kept faces [raws] were found on
     void fail(Object e) { s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null; timedOut = e is TimeoutException; if (timedOut && _timeouts == 0) _firstTimeout = s.detErr!; }
-    void keep(List<RawFace> r, Uint8List im, int w, int h) { raws = r; src = im; s.dw = w; s.dh = h; final fs = faceSummary(r, w, h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb; }
+    void keep(List<RawFace> r, Uint8List im, int w, int h, bool q) { raws = r; src = im; s.dw = w; s.dh = h; final fs = faceSummary(r, w, h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb; onFaces?.call(r, w, h, q); }
     var quick = false;
-    try { final q = await _detect(_detFast, data); if (quickOk(q)) { final z = jpegSize(data); keep(q, data, z?.w ?? p.w, z?.h ?? p.h); quick = true; _tq++; } }
-    catch (e) { if (e is TimeoutException) fail(e); } // a hang ends detection for this photo; any other quick-pass error leaves the photo to the large image
-    _tQuick += lap();
+    if (cfg.quickPass) {
+      try { final q = await _detect(_quickDet(slot), data); if (quickOk(q)) { final z = jpegSize(data); keep(q, data, z?.w ?? p.w, z?.h ?? p.h, true); quick = true; _tq++; } }
+      catch (e) { if (e is TimeoutException) fail(e); } // a hang ends detection for this photo; any other quick-pass error leaves the photo to the large image
+      _tQuick += lap();
+    }
     if (!quick && !timedOut) {
       try {
-        final big = await thumb(s.a, capPx(kDetectPx, s.a.width, s.a.height), q: kDetectQ); if (big == null) throw StateError('no detection image from the gallery');
+        final big = await thumb(s.a, capPx(cfg.px, s.a.width, s.a.height), q: kDetectQ); if (big == null) throw StateError('no detection image from the gallery');
         final sz = jpegSize(big); if (sz == null) throw StateError('detection image is not a readable JPEG (${big.length} bytes)');
         s.dw = sz.w; s.dh = sz.h; _tImg += lap();
-        keep(await _detect(_det, big), big, sz.w, sz.h);
+        keep(await _detect(_bigDet(cfg, slot), big), big, sz.w, sz.h, false);
       } catch (e) { fail(e); }
       _tDet += lap();
     }
