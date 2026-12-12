@@ -27,7 +27,7 @@ class DemoState extends AppState {
   @override Future<void> loadYears() async => calls.add('loadYears');
   @override Future<void> scan() async => calls.add('scan');
   @override Future<bool> scanAll() async { calls.add('scanAll'); return true; }
-  @override Future<void> autoRun() async => calls.add('autoRun');
+  @override Future<void> startScan(String m) async => calls.add('startScan:$m');
   @override Future<void> rank() async => calls.add('rank');
   @override Future<void> uploadPicks() async => calls.add('uploadPicks');
   @override Future<void> loadAlbum() async => calls.add('loadAlbum');

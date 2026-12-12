@@ -187,7 +187,7 @@ class AppState extends ChangeNotifier {
   @visibleForTesting Future<void> prepare() async {
     try { final sp = await SharedPreferences.getInstance(); token = sp.getString('token'); welcomed = token != null || (sp.getBool('welcomed') ?? false); picksPerYear = sp.getInt('picksPerYear') ?? 10; } catch (_) {}
     try { await book.load(); } catch (_) {}
-    try { cache = ScanCache('${(await getApplicationDocumentsDirectory()).path}/scan_cache.json'); await cache!.load(); } catch (_) { cache = null; }
+    try { final d = (await getApplicationDocumentsDirectory()).path; cache = ScanCache('$d/scan_cache.json'); await cache!.load(); jobFile = ScanJobFile('$d/scan_job.json'); job = await jobFile!.load(); } catch (_) { cache = null; }
     try { final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first); links.uriLinkStream.listen(_onLink); } catch (_) {}
     _peopleLoad ??= _loadPeople(); // not awaited: the first screen never waits for the model; a scan waits for it (see [_peopleUp])
   }
@@ -247,23 +247,25 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> loadYears() async {
-    msg = ''; final ps = await PhotoManager.requestPermissionExtend(requestOption: const PermissionRequestOption(androidPermission: AndroidPermission(type: RequestType.image, mediaLocation: false))); _full = ps.isAuth; // limited access lists only the photos the user shared: nothing may be pruned then
-    // images only: the default (images and videos) needs READ_MEDIA_VIDEO, which the app does not declare; photo_manager then reports denied on Android 13 and limited on 14+ even with full access
-    if (!ps.hasAccess) { msg = 'אין הרשאה לגלריה. אפשרו גישה לתמונות בהגדרות.'; notifyListeners(); return; }
-    busy = true; notifyListeners(); all = await Analyzer.list(); _applyCache(); yearCounts = {};
+    msg = ''; final ps = await askGallery(); _full = ps.full; // limited access lists only the photos the user shared: nothing may be pruned then
+    if (!ps.access) { msg = 'אין הרשאה לגלריה. אפשרו גישה לתמונות בהגדרות.'; notifyListeners(); return; }
+    busy = true; notifyListeners(); all = await listGallery(); _applyCache(); yearCounts = {};
     for (final s in all) { yearCounts[s.year] = (yearCounts[s.year] ?? 0) + 1; }
     chosenYears..clear()..addAll((yearCounts.keys.toList()..sort((a, b) => b.compareTo(a))).take(6));
-    bool back = false; if (results.isEmpty) { try { back = await restore(); } catch (_) { back = false; } } // the last picks first: when they come back, no auto run
-    busy = false; rescorePicks(); notifyListeners(); if (back) return; // a rescore held back by busy (the people loaded during the restore) runs now
-    final sp = await SharedPreferences.getInstance();
-    if (all.isNotEmpty && results.isEmpty && !(sp.getBool('autoDone') ?? false)) { _autoRun(); } // the gallery was just listed: no re-list
+    if (results.isEmpty) { try { await restore(); } catch (_) {} } // the last picks come back first (stage results)
+    busy = false; rescorePicks(); notifyListeners(); // a rescore held back by busy (the people loaded during the restore) runs now; no scan starts by itself: the customer asks for it on the years screen
   }
+  /// The gallery permission, images only: the default (images and videos) needs READ_MEDIA_VIDEO, which the app does not declare; photo_manager then reports denied on Android 13 and limited on 14+ even with full access.
+  /// [full] = full access (limited access lists only the photos the user shared). A seam for tests.
+  @visibleForTesting Future<({bool access, bool full})> askGallery() async { final ps = await PhotoManager.requestPermissionExtend(requestOption: const PermissionRequestOption(androidPermission: AndroidPermission(type: RequestType.image, mediaLocation: false))); return (access: ps.hasAccess, full: ps.isAuth); }
+  /// The gallery listing, newest first. A seam for tests.
+  @visibleForTesting Future<List<Shot>> listGallery() => Analyzer.list();
 
   /// Re-reads the gallery, so photos taken while the app is open are seen. Known photos keep their Shot objects (picks stay valid); new ones get their cache record. The chosen years stay. A listing that comes back empty changes nothing.
   Future<void> _relist() async {
     if (_listing) return; _listing = true;
     try {
-      final fresh = await Analyzer.list(); if (fresh.isEmpty) return;
+      final fresh = await listGallery(); if (fresh.isEmpty) return;
       final m = mergeGallery(fresh, all); all = m.all; final c = cache;
       _prune(); if (c != null) { for (final s in m.added) { final r = c.shot(s.a.id, s.a.modifiedDateSecond ?? 0); if (r != null) { s.apply(r); _done.add(s.a.id); } } }
       yearCounts = {}; for (final s in all) { yearCounts[s.year] = (yearCounts[s.year] ?? 0) + 1; }
@@ -375,7 +377,9 @@ class AppState extends ChangeNotifier {
   void _recount() { analyzed = all.where((s) => chosenYears.contains(s.year) && _done.contains(s.a.id)).toList(); facesSeen = analyzed.where((s) => s.faces > 0).length; }
 
   final OneRun _job = OneRun(); // the scan or ranking running now, if any
-  int perYear = 120; bool autoMode = false; int picksPerYear = 10;
+  int picksPerYear = 10;
+  /// The scan the customer asked for: set while it runs (later: paused or left unfinished), saved in [jobFile] (null without a path, as in widget tests).
+  ScanJobFile? jobFile; ScanJob? job;
   final BookCfg book = BookCfg(); bool pdfBusy = false; String pdfMsg = '';
   Future<void> exportPdf(List<String> objs) async {
     if (pdfBusy) return; pdfBusy = true; pdfMsg = 'מכין PDF, זה יכול לקחת דקה...'; notifyListeners();
@@ -390,16 +394,37 @@ class AppState extends ChangeNotifier {
   /// Stores the customer's caption for [o]; null goes back to the agent's caption.
   Future<void> setCaption(String o, String? text) async { if (text == null) { book.caps.remove(o); } else { book.caps[o] = text.trim(); } notifyListeners(); await book.save(); }
 
-  /// Entry point of "start analysis". Re-lists the gallery first (photos taken since it was listed), then scans the chosen years.
-  Future<void> scan() async {
-    if (_listing || busy || _job.on) return; await _relistShown();
-    await scanAll();
+  /// The photos of [years] a scan would analyse now: per year the new ones first, then a sample ([planScan]); up to 300 a year with the people filter ([f]), otherwise 120.
+  List<String> _planYears(Iterable<int> years, bool f) {
+    final plan = _plan(), out = <String>[];
+    for (final y in years) { final refs = _refs(y); out.addAll(planScan(year: refs, analyzed: plan, since: yearSince(refs, plan), perYear: f ? 300 : 120)); }
+    return out;
   }
-  /// "סרקו עוד": another scan of the chosen years (the next photos not analysed yet), then ranking.
-  Future<void> scanMore() => scan();
+  List<JobPhoto> get _gallery => [for (final s in all) (id: s.a.id, year: s.year, created: s.a.createDateSecond ?? 0)];
+  /// What a scan of [mode] ('all' | 'years') would do now: photos to analyse, and photos of its scope (the whole gallery, or the chosen years) that are already scanned and are not analysed again. Changes nothing.
+  ({int todo, int skipped}) scanPreview(String mode) {
+    final plan = _plan(), yrs = mode == 'all' ? yearCounts.keys.toSet() : chosenYears.toSet();
+    final todo = mode == 'all' ? jobTodo(ScanJob(m: 'all', y: const [], f: false, n: 0, t: 0), gallery: _gallery, scanned: plan).length : _planYears(chosenYears, usePeople).length;
+    return (todo: todo, skipped: all.where((s) => yrs.contains(s.year) && plan.contains(s.a.id)).length);
+  }
+  /// Starts a confirmed scan of [mode]: 'years' = the chosen years (the planned photos are stored in the job), 'all' = every year (the job stores none: its to-do list is the gallery's unscanned photos, newest first).
+  /// Re-lists the gallery first (photos taken since). Refused while busy, listing, another run holds the guard, or a job exists.
+  Future<void> startScan(String mode) async {
+    if (_listing || busy || _job.on || job != null) return; await _relistShown();
+    if (_job.on || job != null) return; // something started during the re-list
+    if (mode == 'all') { chosenYears..clear()..addAll(yearCounts.keys); }
+    final f = usePeople, y = chosenYears.toList()..sort(), plan = _plan();
+    final j = mode == 'all' ? ScanJob(m: 'all', y: y, f: f, n: 0, t: nowSec()) : ScanJob(m: 'years', y: y, f: f, ids: _planYears(y, f), n: 0, t: nowSec());
+    j.n = jobTodo(j, gallery: _gallery, scanned: plan).length;
+    job = j; await jobFile?.save(j);
+    final ran = await scanAll(); if (!ran && job == j) { job = null; await jobFile?.clear(); } // refused or failed before the loop ended: no job is left behind
+  }
+  /// Entry point of "start analysis" and "סרקו עוד": a scan of the chosen years, started without a question.
+  Future<void> scan() => startScan('years');
+  Future<void> scanMore() => startScan('years');
 
-  /// People filter applies to this run: the toggle is on and this is not the automatic run (which stays unfiltered).
-  bool get _filtering => usePeople && !autoMode;
+  /// People filter applies to this run: the one the scan started with ([job]), otherwise the toggle now.
+  bool get _filtering => job?.f ?? usePeople;
 
   /// Analyses the planned photos of the chosen years (300 a year with the people filter), groups their faces, then ranks.
   /// With the filter on and nobody chosen yet: the people screen opens (ranking waits for [confirmPeople]), or, when no person is shown, ranking runs unfiltered with a note.
@@ -411,11 +436,9 @@ class AppState extends ChangeNotifier {
     stage = Stage.scanning; fYear = null; prog = 0; _rescore = false; _detNote = ''; notifyListeners();
     try {
       _recount(); await _peopleUp(); Analyzer.newScan(); // timeouts of an earlier scan do not skip this one
-      final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = _plan(), failed = <Shot>[]; var detFailed = 0;
-      for (final y in chosenYears) {
-        final ys = {for (final s in all) if (s.year == y) s.a.id: s}, refs = _refs(y);
-        for (final id in planScan(year: refs, analyzed: plan, since: yearSince(refs, plan), perYear: per)) { todo.add(ys[id]!); }
-      }
+      final c = cache, fs = faceStore, todo = <Shot>[], plan = _plan(), failed = <Shot>[]; var detFailed = 0;
+      final j = job ?? ScanJob(m: 'years', y: chosenYears.toList(), f: usePeople, ids: _planYears(chosenYears, usePeople), n: 0, t: nowSec()); // a scan not started through [startScan] (the people screen's rescan) has no stored job
+      final byId = {for (final s in all) s.a.id: s}; for (final id in jobTodo(j, gallery: _gallery, scanned: plan)) { todo.add(byId[id]!); }
       for (int i = 0; i < todo.length; i++) {
         msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
         // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [_fail], [isScanned])
@@ -423,6 +446,7 @@ class AppState extends ChangeNotifier {
         if (c != null && (i + 1) % 50 == 0) await c.save();
         if (fs != null && peopleReady && (i + 1) % 200 == 0) unawaited(fs.save(kFaceModelId)); // faces of a long scan survive a killed process; not awaited (saves run in order), so the loop does not wait for the file
       }
+      if (job != null) { job = null; await jobFile?.clear(); } // the loop is over: the job is done
       _detNote = [detFailLine(detFailed), scanTimeLine(Analyzer.timing)].where((x) => x.isNotEmpty).join('\n'); // shown under the picks after the ranking (the photos themselves are analysed and can be picked; their faces are not measured)
       if (c != null && keepFailures(_tried.length)) { for (final s in failed) { c.putFail(s.a.id, s.a.modifiedDateSecond ?? 0); } } // counted towards giving up only when this session analysed something (_tried: successes only, see _store)
       if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
@@ -441,21 +465,6 @@ class AppState extends ChangeNotifier {
 
   /// One tap: whole gallery, every year, no person filter. Samples up to 300 photos per year, ranks, uploads the picks and drops them into the book.
   Future<void> setPicks(int n) async { picksPerYear = n; (await SharedPreferences.getInstance()).setInt('picksPerYear', n); notifyListeners(); }
-
-  Future<void> autoRun() async { if (busy || all.isEmpty || _listing || _job.on) return; await _relistShown(); await _autoRun(); }
-  Future<void> _autoRun() async {
-    if (busy || all.isEmpty || _job.on) return;
-    (await SharedPreferences.getInstance()).setBool('autoDone', true);
-    if (busy || _job.on) return; // something started meanwhile: its settings are not touched
-    autoMode = true; perYear = 300; chosenYears..clear()..addAll(yearCounts.keys);
-    try {
-      if (!await scanAll()) return; // refused or failed: nothing of this run to upload, the book is left alone
-      if (results.values.any((l) => l.isNotEmpty)) {
-        if (token != null) { await uploadPicks(); if (cart.isNotEmpty) { book.pageLayouts = []; tab = 2; } }
-        else { upMsg = 'הבחירה הושלמה. להעלאה ולספר צריך להתחבר עם Google.'; }
-      }
-    } finally { autoMode = false; perYear = 120; notifyListeners(); }
-  }
 
   /// The screen the people screen was opened from (years or results), for its back action; null when it opened as a step of a scan.
   Stage? peopleFrom;
@@ -995,10 +1004,26 @@ class _HomeState extends State<Home> {
         Positioned(left: 0, right: 0, bottom: 0, height: 28, child: _pinFade('years-fade')),
       ])),
       const SizedBox(height: 6),
-      Padding(padding: const EdgeInsets.only(bottom: 8), child: BrandButton('סריקה אוטומטית של כל הגלריה', icon: Icons.bolt_rounded, onTap: st.busy || st.all.isEmpty ? null : st.autoRun)),
-      BrandButton('התחל ניתוח ידני', ghost: true, icon: Icons.tune_rounded, onTap: st.chosenYears.isEmpty || st.busy ? null : st.scan),
+      Padding(padding: const EdgeInsets.only(bottom: 8), child: BrandButton('סריקת כל הגלריה', key: const ValueKey('scan-all'), icon: Icons.bolt_rounded, onTap: st.busy || st.all.isEmpty || st.job != null ? null : () => _askScan('all'))),
+      BrandButton('סריקת השנים שנבחרו', key: const ValueKey('scan-years'), ghost: true, icon: Icons.tune_rounded, onTap: st.chosenYears.isEmpty || st.busy || st.all.isEmpty || st.job != null ? null : () => _askScan('years')),
       if (st.all.isEmpty && !st.busy) TextButton(onPressed: st.loadYears, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('טען שוב / בקשת הרשאה', style: tx(14, w: 600))),
     ]);
+  }
+
+  /// The confirmation before a scan of [mode] ('all' | 'years'): what will be analysed and what is skipped; "התחילו" starts it, "ביטול" closes the sheet.
+  void _askScan(String mode) {
+    final all = mode == 'all', p = st.scanPreview(mode), title = all ? 'סריקת כל הגלריה' : 'סריקת השנים שנבחרו';
+    showModalBottomSheet(context: context, isScrollControlled: true, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: Padding(padding: const EdgeInsets.fromLTRB(20, 4, 20, 20), child: SafeArea(top: false, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text(title, style: dx(24, w: 600, h: 1.2)),
+      const SizedBox(height: 10),
+      Text(p.todo == 0 ? 'כל התמונות כבר נותחו. הבחירה תיעשה מהן.' : 'ינותחו ${p.todo} תמונות', style: tx(16, w: 600, h: 1.5)),
+      if (p.skipped > 0) Text('${p.skipped} תמונות כבר נותחו ולא ינותחו שוב', style: tx(14.5, h: 1.55)),
+      if (all) Text('סריקה של כל הגלריה יכולה לקחת זמן רב. אפשר להשהות ולהמשיך בכל רגע.', style: tx(14.5, h: 1.55)),
+      const SizedBox(height: 18),
+      BrandButton('התחילו', key: const ValueKey('scan-go'), icon: Icons.play_arrow_rounded, onTap: () { Navigator.pop(ctx); st.startScan(mode); }),
+      const SizedBox(height: 4),
+      TextButton(onPressed: () => Navigator.pop(ctx), child: Text('ביטול', style: dx(16))),
+    ]))))));
   }
 
   /// Escape hatch for a misleading cache: asks first, then deletes every saved scan result and returns to the years screen.
