@@ -15,7 +15,12 @@ List<String>? pickSample(List<({String id, DateTime date})> all, {int runs = 8, 
   final s = [...all]..sort((a, b) { final c = a.date.compareTo(b.date); return c != 0 ? c : a.id.compareTo(b.id); });
   final ys = <int, List<String>>{}; for (final p in s) { (ys[p.date.year] ??= []).add(p.id); }
   final ks = ys.keys.where((y) => ys[y]!.length >= len).toList()..sort(); final yc = ks.length; if (yc == 0) return null;
-  final cnt = List.filled(yc, 0); for (var k = 0; k < runs; k++) { cnt[yc >= runs ? k * yc ~/ runs : k % yc]++; }
+  final cnt = List.filled(yc, 0);
+  if (yc >= runs) { for (var k = 0; k < runs; k++) { cnt[k * yc ~/ runs]++; } }
+  else { // every usable year gets one run, the rest go one at a time to the year with the largest photos / (runs there + 1), ties to the earlier year
+    for (var i = 0; i < yc; i++) { cnt[i] = 1; }
+    for (var k = yc; k < runs; k++) { var best = 0; for (var i = 1; i < yc; i++) { if (ys[ks[i]]!.length * (cnt[best] + 1) > ys[ks[best]]!.length * (cnt[i] + 1)) best = i; } cnt[best]++; }
+  }
   final out = <String>[];
   for (var yi = 0; yi < yc; yi++) {
     final r = cnt[yi]; if (r == 0) continue; final ids = ys[ks[yi]]!, n = ids.length; var end = 0;
@@ -27,17 +32,19 @@ List<String>? pickSample(List<({String id, DateTime date})> all, {int runs = 8, 
   return out;
 }
 
-/// Union faces of one photo over the runs, in the given run order: a face joins the first union face whose first box has IoU >= 0.4 with it, else opens a new one.
+/// Union faces of one photo over the runs, in the given run order: a face joins the not-yet-taken (in this run) union face with the highest IoU >= 0.4 against that union face's first box (pairs are assigned best IoU first, so the listing order inside a run does not matter), else opens a new one.
 /// found[u][r] = index of union face u in run r's face list, or -1. A run whose photo has err != null gives null for that run (not -1).
 ({List<List<double>> boxes, List<List<int?>> found}) unionFaces(List<BPhoto> perRun) {
   final boxes = <List<double>>[], maps = <Map<int, int>>[]; // maps[r]: union index -> face index
   for (final ph in perRun) {
     final m = <int, int>{}; maps.add(m); if (ph.err != null) continue;
-    for (var i = 0; i < ph.faces.length; i++) {
-      final b = ph.faces[i].b; var u = -1;
-      for (var q = 0; q < boxes.length; q++) { if (!m.containsKey(q) && iou(boxes[q], b) >= 0.4) { u = q; break; } }
-      if (u < 0) { boxes.add(b); u = boxes.length - 1; } m[u] = i;
-    }
+    // best overlaps first, so listing order does not decide: pairs (face, earlier union face) with IoU >= 0.4, highest IoU assigned first
+    final nb = boxes.length, cand = <({int i, int q, double v})>[];
+    for (var i = 0; i < ph.faces.length; i++) { for (var q = 0; q < nb; q++) { final v = iou(boxes[q], ph.faces[i].b); if (v >= 0.4) cand.add((i: i, q: q, v: v)); } }
+    cand.sort((x, y) { final c = y.v.compareTo(x.v); return c != 0 ? c : (x.q != y.q ? x.q.compareTo(y.q) : x.i.compareTo(y.i)); });
+    final used = <int>{};
+    for (final c in cand) { if (used.contains(c.i) || m.containsKey(c.q)) continue; used.add(c.i); m[c.q] = c.i; }
+    for (var i = 0; i < ph.faces.length; i++) { if (!used.contains(i)) { boxes.add(ph.faces[i].b); m[boxes.length - 1] = i; } }
   }
   final found = [for (var u = 0; u < boxes.length; u++) [for (var r = 0; r < perRun.length; r++) perRun[r].err != null ? null : (maps[r][u] ?? -1)]];
   return (boxes: boxes, found: found);
@@ -48,7 +55,7 @@ bool disputed(List<int?> foundRow) => foundRow.any((v) => v != null && v >= 0) &
 
 int _pop(int x) { var n = 0; while (x != 0) { x &= x - 1; n++; } return n; }
 
-/// Product duplicate rule (hash distance <= 5, less than 3 hours apart, consecutive in capture order). Returns per photo the index of its group's keeper by (sharp, expo) alone; keeper[i] == i for a kept photo.
+/// Product duplicate rule (hash distance <= 5, less than 3 hours apart, consecutive in capture order). The chain rule (each photo against the previous one in capture order) is deliberately simpler than the product's `Analyzer.markDuplicates`, which compares against every kept photo. Returns per photo the index of its group's keeper by (sharp, expo) alone; keeper[i] == i for a kept photo.
 List<int> dupKeepers(List<BPhoto> ref) {
   final o = List.generate(ref.length, (i) => i)..sort((a, b) { final c = ref[a].tSec.compareTo(ref[b].tSec); return c != 0 ? c : a.compareTo(b); });
   final k = List.generate(ref.length, (i) => i); var gs = 0; // group start in o
@@ -62,7 +69,8 @@ List<int> dupKeepers(List<BPhoto> ref) {
 
 /// Share of pairs (i<j) whose same-person answer differs between a and b; ids are person ids per matched face, -1 = no person. 0 when fewer than 2 faces.
 double pairChange(List<int> a, List<int> b) {
-  final n = math.min(a.length, b.length); if (n < 2) return 0; var d = 0, t = 0;
+  if (a.length != b.length) throw ArgumentError('pairChange: lengths differ (${a.length} vs ${b.length})');
+  final n = a.length; if (n < 2) return 0; var d = 0, t = 0;
   for (var i = 0; i < n; i++) { for (var j = i + 1; j < n; j++) { t++; if ((a[i] >= 0 && a[i] == a[j]) != (b[i] >= 0 && b[i] == b[j])) d++; } }
   return d / t;
 }

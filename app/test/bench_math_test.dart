@@ -23,6 +23,30 @@ void main() {
     final a = pickSample(mk(1, 200), runs: 2, len: 100)!; expect(a.length, 200);
     expect(pickSample(mk(1, 199), runs: 2, len: 100), isNull);
   });
+  test('pickSample: 7 years, 8 runs: the extra run goes to the biggest year, small years keep one run', () {
+    final sizes = [30, 400, 60, 500, 45, 300, 200];
+    final all = [for (var y = 0; y < sizes.length; y++) for (var i = 0; i < sizes[y]; i++) (id: 'y$y-${i.toString().padLeft(4, '0')}', date: DateTime(2015 + y, 1, 1).add(Duration(hours: i)))];
+    final a = pickSample(all)!; expect(a.length, 200); expect(a.toSet().length, 200);
+    final per = <String, int>{}; for (final s in a) { per[s.split('-')[0]] = (per[s.split('-')[0]] ?? 0) + 1; }
+    expect(per['y3'], 50); expect(per['y0'], 25); expect(per['y4'], 25);
+  });
+  test('pickSample: years of 25 and 175 photos get 1 and 7 runs', () {
+    final all = [for (var i = 0; i < 25; i++) (id: 'y0-${i.toString().padLeft(4, '0')}', date: DateTime(2015, 1, 1).add(Duration(hours: i))), for (var i = 0; i < 175; i++) (id: 'y1-${i.toString().padLeft(4, '0')}', date: DateTime(2016, 1, 1).add(Duration(hours: i)))];
+    final a = pickSample(all)!; expect(a.length, 200); expect(a.toSet().length, 200); expect(a.where((s) => s.startsWith('y0-')).length, 25);
+  });
+  test('pickSample: with at least as many years as runs, run k goes to year k*Y~/runs', () {
+    final a = pickSample(mk(16, 100))!; expect(a.length, 200);
+    expect([for (var k = 0; k < 8; k++) a[k * 25].split('-')[0]], [for (var k = 0; k < 8; k++) 'y${k * 2}']);
+  });
+  test('pickSample: not enough capacity gives null', () {
+    final all = [for (var i = 0; i < 30; i++) (id: 'y0-${i.toString().padLeft(4, '0')}', date: DateTime(2015, 1, 1).add(Duration(hours: i))), for (var i = 0; i < 160; i++) (id: 'y1-${i.toString().padLeft(4, '0')}', date: DateTime(2016, 1, 1).add(Duration(hours: i))), for (var i = 0; i < 10; i++) (id: 'y2-$i', date: DateTime(2017, 1, 1).add(Duration(hours: i)))];
+    expect(pickSample(all), isNull);
+  });
+  test('unionFaces: the best overlap wins, and two faces of one run never share a union face', () {
+    final u = unionFaces([p(faces: [f([0,0,.4,.4])]), p(faces: [f([.1,0,.5,.4]), f([0,0,.4,.4])])]);
+    expect(u.boxes.length, 2); expect(u.found[0], [0, 1]); expect(u.found[1], [-1, 0]);
+    final v = unionFaces([p(faces: [f([0,0,.4,.4]), f([.01,0,.41,.4])])]); expect(v.boxes.length, 2);
+  });
   test('unionFaces: same face in two runs is one union face, a face only one run found is disputed', () {
     final u = unionFaces([p(faces: [f([.1,.1,.3,.3]), f([.6,.6,.8,.8])]), p(faces: [f([.11,.1,.31,.3])])]);
     expect(u.boxes.length, 2); expect(u.boxes[0], [.1,.1,.3,.3]); expect(u.found[0], [0, 0]); expect(u.found[1], [1, -1]);
@@ -38,8 +62,14 @@ void main() {
     expect(k, [1, 1, 1, 3]);
     expect(dupKeepers([p(hash: 0), p(hash: 0x3F, tSec: 60)]), [0, 1]); // distance 6
   });
+  test('dupKeepers: exactly 3 hours apart is not a duplicate; a chain is one group', () {
+    expect(dupKeepers([p(tSec: 0), p(tSec: 10800)]), [0, 1]);
+    final k = dupKeepers([p(sharp: 1, hash: 0, tSec: 0), p(sharp: 9, hash: 0x1F, tSec: 60), p(sharp: 2, hash: 0x3FF, tSec: 120)]); expect(k, [1, 1, 1]);
+  });
+  test('iou: inverted and zero-area boxes give 0', () { expect(iou([.5,.5,.1,.1],[.2,.2,.4,.4]), 0); expect(iou([.2,.2,.2,.2],[.2,.2,.2,.2]), 0); });
   test('pairChange: identical grouping 0; one face moved to another person changes exactly the pairs it is in', () {
     expect(pairChange([1,1,2],[1,1,2]), 0); expect(pairChange([1,1,2],[1,2,2]), closeTo(2/3, 1e-9));
+    expect(() => pairChange([1,1],[1]), throwsArgumentError);
     expect(pairChange([1],[2]), 0); expect(pairChange([-1,-1],[-1,-1]), 0); expect(pairChange([-1,-1],[3,3]), 1);
   });
 }
