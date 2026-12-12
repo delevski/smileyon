@@ -214,8 +214,8 @@ class AppState extends ChangeNotifier {
   /// Waits for the people load started by [prepare], at most 20 seconds (with a line in [msg] meanwhile); after that the session goes on without people.
   Future<void> _peopleUp() async {
     final f = _peopleLoad; if (f == null || _peopleDone || _peopleLate) return;
-    final m0 = msg; msg = 'מכין זיהוי אנשים...'; notifyListeners();
-    try { await f.timeout(const Duration(seconds: 20)); } catch (_) {}
+    final m0 = msg; msg = 'מכין זיהוי אנשים...'; prepPeople = true; notifyListeners();
+    try { await f.timeout(const Duration(seconds: 20)); } catch (_) {} finally { prepPeople = false; }
     if (!_peopleDone) _peopleLate = true;
     msg = m0; notifyListeners();
   }
@@ -459,6 +459,8 @@ class AppState extends ChangeNotifier {
 
   /// The customer paused the scan / the app is in the background ([onLifecycle]). Two flags: the loop waits while either is set; releasing one never clears the other.
   bool paused = false, held = false;
+  /// The scan waits for the people model ([_peopleUp]): the scan screen shows [msg] ("מכין זיהוי אנשים...") instead of the count.
+  bool prepPeople = false;
   /// [etaLine] of the running scan; '' when paused or held, and before 20 photos of this run.
   String eta = '';
   bool _loopOn = false, _cancel = false; // _loopOn: a scan is alive from its start to the end of its analysis loop (pause and cancel act only then); _cancel: the customer cancelled it
@@ -501,6 +503,8 @@ class AppState extends ChangeNotifier {
   @visibleForTesting void resetTimeouts() => Analyzer.resetTimeouts();
   /// The ranking step of a scan. A seam for tests.
   @visibleForTesting Future<void> rankStep() => _rank();
+  /// Stores one analysed photo ([_store]). A seam for tests.
+  @visibleForTesting void storeShot(Shot s) => _store(s);
   /// Photos whose analysis failed this session. For tests.
   @visibleForTesting Set<String> get failedIds => Set.unmodifiable(_failed);
 
@@ -542,7 +546,10 @@ class AppState extends ChangeNotifier {
               // the app went to the background meanwhile: the result is not trusted, the same photo again; a timeout it caused must not count towards the skip streak
               if (_holdN != h) { resetTimeouts(); continue; } // Analyzer.timing keeps the discarded photo's time (not subtracted)
               // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [isScanned])
-              if (ok) { final had = _done.contains(s.a.id); _store(s); if (s.detErr != null) detFailed++; if (!had) { analyzed.add(s); if (s.faces > 0) facesSeen++; } } else { _failed.add(s.a.id); failed.add(s); }
+              // a throw while storing (the record, the people) counts as a failed analysis of that photo, so a continued job does not start with it again
+              if (ok) { final had = _done.contains(s.a.id), hadT = _tried.contains(s.a.id); try { storeShot(s); } catch (_) { ok = false; if (!had) _done.remove(s.a.id); if (!hadT) _tried.remove(s.a.id); }
+                if (ok) { if (s.detErr != null) detFailed++; if (!had) { analyzed.add(s); if (s.faces > 0) facesSeen++; } } }
+              if (!ok) { _failed.add(s.a.id); failed.add(s); }
               i++; j.d++; times.add(nowMs() - t0); if (times.length > 30) times.removeAt(0);
               eta = paused || held ? '' : etaLine(times, todo.length - i, i); msg = countLine(j.d, j.n); prog = j.d / j.n;
               if (i == todo.length || nowMs() - lastNote >= 250) { lastNote = nowMs(); notifyListeners(); }
@@ -1099,7 +1106,7 @@ class _HomeState extends State<Home> {
               Text('סינון לפי אנשים', style: tx(15, w: 700)),
               if (line != null) ...[const SizedBox(height: 2), Text(line, style: tx(12.5, color: mut))],
             ])),
-            Switch(value: st.usePeople, onChanged: st.peopleReady && !st.busy ? st.setUsePeople : null),
+            Switch(value: st.usePeople, onChanged: st.peopleReady && !st.busy && st.job == null ? st.setUsePeople : null),
           ]),
           if (ch.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Row(children: [
             Expanded(child: Align(alignment: AlignmentDirectional.centerStart, child: _faceRow(ch, _countPeople(ch.length), key: const ValueKey('people-row')))),
@@ -1116,12 +1123,13 @@ class _HomeState extends State<Home> {
       const SizedBox(height: 6),
       Padding(padding: const EdgeInsets.only(bottom: 8), child: BrandButton('סריקת כל הגלריה', key: const ValueKey('scan-all'), icon: Icons.bolt_rounded, onTap: st.busy || st.all.isEmpty || st.job != null ? null : () => _askScan('all'))),
       BrandButton('סריקת השנים שנבחרו', key: const ValueKey('scan-years'), ghost: true, icon: Icons.tune_rounded, onTap: st.chosenYears.isEmpty || st.busy || st.all.isEmpty || st.job != null ? null : () => _askScan('years')),
-      if (st.jobLeftover) Padding(padding: const EdgeInsets.only(top: 8), child: Text('יש סריקה שלא הסתיימה. המשיכו או בטלו אותה כדי להתחיל סריקה אחרת.', key: const ValueKey('job-note'), style: tx(12.5, h: 1.4, color: mut))),
+      if (st.jobLeftover) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_jobNote, key: const ValueKey('job-note'), style: tx(12.5, h: 1.4, color: mut))),
       if (st.all.isEmpty && !st.busy) TextButton(onPressed: st.loadYears, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('טען שוב / בקשת הרשאה', style: tx(14, w: 600))),
     ]);
   }
 
-  /// The card at the top of the years screen for a scan that did not finish: what was done, "המשיכו" continues it, "בטלו" asks (same dialog as the scan screen) and then deletes the job. Reads the job and cached counters only.
+  static const _jobNote = 'יש סריקה שלא הסתיימה. המשיכו או בטלו אותה כדי להתחיל סריקה אחרת.';
+  /// The card at the top of the years screen (and on the picks) for a scan that did not finish: what was done, "המשיכו" continues it, "בטלו" asks (same dialog as the scan screen) and then deletes the job. Reads the job and cached counters only.
   Widget _jobCard() { final j = st.job; if (j == null) return const SizedBox.shrink();
     return Padding(padding: const EdgeInsets.only(bottom: 16), child: Panel(key: const ValueKey('job-card'), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Text('סריקה שלא הסתיימה', style: dx(22, w: 600, h: 1.2)),
@@ -1228,7 +1236,7 @@ class _HomeState extends State<Home> {
             Padding(padding: const EdgeInsets.only(top: 6, bottom: 10), child: ClipRRect(borderRadius: BorderRadius.circular(99), child: LinearProgressIndicator(key: const ValueKey('scan-bar'), value: pc / 100, minHeight: 6, color: kSun, backgroundColor: kPaper.withValues(alpha: 0.18)))),
             Rise(st.paused ? 'הסריקה מושהית' : st.scanLive ? 'סורקים את הגלריה' : 'מסיימים את הסריקה', i: 1, style: dx(sm ? 20 : 24, w: 600, color: kPaper, h: 1.2)),
             const SizedBox(height: 6),
-            if (tot > 0 && (st.scanLive || st.msg.isEmpty)) Text(countLine(st.scanDone, tot), style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))) else Text(st.msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))),
+            if (tot > 0 && !st.prepPeople && (st.scanLive || st.msg.isEmpty)) Text(countLine(st.scanDone, tot), style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))) else Text(st.msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))),
             if (st.eta.isNotEmpty && st.scanLive && !st.paused) Padding(padding: const EdgeInsets.only(top: 3), child: Text(st.eta, key: const ValueKey('scan-eta'), style: tx(13.5, w: 600, color: kSun))),
             if (st.scanLive) ...[
               SizedBox(height: sm ? 12 : 16),
@@ -1469,10 +1477,12 @@ class _HomeState extends State<Home> {
       final hs = [for (int i = 0; i < ys.length; i++) (i == 0 ? top : 0.0) + (st.results[ys[i]]!.isEmpty ? 190.0 : heroH - _kOver + _kRail + _kGap)];
       final head = Padding(padding: EdgeInsets.fromLTRB(16, top, 16, 0), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _personRow(),
-        if (st.usePeople && !st.busy && st.scannedCount < st.scanTotal) _scanMoreRow(),
-        if (st.newCount > 0 && !st.busy) Padding(padding: const EdgeInsets.only(top: 8), child: Container(key: const ValueKey('new-row'), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), constraints: const BoxConstraints(minHeight: 46), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
+        if (st.usePeople && !st.busy && st.job == null && st.scannedCount < st.scanTotal) _scanMoreRow(),
+        if (st.newCount > 0 && !st.busy && st.job == null) Padding(padding: const EdgeInsets.only(top: 8), child: Container(key: const ValueKey('new-row'), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), constraints: const BoxConstraints(minHeight: 46), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
             child: Row(children: [const Icon(Icons.add_photo_alternate_rounded, size: 18, color: kSun), const SizedBox(width: 8), Expanded(child: Text('נוספו ${st.newCount} תמונות חדשות', maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13.5, w: 600, color: kPaper))),
               TextButton(onPressed: st.scan, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('עדכנו', style: tx(13, w: 700)))]))),
+        // a scan that did not finish: "עדכנו" and "סרקו עוד" would be refused while it exists, so its card (continue or cancel) and the years screen's note stand in for them
+        if (st.jobLeftover) ...[const SizedBox(height: 8), _jobCard(), Padding(padding: const EdgeInsets.only(bottom: 8), child: Text(_jobNote, key: const ValueKey('job-note'), style: tx(12.5, h: 1.4, color: kPaper.withValues(alpha: 0.78))))],
         if (st.msg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Container(padding: const EdgeInsets.fromLTRB(14, 10, 14, 10), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
             child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [const Icon(Icons.error_outline_rounded, size: 18, color: kBad), const SizedBox(width: 8), Expanded(child: Text(st.msg, style: tx(13.5, w: 600, color: kPaper)))]))),
       ]));
@@ -1517,7 +1527,7 @@ class _HomeState extends State<Home> {
         if (st.peopleReady && (ch.isNotEmpty || st.people.shown().length >= 2)) TextButton(onPressed: st.busy ? null : st.openPeople, style: TextButton.styleFrom(foregroundColor: kSun), child: Text(ch.isNotEmpty ? 'החליפו' : 'בחרו אנשים', style: tx(13, w: 700))),
       ]); }))));
 
-  /// With the people filter on and photos of the chosen years not analysed yet: how many were, and "סרקו עוד". Hidden while busy.
+  /// With the people filter on and photos of the chosen years not analysed yet: how many were, and "סרקו עוד". Hidden while busy or while a job exists ([AppState.startScan] would refuse).
   Widget _scanMoreRow() => Padding(padding: const EdgeInsets.only(top: 8), child: Container(key: const ValueKey('more-row'), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), constraints: const BoxConstraints(minHeight: 46), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
       child: Row(children: [const Icon(Icons.image_search_rounded, size: 18, color: kSun), const SizedBox(width: 8), Expanded(child: Text('נסרקו ${st.scannedCount} מתוך ${st.scanTotal} תמונות', maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13.5, w: 600, color: kPaper))),
         TextButton(onPressed: st.scanMore, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('סרקו עוד', style: tx(13, w: 700)))])));

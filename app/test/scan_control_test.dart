@@ -21,7 +21,9 @@ class ScanState extends AppState {
   @override Future<({bool access, bool full})> askGallery() async => (access: access, full: access);
   @override Future<List<Shot>> listGallery() async { final g = listGate; if (g != null) await g.future; return access ? gallery : <Shot>[]; }
   @override Future<String> docsDir() async => dir;
-  @override Future<void> loadPeople() async {}
+  Completer<void>? peopleGate; String? storeBoom; // peopleGate: the people load waits on it; storeBoom: storing this photo id throws once
+  @override Future<void> loadPeople() async { final g = peopleGate; if (g != null) await g.future; }
+  @override void storeShot(Shot s) { if (s.a.id == storeBoom) { storeBoom = null; throw StateError('demo store'); } super.storeShot(s); }
   @override Future<void> keepAwake(bool on) async => awake.add(on);
   @override int nowMs() => clock;
   @override void newScan() { newScanCalls++; super.newScan(); }
@@ -389,5 +391,51 @@ void main() {
       await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
       for (final w in t.widgetList<Text>(find.byType(Text))) { var x = w.data ?? w.textSpan?.toPlainText() ?? ''; x = x.replaceAll(ver, ''); for (final b in brands) { x = x.replaceAll(b, ''); } expect(latin.hasMatch(x), isFalse, reason: x); }
     }
+  });
+
+  test('a photo whose storing throws counts as failed: the scan goes on, and a continued job does not start with it again', () async {
+    final st = await _st(); st.storeBoom = 'demo-0';
+    await drain(st, st.startScan('all'));
+    expect(st.msg, isNot('הסריקה נכשלה, נסו שוב')); expect(st.rankCalls, 1); expect(st.job, isNull); expect(st.failedNow, {'demo-0'}); expect(st.cache!.shotIds, isNot(contains('demo-0'))); expect(st.calls.where((c) => c == 'analyze:0').length, 1);
+    // the same failure, then a checkpoint save throws: the job is kept, and continuing it does not ask for photo 0 first
+    final b = ScanState(); final bc = _Boom('${b.dir}/scan_cache.json'); b..cache = bc..stage = Stage.years..storeBoom = 'demo-0'; await b.loadYearsFrom(_six());
+    final rb = b.startScan('all'); await flying(b, 0); b.finish(0); await flying(b, 1); bc.boom = true; b.clock += 20000; b.finish(1); await rb;
+    expect(b.msg, 'הסריקה נכשלה, נסו שוב'); expect(b.jobLeftover, isTrue); expect(b.failedNow, contains('demo-0'));
+    bc.boom = false; final n = b.calls.length; await drain(b, b.continueJob());
+    expect(b.calls.skip(n).first, isNot('analyze:0')); expect(b.calls.skip(n), isNot(contains('analyze:0')), reason: 'failed this session: not planned again'); expect(b.job, isNull);
+  });
+
+  test('while the people model is prepared at the start of a scan, the state says so', () async {
+    final st = ScanState()..peopleGate = Completer<void>(); await st.prepare(); st.stage = Stage.years; await st.loadYearsFrom(_six());
+    final run = st.startScan('all'); await tick();
+    expect(st.stage, Stage.scanning); expect(st.prepPeople, isTrue); expect(st.msg, 'מכין זיהוי אנשים...'); expect(st.inFlight, isNull);
+    st.peopleGate!.complete(); await flying(st, 0); expect(st.prepPeople, isFalse);
+    await drain(st, run);
+  });
+
+  testWidgets('scan screen: while people recognition is prepared, its line shows instead of the count', (t) async {
+    phoneView(t); final st = scanning()..job = ScanJob(m: 'all', y: [2024], f: false, n: 904, d: 0, t: 1)..eta = ''..prepPeople = true..msg = 'מכין זיהוי אנשים...';
+    await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('מכין זיהוי אנשים...'), findsOneWidget); expect(find.text('נותחו 0 מתוך 904 תמונות'), findsNothing);
+    st..prepPeople = false..msg = ''..notifyListeners(); await t.pumpAndSettle(); expect(find.text('נותחו 0 מתוך 904 תמונות'), findsOneWidget);
+  });
+
+  testWidgets('picks with a leftover job: no update or scan-more buttons, the note and the card, continue works', (t) async {
+    phoneView(t); final st = demo(Stage.results)..newCount = 7..demoScanned = 240..demoTotal = 1459; st.people.on = true;
+    await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('עדכנו'), findsOneWidget); expect(find.text('סרקו עוד'), findsOneWidget); expect(find.byKey(const ValueKey('job-card')), findsNothing); // without a job, as before
+    st..job = ScanJob(m: 'years', y: [2024], f: false, n: 120, d: 52, st: 'pause', t: 1)..notifyListeners(); await t.pumpAndSettle();
+    expect(find.text('עדכנו'), findsNothing); expect(find.text('סרקו עוד'), findsNothing);
+    expect(find.byKey(const ValueKey('job-note')), findsOneWidget); expect(find.byKey(const ValueKey('job-card')), findsOneWidget); expect(find.text('נותחו 52 מתוך 120 תמונות'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('job-resume'))); expect(st.calls, contains('continueJob'));
+    await t.tap(find.byKey(const ValueKey('job-drop'))); await t.pumpAndSettle(); await t.tap(find.text('ביטול הסריקה')); await t.pumpAndSettle(); expect(st.calls, contains('cancelScan'));
+  });
+
+  testWidgets('the people toggle is disabled while a job exists', (t) async {
+    phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(t.widget<Switch>(find.byType(Switch)).onChanged, isNotNull);
+    st..job = ScanJob(m: 'all', y: [2024], f: true, n: 6, d: 2, st: 'pause', t: 1)..notifyListeners(); await t.pumpAndSettle();
+    await t.scrollUntilVisible(find.byType(Switch), 200, scrollable: find.descendant(of: find.byType(ListView).first, matching: find.byType(Scrollable)).first); await t.pumpAndSettle(); // the card above makes the list longer
+    expect(t.widget<Switch>(find.byType(Switch)).onChanged, isNull);
   });
 }
