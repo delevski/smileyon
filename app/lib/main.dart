@@ -503,8 +503,9 @@ class AppState extends ChangeNotifier {
   /// The app's lifecycle: paused, hidden or detached hold the scan (the system may stop the process at any moment); resumed releases the hold.
   /// inactive changes nothing (a permission dialog or the notification shade must not hold the scan).
   void onLifecycle(AppLifecycleState s) {
-    // dev builds: a benchmark run measured partly in the background would be wrong, so it is stopped and discarded (it starts again from its first photo)
-    if (Bench.enabled && (s == AppLifecycleState.paused || s == AppLifecycleState.hidden || s == AppLifecycleState.detached) && bench?.running == true) bench!.stop(kBenchLeft);
+    // dev builds: the benchmark is told whether the app is in front; a run measured partly in the background would be wrong, so it is discarded and the
+    // queue runs it again from its first photo once the app is back (after a full cool-down)
+    if (Bench.enabled) bench?.setForeground(s == AppLifecycleState.resumed || s == AppLifecycleState.inactive);
     if (s == AppLifecycleState.paused || s == AppLifecycleState.hidden || s == AppLifecycleState.detached) { if (!held) { held = true; _holdN++; eta = ''; notifyListeners(); } }
     else if (s == AppLifecycleState.resumed && held) { held = false; _open(); notifyListeners(); }
   }

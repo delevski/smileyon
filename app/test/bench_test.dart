@@ -79,7 +79,7 @@ Int8List pvec(int p) => Int8List.fromList([for (var k = 0; k < 128; k++) k ~/ 32
 const kAllowed = {
   'v', 'photos', 'runs', 'name', 'phase', 'cfg', 'px', 'accurate', 'minFace', 'quickPass', 'par', 'start', 'end', 'wallMs', 'timing', 'n', 'quickN', 'base', 'quick', 'bigImg', 'bigDet', 'people',
   'rssMax', 'frames', 'worstMs', 'over32', 'errors', 'faces', 'eligible', 'ms', 'qk', 'fc', 'ec', 'err',
-  'noVec', 'cmp', 'found', 'foundEl', 'lost', 'lostEl', 'added', 'addedEl', 'missed', 'missedEl', 'falseN', 'falseEl', 'markedF', 'markedFEl', 'markedN', 'unmarked', 'pairN', 'pairChange', 'simN', 'simMean', 'simP10',
+  'noVec', 'cmp', 'refEl', 'elLost', 'unkLost', 'unkElLost', 'unkFound', 'unkFoundEl', 'found', 'foundEl', 'lost', 'lostEl', 'added', 'addedEl', 'missed', 'missedEl', 'falseN', 'falseEl', 'markedF', 'markedFEl', 'markedN', 'unmarked', 'pairN', 'pairChange', 'simN', 'simMean', 'simP10',
   'marks', 'disputed', 'asked', 'marked', 'orphanMarks', 'real', 'realEl', 'mf', 'mn', 'mu', 'dup', 'all', 'g3', 'groups', 'skipped', 'savedMs', 'savedBigMs', 'differ', 'worse', 'peopleLose', 'peopleUnder3',
 };
 
@@ -137,21 +137,98 @@ void main() {
     expect(e.run('s1536').existsSync(), false);
   });
 
-  test('the app leaving the foreground stops and discards the run in progress; inactive alone does not; finished runs stay and the queue restarts that run from photo 0', () async {
-    e = Env(); await e.b.prepare(); final st = AppState()..useBench(e.b);
-    e.hook = (run, i) { if (run == 's1536' && i == 40) st.onLifecycle(AppLifecycleState.inactive); if (run == 's1536' && i == 50) st.onLifecycle(AppLifecycleState.paused); return null; };
+  test('leaving the app during a run discards that run; the queue waits, then after a full cool-down runs it again from photo 0 and ends the phase', () async {
+    e = Env(coolMs: 2000); await e.b.prepare(); final st = AppState()..useBench(e.b);
+    var away = false, waitsAtBack = -1, waitsAtRedo = -1; final msgAway = <String>{}; var startedAway = 0;
+    e.hook = (run, i) {
+      if (away) startedAway++;
+      if (run == 's1536' && i == 40) st.onLifecycle(AppLifecycleState.inactive); // inactive is not leaving
+      if (run == 's1536' && i == 50 && waitsAtBack < 0) { st.onLifecycle(AppLifecycleState.hidden); st.onLifecycle(AppLifecycleState.paused); away = true; }
+      if (run == 's1536' && i == 0 && waitsAtBack >= 0 && waitsAtRedo < 0) waitsAtRedo = e.waits.length;
+      return null;
+    };
+    var awayWaits = 0;
+    e.onWait = (d) async { if (!away) return; msgAway.add(e.b.msg); if (++awayWaits == 3) { st.onLifecycle(AppLifecycleState.inactive); st.onLifecycle(AppLifecycleState.resumed); away = false; waitsAtBack = e.waits.length; } };
     await e.b.runQueue(1);
-    expect(e.b.finished, ['ref-a']); expect(e.run('s1536').existsSync(), false); expect(e.run('ref-a').existsSync(), true); expect(e.b.msg, kBenchLeft);
-    expect(e.calls.where((c) => c.run == 's1536').length, 51, reason: 'inactive at photo 40 did not stop it; paused at 50 did, after the photo in flight');
-    e.hook = null; st.onLifecycle(AppLifecycleState.resumed); final before = e.calls.length;
+    expect(e.b.finished, phase1, reason: 'the phase completed without another tap'); expect(e.b.running, false); expect(e.b.msg, 'השלב הסתיים');
+    final s15 = [for (final c in e.calls.where((c) => c.run == 's1536')) c.i];
+    expect(s15.length, 51 + 200, reason: 'inactive at photo 40 did not stop it; leaving at 50 did, after the photo in flight'); expect(s15.sublist(51), List.generate(200, (i) => i));
+    expect(startedAway, 0, reason: 'nothing started while away (the photo in flight had started before)'); expect(msgAway, {kBenchLeft});
+    expect(waitsAtRedo - waitsAtBack, 2, reason: 'a full cool-down (2 x 1 s) after the app came back');
+    expect((e.runJson('s1536')['photos'] as List).length, 200);
+  });
+
+  test('leaving the app during a cool-down discards nothing; the next run starts only once the app is back and the cool-down has elapsed', () async {
+    e = Env(coolMs: 3000); await e.b.prepare(); final st = AppState()..useBench(e.b);
+    var away = false, n = 0, startedAway = 0, awayWaits = 0;
+    e.hook = (run, i) { if (away) startedAway++; return null; };
+    e.onWait = (d) async {
+      if (e.b.runName == 's1536' && e.b.cooling && !away && n == 0) { n++; st.onLifecycle(AppLifecycleState.paused); away = true; return; } // second cool-down, first second
+      if (away && ++awayWaits == 6) { st.onLifecycle(AppLifecycleState.resumed); away = false; }
+    };
     await e.b.runQueue(1);
-    final again = e.calls.sublist(before); expect(again.first.run, 's1536'); expect(again.first.i, 0); expect(e.b.finished, phase1);
-    // hidden and detached stop it too
+    expect(e.b.finished, phase1); expect(startedAway, 0); expect(e.calls.length, 8 * 200, reason: 'nothing discarded, nothing run twice'); expect(e.b.msg, 'השלב הסתיים');
+    expect(awayWaits, 6);
+  });
+
+  test('stop while the queue waits for the app to come back ends the queue; hidden and detached count as leaving', () async {
+    e = Env(); await e.b.prepare(); final st = AppState()..useBench(e.b); var away = false;
+    e.hook = (run, i) { if (run == 's1536' && i == 50) { st.onLifecycle(AppLifecycleState.paused); away = true; } return null; };
+    e.onWait = (d) async { if (away) e.b.stop(); };
+    await e.b.runQueue(1);
+    expect(e.b.running, false); expect(e.b.finished, ['ref-a']); expect(e.run('s1536').existsSync(), false); expect(e.b.msg, 'המדידה נעצרה');
+    expect(e.calls.where((c) => c.run == 's1536').length, 51);
     for (final s in [AppLifecycleState.hidden, AppLifecycleState.detached]) {
-      e.drop('ref-b'); st.onLifecycle(AppLifecycleState.resumed);
-      e.hook = (run, i) { if (run == 'ref-b' && i == 5) st.onLifecycle(s); return null; };
-      await e.b.runQueue(1); expect(e.run('ref-b').existsSync(), false, reason: '$s'); expect(e.b.msg, kBenchLeft);
+      st.onLifecycle(AppLifecycleState.resumed); e.drop('ref-b'); var gone = false, once = false; e.calls.clear();
+      e.hook = (run, i) { if (run == 'ref-b' && i == 5 && !once) { st.onLifecycle(s); gone = true; once = true; } return null; };
+      e.onWait = (d) async { if (gone) { st.onLifecycle(AppLifecycleState.resumed); gone = false; } };
+      await e.b.runQueue(1); expect(e.calls.where((c) => c.run == 'ref-b').length, 6 + 200, reason: '$s'); expect(e.b.finished, phase1);
     }
+  });
+
+  test('the cool-down shows how long it has waited', () async {
+    e = Env(coolMs: 5000); await e.b.prepare(); final seen = <int>[];
+    e.onWait = (d) async { e.clk += d.inMilliseconds; if (e.b.cooling) seen.add(e.b.coolSec); };
+    e.hook = (run, i) { if (run == 'ref-a' && i == 0) e.b.stop(); return null; };
+    await e.b.runQueue(1);
+    expect(seen.first, 0); expect(seen.last, 4); expect(e.b.coolSec, 0);
+  });
+
+  test('run files carry the sample hash; runs of another sample (or without a hash) are left out and run again', () async {
+    e = Env(); await e.b.prepare(); await e.b.runQueue(1);
+    final h = e.runJson('ref-a')['sh']; expect(h, isA<String>()); expect((h as String).isNotEmpty, true);
+    for (final id in e.b.sample!) { expect(h.contains(id), false); }
+    expect(e.runJson('ref-b')['sh'], h);
+    final j1 = e.runJson('s1536')..['sh'] = 'ffff'; e.run('s1536').writeAsStringSync(jsonEncode(j1));
+    final j2 = e.runJson('s1280')..remove('sh'); e.run('s1280').writeAsStringSync(jsonEncode(j2));
+    final b2 = e.fresh(); expect(await b2.prepare(), true);
+    expect(b2.finished, [for (final n in phase1) if (n != 's1536' && n != 's1280') n]); expect(b2.foreign, ['s1536', 's1280']); expect(b2.msg, kBenchForeign); expect(b2.phase1Done, false);
+    await b2.writeExport(); expect([for (final r in e.export()['runs'] as List) r['name']], b2.finished);
+    e.calls.clear(); await b2.runQueue(1);
+    expect({for (final c in e.calls) c.run}.toList(), ['s1536', 's1280']); expect(b2.finished, phase1); expect(b2.foreign, isEmpty); expect(e.runJson('s1536')['sh'], h);
+  });
+
+  test('refEl and elLost: a face found but no longer eligible is lost for recognition; a photo with an error is left out for that run', () async {
+    e = Env(); await e.b.prepare();
+    // photo 3: s1024 finds the face without eyes (not eligible); 4: s1024 misses it (marked f); 5: s1024 detection error; 6: never eligible in any run
+    e.faces = (run, i) => [if (!(run == 's1024' && i == 4)) rf(100, 100, 200, eyes: !(i == 6 || (run == 's1024' && i == 3)))];
+    e.detErrOf = (run, i) => run == 's1024' && i == 5 ? 'FaceDetectorError: fictional' : null;
+    await e.b.runQueue(1); final d = e.b.disputes(); expect(d.single.photo, 4); await e.b.mark(4, d.single.box, 'f');
+    await e.b.writeExport(); final ex = e.export(), c = e.cmp(ex, 's1024'), r = e.cmp(ex, 'ref-a');
+    expect([c['refEl'], c['elLost'], c['missed'], c['missedEl']], [198, 2, 1, 1]);
+    expect([r['refEl'], r['elLost']], [199, 0]); expect(e.cmp(ex, 's1536')['elLost'], 0);
+  });
+
+  test('unanswered disputed faces: lost and found against the reference, for best and worst case', () async {
+    e = Env(); await e.b.prepare();
+    // s1280 misses the eligible face of 7 (no answer), 8 (u), 9 (f), 10 (n); adds an eligible face in 11 (no answer) and a non-eligible one in 12 (u)
+    e.faces = (run, i) => [if (!(run == 's1280' && i >= 7 && i <= 10)) rf(100, 100, 200), if (run == 's1280' && i == 11) rf(1200, 600, 200), if (run == 's1280' && i == 12) rf(1200, 600, 60, eyes: false)];
+    await e.b.runQueue(1);
+    final d = e.b.disputes(); expect(d.map((x) => x.photo).toSet(), {7, 8, 9, 10, 11, 12});
+    for (final x in d) { final v = const {8: 'u', 9: 'f', 10: 'n', 12: 'u'}[x.photo]; if (v != null) await e.b.mark(x.photo, x.box, v); }
+    await e.b.writeExport(); final ex = e.export(), c = e.cmp(ex, 's1280');
+    expect([c['unkLost'], c['unkElLost'], c['unkFound'], c['unkFoundEl'], c['elLost'], c['refEl']], [2, 2, 2, 1, 1, 197]);
+    for (final n in ['ref-a', 's1536']) { final o = e.cmp(ex, n); expect([o['unkLost'], o['unkElLost'], o['unkFound'], o['unkFoundEl'], o['elLost'], o['refEl']], [0, 0, 0, 0, 0, 197], reason: n); }
   });
 
   test('answered counts the stored marks', () async {
@@ -210,7 +287,7 @@ void main() {
     expect(text.contains('gal-'), false);
     final keys = <String>{}; final ex = jsonDecode(text); collectKeys(ex, keys);
     expect(keys.difference(kAllowed), isEmpty, reason: 'keys outside the allow-list: ${keys.difference(kAllowed)}');
-    for (final k in ['b', 'box', 'e', 'vec', 'id', 'ids', 'sample']) { expect(keys.contains(k), false); }
+    for (final k in ['b', 'box', 'e', 'vec', 'id', 'ids', 'sample', 'sh']) { expect(keys.contains(k), false); }
     // per photo, indexed by position: 200 entries per array
     final r0 = (ex['runs'] as List).first as Map; for (final k in ['ms', 'qk', 'fc', 'ec', 'err']) { expect((r0[k] as List).length, 200); }
     expect((r0['fc'] as List)[0], 2); expect((r0['ec'] as List)[0], 1); expect((r0['fc'] as List)[1], 1);

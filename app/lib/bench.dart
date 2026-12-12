@@ -47,7 +47,14 @@ const String kBenchTooFew = 'במדגם צריכות להיות 200 תמונות
 const String kBenchNoBest = 'קודם סמנו פנים ובחרו גודל';
 const String kBenchNeedP1 = 'קודם השלימו את כל הרצות שלב 1';
 const String kBenchLocked = 'אי אפשר לשנות את הגודל אחרי שהרצות שלב 2 התחילו';
-const String kBenchLeft = 'המדידה נעצרה כי האפליקציה יצאה מהמסך. ההרצה שנקטעה תתחיל מחדש';
+const String kBenchLeft = 'המדידה הושהתה כי האפליקציה יצאה מהמסך. ההרצה שנקטעה תתחיל מחדש';
+const String kBenchForeign = 'נמצאו הרצות ממדגם אחר, הן לא ייכללו';
+
+/// The sample's identity in the run files: 64-bit FNV-1a over the ids (UTF-8, one per line), as 16 hex digits. The hash only, never an id.
+String sampleHash(List<String> ids) {
+  var h = 0xcbf29ce484222325; for (final c in utf8.encode(ids.join('\n'))) { h ^= c; h *= 0x100000001b3; }
+  return h.toUnsigned(64).toRadixString(16).padLeft(16, '0');
+}
 
 /// One finished run as read from its file: the photos (by sample position) and the figures the comparison needs beside them.
 class _Run {
@@ -87,16 +94,25 @@ class Bench extends ChangeNotifier {
   final BenchAnalyze _analyze; final Future<List<Shot>> Function() _list; final int Function() _now, _rss; final Future<bool> Function() _full;
   final VoidCallback Function(TimingsCallback cb) _frames; final Future<void> Function(Duration d) _wait; final void Function(String line) _log; final ScanTiming Function() _timing;
 
-  /// [cooling]: in the cool-down or waiting for the hold file before a run. [runPos] of [runCnt]: the run in progress among those this [runQueue] call runs.
-  bool running = false, cooling = false; String? runName; int done = 0, total = 0, runPos = 0, runCnt = 0; String msg = '';
+  /// [cooling]: in the cool-down or waiting (for the hold file or for the app to be in front) before a run; [coolSec]: seconds waited so far in it.
+  /// [runPos] of [runCnt]: the run in progress among those this [runQueue] call runs.
+  bool running = false, cooling = false; String? runName; int done = 0, total = 0, runPos = 0, runCnt = 0, coolSec = 0; String msg = '';
   int? bestPx;
-  List<String>? _sample; final Map<String, _Run> _runs = {}; List<_Mark> _marks = []; bool _stop = false; String _why = '';
+  List<String>? _sample; String? _hash; final Map<String, _Run> _runs = {}; final Set<String> _other = {}; List<_Mark> _marks = []; bool _stop = false; String _why = '';
+  /// The app is in front ([setForeground]); a run in progress was cut by the app leaving ([_cut]); [_measuring]: inside [_runOne].
+  bool _front = true, _cut = false, _measuring = false;
   /// The sample's asset ids in order (null before [prepare]); position i is "photo i" everywhere else.
   List<String>? get sample => _sample;
   /// [stop] was asked and the run has not ended yet (the photo(s) in flight finish first).
   bool get stopping => running && _stop;
   /// Marks stored (answers given so far, also those that no longer attach to a face).
   int get answered => _marks.length;
+  /// Run files of another sample (their hash differs from the sample's, or they have none), in queue order: not finished, left out of every comparison.
+  List<String> get foreign => [for (final r in kBenchRuns) if (_other.contains(r.name)) r.name];
+
+  /// Whether the app is in front (resumed or inactive), told by the app's lifecycle. Leaving during a run discards that run; the queue then waits for the
+  /// app to be in front again and runs it again after a full cool-down. Leaving during a cool-down discards nothing: the next run waits for the app.
+  void setForeground(bool front) { _front = front; if (!front && running && _measuring && !_stop) _cut = true; }
 
   static int _wallNow() => DateTime.now().millisecondsSinceEpoch;
   static int _procRss() => ProcessInfo.currentRss;
@@ -108,7 +124,7 @@ class Bench extends ChangeNotifier {
 
   Directory get _dir => Directory('${priv.path}/bench');
   File _f(String n) => File('${_dir.path}/$n');
-  bool _has(String name) { try { return _f('$name.json').existsSync(); } catch (_) { return false; } }
+  bool _has(String name) { if (_other.contains(name)) return false; try { return _f('$name.json').existsSync(); } catch (_) { return false; } }
   /// Names of runs with a complete result file, in queue order.
   List<String> get finished => [for (final r in kBenchRuns) if (_has(r.name)) r.name];
   /// Every phase-1 run has a complete result file.
@@ -138,10 +154,15 @@ class Bench extends ChangeNotifier {
         if (ids == null) { msg = all.length < 200 ? kBenchTooFew : 'אין בגלריה מספיק תמונות רצופות לבניית המדגם'; return false; }
         await _put('sample.json', {'v': 1, 'ids': ids}); _sample = ids;
       }
+      _hash = sampleHash(_sample!);
       final bj = await _get('best.json'); bestPx = bj is Map ? (bj['px'] as num?)?.toInt() : null;
       final mj = await _get('marks.json');
       _marks = mj is Map ? [for (final m in mj['m'] as List) (i: (m['i'] as num).toInt(), b: [for (final x in m['b'] as List) (x as num).toDouble()], v: m['v'] as String)] : [];
-      for (final n in finished) { if (_runs.containsKey(n)) continue; try { _runs[n] = _Run.parse((await _get('$n.json')) as Map<String, dynamic>); } catch (_) {} }
+      for (final n in finished) {
+        if (_runs.containsKey(n)) continue;
+        try { final j = (await _get('$n.json')) as Map<String, dynamic>; if (j['sh'] != _hash) { _other.add(n); continue; } _runs[n] = _Run.parse(j); } catch (_) {}
+      }
+      if (_other.isNotEmpty) msg = kBenchForeign;
       return true;
     } catch (_) { msg = 'הכנת המדגם נכשלה'; return false; }
     finally { notifyListeners(); }
@@ -154,35 +175,46 @@ class Bench extends ChangeNotifier {
     if (phase == 2 && !phase1Done) { msg = kBenchNeedP1; notifyListeners(); return; }
     if (phase == 2 && bestPx == null) { msg = kBenchNoBest; notifyListeners(); return; }
     final todo = [for (final r in planned(phase)) if (!_has(r.name)) r];
-    running = true; _stop = false; _why = ''; msg = ''; runCnt = todo.length; runPos = 0; notifyListeners();
+    running = true; _stop = false; _why = ''; _cut = false; msg = ''; runCnt = todo.length; runPos = 0; notifyListeners();
+    var k = 0;
     try {
-      for (final r in todo) {
-        runPos++; runName = r.name; done = 0; total = _sample!.length; notifyListeners();
-        if (!await _coolDown() || !await _runOne(r)) break;
+      while (k < todo.length) {
+        final r = todo[k]; runPos = k + 1; runName = r.name; done = 0; total = _sample!.length; notifyListeners();
+        if (!await _coolDown()) break;
+        if (await _runOne(r)) { k++; if (msg == kBenchLeft) msg = ''; continue; }
+        if (!_cut || _stop) break;
+        // the app left during the run: it was discarded; wait for the app, then the same run again after a full cool-down
+        _cut = false; done = 0; msg = kBenchLeft; notifyListeners();
+        while (!_stop && !_front) { await _wait(const Duration(seconds: 1)); }
+        if (_stop) break;
       }
-      if (!_stop && msg.isEmpty) msg = 'השלב הסתיים';
-    } catch (_) { if (msg.isEmpty) msg = 'המדידה נכשלה'; }
-    finally { if (_stop) msg = _why.isNotEmpty ? _why : 'המדידה נעצרה'; running = false; cooling = false; runName = null; _stop = false; _why = ''; notifyListeners(); }
+      if (!_stop && k == todo.length) msg = 'השלב הסתיים';
+    } catch (_) { if (msg.isEmpty || msg == kBenchLeft) msg = 'המדידה נכשלה'; }
+    finally { if (_stop) msg = _why.isNotEmpty ? _why : 'המדידה נעצרה'; running = false; cooling = false; coolSec = 0; runName = null; _stop = false; _why = ''; _cut = false; notifyListeners(); }
   }
 
   /// Ends after the photo(s) in flight; the partial run is discarded. [why], when given, is the [msg] once the run has ended (otherwise 'המדידה נעצרה').
   void stop([String why = '']) { if (!running) return; _stop = true; if (why.isNotEmpty) _why = why; notifyListeners(); }
 
-  /// The cool-down ([coolMs], in steps of a second), then every 5 s while pub/bench/hold exists. False when stopped meanwhile.
+  /// The cool-down ([coolMs], in steps of a second), then every second while the app is not in front and every 5 s while pub/bench/hold exists.
+  /// [coolSec] counts the seconds waited (wall clock). False when stopped meanwhile.
   Future<bool> _coolDown() async {
-    cooling = true; notifyListeners();
-    var left = coolMs; while (left > 0 && !_stop) { final d = math.min(left, 1000); await _wait(Duration(milliseconds: d)); left -= d; }
+    final t0 = _now(); cooling = true; coolSec = 0; notifyListeners();
+    Future<void> step(Duration d) async { await _wait(d); coolSec = math.max(0, (_now() - t0) ~/ 1000); notifyListeners(); }
+    var left = coolMs; while (left > 0 && !_stop) { final d = math.min(left, 1000); await step(Duration(milliseconds: d)); left -= d; }
     final p = pub, hold = p == null ? null : File('${p.path}/bench/hold');
     bool held() { try { return hold != null && hold.existsSync(); } catch (_) { return false; } }
-    while (!_stop && held()) { await _wait(const Duration(seconds: 5)); }
-    cooling = false; notifyListeners(); return !_stop;
+    while (!_stop) { if (!_front) { await step(const Duration(seconds: 1)); } else if (held()) { await step(const Duration(seconds: 5)); } else { break; } }
+    cooling = false; coolSec = 0; notifyListeners(); return !_stop;
   }
 
   int? _rssNow() { try { return _rss(); } catch (_) { return null; } }
   static double? _fin(double? x) => x == null || x.isFinite ? x : null;
 
   /// One run over the sample: fresh Shots from the current listing, [DetCfg.par] analyses in flight with their own slots. Its files are written at the end only.
-  Future<bool> _runOne(BenchRun r) async {
+  Future<bool> _runOne(BenchRun r) async { _measuring = true; try { return await _measure(r); } finally { _measuring = false; } }
+  Future<bool> _measure(BenchRun r) async {
+    if (_cut || !_front) { _cut = true; return false; } // the app left after the cool-down, before the run began
     List<Shot> shots; try { shots = await _list(); } catch (_) { msg = 'קריאת הגלריה נכשלה'; return false; }
     final byId = {for (final s in shots) s.a.id: s}, ss = <Shot>[];
     for (final id in _sample!) { final s = byId[id]; if (s == null) { msg = kBenchMissing; notifyListeners(); return false; } ss.add(s); }
@@ -192,12 +224,12 @@ class Bench extends ChangeNotifier {
     final unreg = _frames((ts) { for (final t in ts) { fN++; final us = t.totalSpan.inMicroseconds; if (us > fWorst) fWorst = us; if (us > 32000) fSlow++; } });
     int? rssMax = _rssNow(); var next = 0; final start = _now();
     Future<void> worker(int slot) async {
-      while (!_stop) { final i = next++; if (i >= n) return; res[i] = await _one(ss[i], r.cfg, slot); final m = _rssNow(); if (m != null && (rssMax == null || m > rssMax!)) rssMax = m; done++; notifyListeners(); }
+      while (!_stop && !_cut) { final i = next++; if (i >= n) return; res[i] = await _one(ss[i], r.cfg, slot); final m = _rssNow(); if (m != null && (rssMax == null || m > rssMax!)) rssMax = m; done++; notifyListeners(); }
     }
     try { await Future.wait([for (var w = 0; w < math.max(1, r.cfg.par); w++) worker(w)]); }
     finally { try { unreg(); } catch (_) {} await Analyzer.closeExtra(); }
     final end = _now();
-    if (_stop || res.any((x) => x == null)) return false;
+    if (_stop || _cut || res.any((x) => x == null)) return false;
     // people: the run's embedded faces clustered at normal sensitivity; person id per face into the private file
     final pe = People()..sens = 1; final keep = <List<int>>[]; // per photo: face indexes given to People, in order
     for (var i = 0; i < n; i++) {
@@ -209,12 +241,12 @@ class Bench extends ChangeNotifier {
     final pv = [for (var i = 0; i < n; i++) [
       for (var k = 0; k < res[i]!.vs.length; k++) if (res[i]!.vs[k] != null) {'f': k, 'e': base64Encode(res[i]!.vs[k]!.buffer.asUint8List(res[i]!.vs[k]!.offsetInBytes, res[i]!.vs[k]!.length)), 'p': keep[i].contains(k) ? (pe.face(faceKey('$i', keep[i].indexOf(k)))?.p ?? -1) : -1}]];
     final t = _timing();
-    final j = <String, dynamic>{'v': 1, 'name': r.name, 'phase': r.phase, 'cfg': r.cfg.toJson(), 'start': start, 'end': end, 'wallMs': end - start,
+    final j = <String, dynamic>{'v': 1, 'sh': _hash, 'name': r.name, 'phase': r.phase, 'cfg': r.cfg.toJson(), 'start': start, 'end': end, 'wallMs': end - start,
       'timing': {'n': t.n, 'quickN': t.quickN, 'base': t.base, 'quick': t.quick, 'bigImg': t.bigImg, 'bigDet': t.bigDet, 'people': t.people},
       'rssMax': rssMax, 'frames': {'n': fN, 'worstMs': fWorst / 1000, 'over32': fSlow}, 'people': pe.shown().length, 'photos': [for (final x in res) x!.j]};
     try { await _put('${r.name}.private.json', {'v': 1, 'photos': pv}); await _put('${r.name}.json', j); } // the run file last: it existing means complete
     catch (_) { msg = 'שמירת ההרצה נכשלה'; try { await _f('${r.name}.private.json').delete(); } catch (_) {} return false; }
-    _runs[r.name] = _Run.parse(j);
+    _runs[r.name] = _Run.parse(j); _other.remove(r.name);
     return true;
   }
 
@@ -321,6 +353,10 @@ class Bench extends ChangeNotifier {
   ///   over all finished runs and the same for every run (top level, in 'marks').
   /// - asked = every mark stored (answers given, also orphaned ones); unmarked = disputed union faces with no mark (over the cap or not yet answered);
   ///   orphanMarks = stored marks that attach to no union face at IoU >= 0.4 any more.
+  /// - refEl = union faces taken as real (undisputed, or disputed and marked 'f') that are eligible in the reference, over the photos where the run has a
+  ///   result (so the denominator is per run); elLost = those the run did not find, or found but not as eligible (0 for the reference itself).
+  /// - unanswered disputed faces (no mark, or 'u'): unkLost = found by the reference and not by the run; unkElLost = eligible in the reference and not found
+  ///   by the run as eligible; unkFound / unkFoundEl = found by the run (eligible by its own flag) and not by the reference. Over photos where both have a result.
   /// - changed pairs (pairChange) are over faces matched to the reference, eligible in both runs and with a person id (a vector) in both.
   /// - duplicate simulation (dup): an unknown smile or eyes value counts as lower than any measured one when comparing the two keepers ('worse').
   /// - noVec = photos with a result and at least one eligible face whose analysis gave no face records (Shot.faceRecs null).
@@ -363,6 +399,7 @@ class Bench extends ChangeNotifier {
   Map<String, dynamic> _cmp(int r, int ri, List<String> names, List<({List<List<double>> boxes, List<List<int?>> found})> us, String? Function(int, int) mv, Map<String, _Priv?> pvs) {
     final run = _runs[names[r]]!, ref = _runs[names[ri]]!, pr = pvs[names[r]], p0 = pvs[names[ri]];
     var found = 0, foundEl = 0, lost = 0, lostEl = 0, added = 0, addedEl = 0, missed = 0, missedEl = 0, fN = 0, fEl = 0, mF = 0, mFEl = 0, mN = 0, unm = 0;
+    var refEl = 0, elLost = 0, uL = 0, uLEl = 0, uF = 0, uFEl = 0;
     final pa = <int>[], pb = <int>[], sims = <double>[];
     for (var i = 0; i < us.length; i++) {
       final ph = run.ph[i]; if (ph.err == null) { found += ph.faces.length; foundEl += ph.faces.where((f) => f.el).length; }
@@ -373,7 +410,11 @@ class Bench extends ChangeNotifier {
         if (v == 'n') { mN++; if (fr >= 0) { fN++; if (rEl) fEl++; } }
         if (v == null && disputed(row)) unm++;
         if (f0 == null) continue;
-        final e0 = f0 >= 0 && ref.ph[i].faces[f0].el;
+        final e0 = f0 >= 0 && ref.ph[i].faces[f0].el, dis = disputed(row), unk = dis && (v == null || v == 'u');
+        if (e0 && (!dis || v == 'f')) { refEl++; if (!rEl) elLost++; } // real, eligible in the reference: lost unless the run found it eligible
+        if (unk && f0 >= 0 && fr < 0) uL++;
+        if (unk && e0 && !rEl) uLEl++;
+        if (unk && f0 < 0 && fr >= 0) { uF++; if (rEl) uFEl++; }
         if (f0 >= 0 && fr < 0) { lost++; if (e0) lostEl++; }
         if (f0 < 0 && fr >= 0) { added++; if (rEl) addedEl++; }
         if (f0 >= 0 && fr >= 0) {
@@ -385,7 +426,7 @@ class Bench extends ChangeNotifier {
     }
     final noM = run.noModel || ref.noModel; if (noM) sims.clear();
     sims.sort(); final mean = sims.isEmpty ? null : sims.reduce((x, y) => x + y) / sims.length, p10 = sims.isEmpty ? null : sims[math.max(0, (sims.length * 0.1).ceil() - 1)];
-    return {'found': found, 'foundEl': foundEl, 'lost': lost, 'lostEl': lostEl, 'added': added, 'addedEl': addedEl, 'missed': missed, 'missedEl': missedEl, 'falseN': fN, 'falseEl': fEl,
+    return {'refEl': refEl, 'elLost': elLost, 'unkLost': uL, 'unkElLost': uLEl, 'unkFound': uF, 'unkFoundEl': uFEl, 'found': found, 'foundEl': foundEl, 'lost': lost, 'lostEl': lostEl, 'added': added, 'addedEl': addedEl, 'missed': missed, 'missedEl': missedEl, 'falseN': fN, 'falseEl': fEl,
       'markedF': mF, 'markedFEl': mFEl, 'markedN': mN, 'unmarked': unm, 'pairN': pa.length, 'pairChange': noM || pa.length < 2 ? null : pairChange(pa, pb), 'simN': sims.length, 'simMean': mean, 'simP10': p10};
   }
 

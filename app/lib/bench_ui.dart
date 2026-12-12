@@ -68,12 +68,13 @@ class _BenchBodyState extends State<_BenchBody> {
           _head(c, 'מדידת מהירות הסריקה'),
           line(s != null ? 'המדגם: ${s.length} תמונות' : (b.msg.isNotEmpty ? b.msg : 'מכין את המדגם...'), key: const ValueKey('bench-sample')),
           if (s != null && b.msg.isNotEmpty) line(b.msg, key: const ValueKey('bench-msg'), color: kInk),
+          if (b.foreign.isNotEmpty && b.msg != kBenchForeign) line(kBenchForeign, key: const ValueKey('bench-foreign'), color: kInk),
           if (!pDone) line(kBenchWaitPeople, key: const ValueKey('bench-people'), color: mut) else if (!pOk) line(kBenchNoPeople, key: const ValueKey('bench-people'), color: mut),
           if (run) Panel(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('הרצה ${b.runPos} מתוך ${b.runCnt} · ${b.runName ?? ''}', style: tx(15, w: 700)),
             const SizedBox(height: 8), LinearProgressIndicator(value: b.total <= 0 ? 0 : b.done / b.total, minHeight: 6, borderRadius: BorderRadius.circular(99)),
             const SizedBox(height: 8), Text('נותחו ${b.done} מתוך ${b.total}', style: tx(14)),
-            if (b.cooling) Padding(padding: const EdgeInsets.only(top: 4), child: Text('ממתינים להתקררות', style: tx(14, color: mut))),
+            if (b.cooling) Padding(padding: const EdgeInsets.only(top: 4), child: Text('ממתינים להתקררות (${b.coolSec ~/ 60}:${(b.coolSec % 60).toString().padLeft(2, '0')})', style: tx(14, color: mut))),
           ])),
           const SizedBox(height: 16),
           BrandButton('הריצו את שלב 1', key: const ValueKey('bench-p1'), icon: Icons.play_arrow_rounded, onTap: go ? () => b.runQueue(1) : null),
@@ -146,8 +147,8 @@ class _MarkBodyState extends State<_MarkBody> {
         final b = widget.bench, d = b.disputes(), s = b.sample, given = b.answered;
         final cur = d.isEmpty || s == null ? null : d.first, id = cur == null ? null : s![cur.photo];
         if (cur != null) { final k = '$id ${cur.box.join(',')}'; if (k != _for) _load(k, id!, cur.box); }
-        final k = _for, blind = _cropBad;
-        Widget ans(String label, String key, String v, {bool ghost = false}) => Expanded(child: BrandButton(label, key: ValueKey(key), ghost: ghost, onTap: _busy || (blind && v != 'u') ? null : () => _do(() => b.mark(cur!.photo, cur.box, v))));
+        final k = _for, blind = _cropBad, wait = !_cropDone; // face / not a face only once the crop has loaded
+        Widget ans(String label, String key, String v, {bool ghost = false}) => Expanded(child: BrandButton(label, key: ValueKey(key), ghost: ghost, onTap: _busy || ((blind || wait) && v != 'u') ? null : () => _do(() => b.mark(cur!.photo, cur.box, v))));
         final undo = TextButton(key: const ValueKey('mark-undo'), onPressed: _busy ? null : () => _do(b.unmarkLast), child: Text('בטלו את האחרון', style: tx(14, w: 700)));
         return _page([
           _head(c, 'סימון פנים'),

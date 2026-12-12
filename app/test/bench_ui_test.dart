@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -40,6 +41,8 @@ class FakeBench extends Bench {
   @override Future<void> unmarkLast() async { calls.add('undo'); if (_answered.isNotEmpty) disp.insert(0, _answered.removeLast()); notifyListeners(); }
   @override Future<void> setBest(int px) async { calls.add('best:$px'); bestPx = px; notifyListeners(); }
   @override Future<void> writeExport() async => calls.add('export');
+  List<String> fakeForeign = [];
+  @override List<String> get foreign => fakeForeign;
 }
 
 /// The fictional crop and whole photo of the marking screen (painted colour PNGs), recorded by asset id.
@@ -109,7 +112,7 @@ void main() {
     phoneView(t); final fb = FakeBench()..running = true..runName = 's1280'..runPos = 3..runCnt = 8..done = 57..total = 200..cooling = true;
     await t.pumpWidget(hostScreen(Builder(builder: (c) => Center(child: TextButton(onPressed: () => Navigator.of(c).push(MaterialPageRoute<void>(builder: (_) => BenchScreen(bench: fb))), child: const Text('פתחו'))))));
     await t.tap(find.text('פתחו')); await t.pumpAndSettle();
-    expect(find.textContaining('הרצה 3 מתוך 8'), findsOneWidget); expect(find.text('נותחו 57 מתוך 200'), findsOneWidget); expect(find.text('ממתינים להתקררות'), findsOneWidget);
+    expect(find.textContaining('הרצה 3 מתוך 8'), findsOneWidget); expect(find.text('נותחו 57 מתוך 200'), findsOneWidget); expect(find.text('ממתינים להתקררות (0:00)'), findsOneWidget);
     expect(t.widget<BrandButton>(find.byKey(const ValueKey('bench-p1'))).onTap, isNull);
     await t.tap(find.byKey(const ValueKey('bench-stop'))); expect(fb.calls, contains('stop'));
     await t.binding.handlePopRoute(); await t.pumpAndSettle();
@@ -203,6 +206,35 @@ void main() {
     expect(find.text('לא ניתן לטעון את התמונה'), findsOneWidget); expect(t.widget<BrandButton>(find.byKey(const ValueKey('mark-f'))).onTap, isNull);
   });
 
+  testWidgets('marking: face and not a face stay disabled until the crop has loaded', (t) async {
+    phoneView(t); final cs = <String, Completer<Uint8List?>>{};
+    Future<Uint8List?> slow(String id, List<double> b) { cropCalls.add(id); return (cs[id] = Completer<Uint8List?>()).future; }
+    final fb = FakeBench()..disp = [(photo: 4, face: 0, box: [0.1, 0.1, 0.2, 0.2]), (photo: 9, face: 1, box: [0.5, 0.5, 0.6, 0.6])];
+    await t.pumpWidget(hostScreen(MarkScreen(bench: fb, crop: slow, photo: fakePhoto))); await t.pump();
+    BrandButton btn(String k) => t.widget<BrandButton>(find.byKey(ValueKey(k)));
+    expect(btn('mark-f').onTap, isNull); expect(btn('mark-n').onTap, isNull); expect(btn('mark-u').onTap, isNotNull);
+    await t.tap(find.byKey(const ValueKey('mark-f'))); await t.pump(); expect(fb.calls, isEmpty);
+    cs['demo-s4']!.complete(demoPng(3, w: 40, h: 40)); await t.pump(); await t.pump();
+    expect(btn('mark-f').onTap, isNotNull); expect(btn('mark-n').onTap, isNotNull);
+    await t.tap(find.byKey(const ValueKey('mark-f'))); await t.pump(); await t.pump();
+    expect(fb.calls, ['mark:4:0.1,0.1,0.2,0.2:f']); expect(cropCalls.last, 'demo-s9');
+    expect(btn('mark-f').onTap, isNull, reason: 'the next face is not loaded yet'); expect(btn('mark-n').onTap, isNull);
+    await t.tap(find.byKey(const ValueKey('mark-n'))); await t.pump(); expect(fb.calls.length, 1, reason: 'a fast second tap marks nothing blind');
+    cs['demo-s9']!.complete(demoPng(5, w: 40, h: 40)); await t.pumpAndSettle(); expect(btn('mark-n').onTap, isNotNull);
+  });
+
+  testWidgets('the cool-down line shows the time waited; runs of another sample are named', (t) async {
+    phoneView(t); final fb = FakeBench()..running = true..runName = 's1280'..runPos = 3..runCnt = 8..total = 200..cooling = true..coolSec = 200;
+    await t.pumpWidget(hostScreen(BenchScreen(bench: fb))); await t.pumpAndSettle();
+    expect(find.text('ממתינים להתקררות (3:20)'), findsOneWidget);
+    fb..coolSec = 65..notifyListeners(); await t.pump(); expect(find.text('ממתינים להתקררות (1:05)'), findsOneWidget);
+    final f2 = FakeBench()..fakeForeign = ['s1536'];
+    await t.pumpWidget(hostScreen(BenchScreen(key: const ValueKey('f2'), bench: f2))); await t.pumpAndSettle();
+    expect(find.text(kBenchForeign), findsOneWidget);
+    final f3 = FakeBench(); await t.pumpWidget(hostScreen(BenchScreen(key: const ValueKey('f3'), bench: f3))); await t.pumpAndSettle();
+    expect(find.text(kBenchForeign), findsNothing);
+  });
+
   testWidgets('marking: the counter counts the answers given before against the cap', (t) async {
     phoneView(t); final fb = FakeBench()..preAnswered = 10..disp = [for (var i = 0; i < 3; i++) (photo: i, face: 0, box: [0.1, 0.1, 0.2, 0.2])];
     await t.pumpWidget(hostScreen(MarkScreen(bench: fb, crop: fakeCrop, photo: fakePhoto))); await t.pumpAndSettle();
@@ -233,6 +265,7 @@ void main() {
       BenchScreen(bench: FakeBench(), people: (_People()..set(false, true)).bp),
       BenchScreen(bench: FakeBench(), people: (_People()..set(true, false)).bp),
       BenchScreen(bench: FakeBench()..msg = kBenchLeft),
+      BenchScreen(bench: FakeBench()..running = true..cooling = true..coolSec = 200..runName = 'ref-b'..runPos = 8..runCnt = 8..fakeForeign = ['s1536']),
       BenchScreen(bench: FakeBench()..running = true..fakeStopping = true..runName = 'ref-a'..runPos = 1..runCnt = 8),
     ];
     for (final s in screens) { await t.pumpWidget(hostScreen(s)); await t.pumpAndSettle(); check(); }
