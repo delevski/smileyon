@@ -206,5 +206,47 @@ List<String> planScan({required List<PhotoRef> year, required Set<String> analyz
 int countNew({required List<PhotoRef> photos, required Set<String> analyzed, required int since}) =>
     since == 0 ? 0 : photos.where((p) => p.created > since && !analyzed.contains(p.id)).length;
 
+/// The scan the customer asked for. m: 'all' | 'years'. y: years. f: people filter on at start. ids: planned ids ('years' only).
+/// n: photos planned at start. d: photos of the job finished (analysed or failed). st: 'run' | 'pause'. t: start, seconds.
+class ScanJob {
+  String m; List<int> y; bool f; List<String> ids; int n; int d; String st; int t;
+  ScanJob({required this.m, required this.y, required this.f, List<String>? ids, required this.n, this.d = 0, this.st = 'run', required this.t}) : ids = ids ?? [];
+  Map<String, dynamic> toJson() => {'m': m, 'y': y, 'f': f, 'ids': ids, 'n': n, 'd': d, 'st': st, 't': t};
+  /// null for anything that is not a well-formed job (not a map, unknown m, wrong types, negative n or d).
+  static ScanJob? fromJson(Object? o) {
+    try {
+      if (o is! Map) return null;
+      final m = o['m'], y = o['y'], f = o['f'], ids = o['ids'], n = o['n'], d = o['d'], st = o['st'], t = o['t'];
+      if ((m != 'all' && m != 'years') || y is! List || f is! bool || n is! int || n < 0 || d is! int || d < 0 || (st != 'run' && st != 'pause') || t is! int) return null;
+      if (ids != null && ids is! List) return null;
+      if (y.any((e) => e is! int) || (ids != null && (ids as List).any((e) => e is! String))) return null;
+      return ScanJob(m: m as String, y: [for (final e in y) e as int], f: f, ids: ids == null ? null : [for (final e in ids as List) e as String], n: n, d: d, st: st as String, t: t);
+    } catch (_) { return null; }
+  }
+}
+
+/// scan_job.json: temp file then rename, writes one after the other (as ScanCache.save). Nothing here throws.
+class ScanJobFile {
+  ScanJobFile(this.path); final String path;
+  Future<void> _pending = Future.value();
+  Future<ScanJob?> load() async { try { return ScanJob.fromJson(jsonDecode(await File(path).readAsString())); } catch (_) { return null; } }
+  Future<void> save(ScanJob j) {
+    final data = jsonEncode(j.toJson());
+    return _pending = _pending.then((_) async { try { final tmp = File('$path.tmp'); await tmp.writeAsString(data, flush: true); await tmp.rename(path); } catch (_) {} });
+  }
+  Future<void> clear() => _pending = _pending.then((_) async { try { final f = File(path); if (await f.exists()) await f.delete(); } catch (_) {} });
+}
+
+typedef JobPhoto = ({String id, int year, int created});
+/// Ids still to analyse. 'all': every gallery photo not scanned, newest first. 'years': the job's ids that are in the gallery and not scanned, in the job's order.
+List<String> jobTodo(ScanJob j, {required List<JobPhoto> gallery, required Set<String> scanned}) {
+  if (j.m == 'all') { final l = gallery.where((p) => !scanned.contains(p.id)).toList()..sort((a, b) => b.created.compareTo(a.created)); return [for (final p in l) p.id]; }
+  final inG = {for (final p in gallery) p.id};
+  return [for (final id in j.ids) if (inG.contains(id) && !scanned.contains(id)) id];
+}
+
+/// Cache and job are saved when 20 seconds passed since the last save.
+bool saveDue(int nowMs, int lastMs) => nowMs - lastMs >= 20000;
+
 /// Indices of ids with no rank under promptKey.
 List<int> missingRanks(List<String> ids, ScanCache c, String promptKey) => [for (var i = 0; i < ids.length; i++) if (c.rank(ids[i], promptKey) == null) i];
