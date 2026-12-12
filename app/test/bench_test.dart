@@ -24,12 +24,26 @@ class Env {
   bool? Function(String run, int i)? hook;
   Future<void> Function(Duration d)? onWait;
   int Function(int i) hashOf = (i) => (i * 0x9E3779B1) & 0xFFFFFFFF; int Function(int i) sharpOf = (i) => 50;
+  /// Overrides the Shot's tech after score(); smile and eyes of the Shot by position.
+  double? Function(int i)? techOf; double? Function(int i) smOf = (i) => null, eyOf = (i) => null;
+  /// false: the face model gave no records for the photo (faceRecs null). The vector of eligible face k (in eligibleFaces order).
+  bool Function(String run, int i) recsOf = (run, i) => true;
+  Int8List Function(String run, int i, int k) vecOf = (run, i, k) => vec(i);
+  bool Function(String run, int i) quickOf = (run, i) => false;
+  /// Non-null: detection failed with this text (analysis itself succeeds, no faces).
+  String? Function(String run, int i) detErrOf = (run, i) => null;
+  /// Fake Analyzer.timing: every analysis adds quick 1, large image 10, detection 100, people 1000 ms.
+  int tn = 0, tq = 0, ti = 0, td = 0, tp = 0;
+  ScanTiming timing() => (n: tn, quickN: 0, base: 0, quick: tq, bigImg: ti, bigDet: td, people: tp);
   late List<Shot> gallery; int clk = 1000000;
   Env({int coolMs = 0, bool full = true}) {
     root = Directory.systemTemp.createTempSync('bench_t'); priv = Directory('${root.path}/docs')..createSync(); pub = Directory('${root.path}/ext')..createSync();
     gallery = [for (var y = 0; y < 8; y++) for (var i = 0; i < 30; i++) Shot(AssetEntity(id: 'gal-${2015 + y}-$i', typeInt: 1, width: 4000, height: 3000), DateTime(2015 + y, 3, 1).add(Duration(hours: i)))];
-    b = Bench(priv: priv, pub: pub, analyze: fake, list: () async => [...gallery], nowMs: () => clk += 7, rss: () => 100 << 20, coolMs: coolMs, full: () async => full, frames: (cb) => () {}, wait: (d) async { waits.add(d); await onWait?.call(d); }, log: logs.add);
+    b = Bench(priv: priv, pub: pub, analyze: fake, list: () async => [...gallery], nowMs: () => clk += 7, rss: () => 100 << 20, coolMs: coolMs, full: () async => full, frames: (cb) => () {}, wait: (d) async { waits.add(d); await onWait?.call(d); }, log: logs.add, timing: timing);
   }
+  /// A second Bench over the same files (it becomes [b], so the fake analyser follows it).
+  Bench fresh() => b = Bench(priv: priv, pub: pub, analyze: fake, list: () async => [...gallery], nowMs: () => clk += 7, rss: () => 100 << 20, coolMs: 0, full: () async => true, frames: (cb) => () {}, wait: (d) async {}, log: logs.add, timing: timing);
+  void drop(String name) { for (final x in ['$name.json', '$name.private.json']) { final f = File('${priv.path}/bench/$x'); if (f.existsSync()) f.deleteSync(); } }
   void dispose() { try { root.deleteSync(recursive: true); } catch (_) {} }
   Future<bool> fake(Shot s, {DetCfg cfg = DetCfg.product, int slot = 0, FacesOut? onFaces}) async {
     final run = b.runName!, i = b.sample!.indexOf(s.a.id);
@@ -38,10 +52,13 @@ class Env {
     try {
       await Future<void>.delayed(Duration.zero); await Future<void>.delayed(Duration.zero);
       final h = hook?.call(run, i); if (h == false) return false;
-      s.sharp = sharpOf(i); s.expo = 60; s.hash = hashOf(i);
-      final raws = faces(run, i); s.dw = kW; s.dh = kH; s.faces = raws.length;
-      s.faceRecs = [for (final f in eligibleFaces(raws)) FaceRec(b: normBox(f.l, f.t, f.r, f.b, kW, kH), e: vec(i), q: 1)];
-      onFaces?.call(raws, kW, kH, false); s.score();
+      s.sharp = sharpOf(i); s.expo = 60; s.hash = hashOf(i); tn++; tq += 1; ti += 10; td += 100; tp += 1000;
+      final de = detErrOf(run, i);
+      if (de != null) { s.detErr = de; s.dw = 0; s.dh = 0; s.faces = 0; s.smile = null; s.eyes = null; s.faceRecs = null; s.score(); return true; }
+      final raws = faces(run, i); s.detErr = null; s.dw = kW; s.dh = kH; s.faces = raws.length; s.smile = smOf(i); s.eyes = eyOf(i);
+      final el = eligibleFaces(raws);
+      s.faceRecs = recsOf(run, i) ? [for (var k = 0; k < el.length; k++) FaceRec(b: normBox(el[k].l, el[k].t, el[k].r, el[k].b, kW, kH), e: vecOf(run, i, k), q: 1)] : null;
+      onFaces?.call(raws, kW, kH, quickOf(run, i)); s.score(); final t = techOf?.call(i); if (t != null) s.tech = t;
       return true;
     } finally { inflight[run] = inflight[run]! - 1; }
   }
@@ -53,12 +70,15 @@ class Env {
 
 const phase1 = ['ref-a', 's1536', 's1280', 's1024', 'noquick-2048', 'p2-2048', 'p3-2048', 'ref-b'];
 const kMissing = 'תמונה מהמדגם נמחקה מהגלריה, ההרצה נעצרה';
+const kLocked = 'אי אפשר לשנות את הגודל אחרי שהרצות שלב 2 התחילו', kNeedP1 = 'קודם השלימו את כל הרצות שלב 1';
+/// A vector for fictional person [p]: 100 on dims [32p, 32p+32), 0 elsewhere, so two persons are orthogonal.
+Int8List pvec(int p) => Int8List.fromList([for (var k = 0; k < 128; k++) k ~/ 32 == p ? 100 : 0]);
 /// Every key the export may hold: settings, counts, timings, per-photo figures by position, comparison figures. No id, name of a photo, box, crop or vector.
 const kAllowed = {
   'v', 'photos', 'runs', 'name', 'phase', 'cfg', 'px', 'accurate', 'minFace', 'quickPass', 'par', 'start', 'end', 'wallMs', 'timing', 'n', 'quickN', 'base', 'quick', 'bigImg', 'bigDet', 'people',
   'rssMax', 'frames', 'worstMs', 'over32', 'errors', 'faces', 'eligible', 'ms', 'qk', 'fc', 'ec', 'err',
-  'cmp', 'found', 'foundEl', 'lost', 'lostEl', 'added', 'addedEl', 'missed', 'missedEl', 'falseN', 'falseEl', 'markedF', 'markedFEl', 'markedN', 'unmarked', 'pairN', 'pairChange', 'simN', 'simMean', 'simP10',
-  'marks', 'disputed', 'asked', 'marked', 'mf', 'mn', 'mu', 'dup', 'all', 'g3', 'groups', 'skipped', 'savedMs', 'savedBigMs', 'differ', 'worse', 'peopleLose', 'peopleUnder3',
+  'noVec', 'cmp', 'found', 'foundEl', 'lost', 'lostEl', 'added', 'addedEl', 'missed', 'missedEl', 'falseN', 'falseEl', 'markedF', 'markedFEl', 'markedN', 'unmarked', 'pairN', 'pairChange', 'simN', 'simMean', 'simP10',
+  'marks', 'disputed', 'asked', 'marked', 'orphanMarks', 'real', 'realEl', 'mf', 'mn', 'mu', 'dup', 'all', 'g3', 'groups', 'skipped', 'savedMs', 'savedBigMs', 'differ', 'worse', 'peopleLose', 'peopleUnder3',
 };
 
 void collectKeys(Object? j, Set<String> out) { if (j is Map) { for (final e in j.entries) { out.add(e.key as String); collectKeys(e.value, out); } } else if (j is List) { for (final x in j) { collectKeys(x, out); } } }
@@ -143,7 +163,7 @@ void main() {
     final prot = {for (final n in ['scan_cache.json', 'faces.json', 'scan_job.json']) n: File('${e.priv.path}/$n')..writeAsStringSync('{"keep":"$n"}')};
     final mt = {for (final x in prot.entries) x.key: x.value.lastModifiedSync()};
     await e.b.prepare(); e.faces = (run, i) => run == 's1024' && i == 3 ? [] : [rf(100, 100, 200)];
-    await e.b.runQueue(1); final d = e.b.disputes(); await e.b.mark(d.first.photo, d.first.face, 'f'); await e.b.setBest(1280); await e.b.writeExport();
+    await e.b.runQueue(1); final d = e.b.disputes(); await e.b.mark(d.first.photo, d.first.box, 'f'); await e.b.setBest(1280); await e.b.writeExport();
     for (final x in prot.entries) { expect(x.value.readAsStringSync(), '{"keep":"${x.key}"}'); expect(x.value.lastModifiedSync(), mt[x.key]); }
     expect({for (final f in e.priv.listSync()) f.path.split('/').last}, {'scan_cache.json', 'faces.json', 'scan_job.json', 'bench'});
   });
@@ -151,7 +171,7 @@ void main() {
   test('export has no asset id, no box and no vector', () async {
     e = Env(); await e.b.prepare();
     e.faces = (run, i) => run == 's1024' && i == 3 ? [] : [rf(100, 100, 200), if (i.isEven) rf(900, 300, 30, eyes: false)];
-    await e.b.runQueue(1); final d = e.b.disputes(); await e.b.mark(d.first.photo, d.first.face, 'f'); await e.b.writeExport();
+    await e.b.runQueue(1); final d = e.b.disputes(); await e.b.mark(d.first.photo, d.first.box, 'f'); await e.b.writeExport();
     final text = File('${e.pub.path}/bench/export.json').readAsStringSync();
     for (final s in e.gallery) { expect(text.contains(s.a.id), false, reason: 'asset id in export'); }
     expect(text.contains('gal-'), false);
@@ -181,7 +201,7 @@ void main() {
     for (var k = 1; k < 200; k++) { expect(w(d[k].box), lessThanOrEqualTo(w(d[k - 1].box))); }
     for (var k = 201; k < 300; k++) { expect(w(d[k].box), lessThanOrEqualTo(w(d[k - 1].box))); }
     expect(d.first.photo, 199);
-    await e.b.mark(d.first.photo, d.first.face, 'u');
+    await e.b.mark(d.first.photo, d.first.box, 'u');
     final d2 = e.b.disputes(); expect(d2.length, 299); expect(d2.any((x) => x.photo == d.first.photo && x.face == d.first.face), false); expect(d2.first.photo, d[1].photo);
     await e.b.unmarkLast(); expect(e.b.disputes().length, 300);
   });
@@ -193,7 +213,7 @@ void main() {
     await e.b.runQueue(1);
     final d = e.b.disputes(); expect(d.length, 2);
     final a = d.firstWhere((x) => x.photo == 3), bb = d.firstWhere((x) => x.photo == 4);
-    await e.b.mark(a.photo, a.face, 'f'); await e.b.mark(bb.photo, bb.face, 'n'); expect(e.b.disputes(), isEmpty);
+    await e.b.mark(a.photo, a.box, 'f'); await e.b.mark(bb.photo, bb.box, 'n'); expect(e.b.disputes(), isEmpty);
     await e.b.writeExport(); var ex = e.export();
     final c = e.cmp(ex, 's1024');
     expect([c['lost'], c['lostEl'], c['added'], c['addedEl']], [1, 1, 1, 0]);
@@ -208,7 +228,7 @@ void main() {
   });
 
   test('phase 2 does not start without bestPx; with best 2048 it runs only mf04-B, fast-B and ref-c', () async {
-    e = Env(); await e.b.prepare();
+    e = Env(); await e.b.prepare(); await e.b.runQueue(1); e.calls.clear();
     await e.b.runQueue(2);
     expect(e.calls, isEmpty); expect(e.b.msg, 'קודם סמנו פנים ובחרו גודל'); expect(e.b.bestPx, isNull);
     await e.b.setBest(2048); expect(e.b.bestPx, 2048);
@@ -222,7 +242,7 @@ void main() {
   });
 
   test('phase 2 with a smaller best size runs all six with that size, the reference at 2048', () async {
-    e = Env(); await e.b.prepare(); await e.b.setBest(1280); await e.b.runQueue(2);
+    e = Env(); await e.b.prepare(); await e.b.runQueue(1); e.calls.clear(); e.maxIn.clear(); await e.b.setBest(1280); await e.b.runQueue(2);
     expect({for (final c in e.calls) c.run}.toList(), ['mf04-B', 'fast-B', 'noquick-B', 'p2-B', 'p3-B', 'ref-c']);
     for (final c in e.calls) { expect(c.cfg.px, c.run == 'ref-c' ? 2048 : 1280); }
     expect(e.calls.firstWhere((c) => c.run == 'noquick-B').cfg.quickPass, false); expect(e.maxIn['p3-B'], 3);
@@ -262,4 +282,193 @@ void main() {
   });
 
   test('Bench.enabled is the negation of kReleaseMode', () { e = Env(); expect(Bench.enabled, !kReleaseMode); });
+
+  // ---- fix round 1 ----
+
+  test('setBest refuses before phase 1 is complete, and runQueue(2) does nothing then', () async {
+    e = Env(); await e.b.prepare();
+    await e.b.setBest(1280); expect(e.b.msg, kNeedP1); expect(e.b.bestPx, isNull); expect(File('${e.priv.path}/bench/best.json').existsSync(), false);
+    e.hook = (run, i) { if (run == 's1280' && i == 3) e.b.stop(); return null; };
+    await e.b.runQueue(1); expect(e.b.finished, ['ref-a', 's1536']); e.hook = null;
+    await e.b.setBest(1280); expect(e.b.msg, kNeedP1); expect(e.b.bestPx, isNull);
+    // a best.json written by hand does not let phase 2 start either
+    File('${e.priv.path}/bench/best.json').writeAsStringSync('{"v":1,"px":1280}');
+    final b2 = e.fresh(); await b2.prepare(); expect(b2.bestPx, 1280); e.calls.clear();
+    await b2.runQueue(2); expect(e.calls, isEmpty); expect(b2.msg, kNeedP1); expect(b2.finished, ['ref-a', 's1536']);
+  });
+
+  test('setBest refuses a new size once a phase-2 run file exists; the same size again is fine', () async {
+    e = Env(); await e.b.prepare(); await e.b.runQueue(1);
+    await e.b.setBest(1536); expect(e.b.msg, ''); expect(e.b.bestPx, 1536);
+    await e.b.setBest(1280); expect(e.b.bestPx, 1280); await e.b.setBest(1536); expect(e.b.bestPx, 1536); // free while no -B run finished
+    e.hook = (run, i) { if (run == 'fast-B' && i == 0) e.b.stop(); return null; };
+    await e.b.runQueue(2); expect(e.b.finished, [...phase1, 'mf04-B']);
+    await e.b.setBest(1280); expect(e.b.msg, kLocked); expect(e.b.bestPx, 1536);
+    expect(jsonDecode(File('${e.priv.path}/bench/best.json').readAsStringSync())['px'], 1536);
+    await e.b.setBest(1536); expect(e.b.msg, ''); expect(e.b.bestPx, 1536);
+    e.hook = null; e.calls.clear(); await e.b.runQueue(2);
+    expect({for (final c in e.calls) c.run}.toList(), ['fast-B', 'noquick-B', 'p2-B', 'p3-B', 'ref-c']);
+    for (final c in e.calls) { expect(c.cfg.px, c.run == 'ref-c' ? 2048 : 1536); }
+  });
+
+  test('prepare deletes leftover tmp files in the bench directory', () async {
+    e = Env(); await e.b.prepare();
+    final t1 = File('${e.priv.path}/bench/ref-a.json.tmp')..writeAsStringSync('{'), t2 = File('${e.priv.path}/bench/marks.json.tmp')..writeAsStringSync('x');
+    final keep = File('${e.priv.path}/bench/notes.txt')..writeAsStringSync('k');
+    expect(await e.fresh().prepare(), true);
+    expect(t1.existsSync(), false); expect(t2.existsSync(), false); expect(keep.existsSync(), true); expect(e.b.finished, isEmpty);
+  });
+
+  test('a mark lands on the face shown, also when a run finishes between disputes() and mark(); earlier marks re-attach', () async {
+    e = Env(); await e.b.prepare();
+    // photo 5: ref-a finds P (left), s1280 finds Q (right), s1536 finds R (middle); photo 6: ref-a P, s1280 Q. No other faces.
+    e.faces = (run, i) => i == 5 || i == 6 ? [if (run == 'ref-a') rf(100, 100, 200), if (run == 's1280') rf(1500, 100, 200), if (run == 's1536' && i == 5) rf(800, 100, 200)] : [];
+    await e.b.runQueue(1);
+    e.drop('s1536'); final b2 = e.fresh(); await b2.prepare(); expect(b2.finished.contains('s1536'), false);
+    final d = b2.disputes(); expect(d.length, 4);
+    final q5 = d.firstWhere((x) => x.photo == 5 && x.box[0] > 0.7), q6 = d.firstWhere((x) => x.photo == 6 && x.box[0] > 0.7);
+    expect(q5.face, 1);
+    await b2.mark(q6.photo, q6.box, 'n'); // given before the run: must re-attach afterwards
+    await b2.runQueue(1); expect(b2.finished, phase1);
+    final after = b2.disputes(); expect(after.firstWhere((x) => x.photo == 5 && x.box[0] > 0.7).face, 2); // the union index moved
+    await b2.mark(q5.photo, q5.box, 'n');
+    expect(b2.disputes().where((x) => x.box[0] > 0.7), isEmpty);
+    await b2.writeExport(); final ex = e.export();
+    expect(e.cmp(ex, 's1280')['falseN'], 2); expect(e.cmp(ex, 's1536')['falseN'], 0); expect(e.cmp(ex, 's1536')['markedN'], 2);
+    expect((ex['marks'] as Map)['orphanMarks'], 0); expect((ex['marks'] as Map)['asked'], 2);
+  });
+
+  test('the cap is a total: orphaned marks still count; export carries asked, unmarked and orphanMarks', () async {
+    e = Env(); await e.b.prepare();
+    e.faces = (run, i) => run == 'ref-a' ? [rf(100, 100, 40.0 + i), rf(1200, 100, 50.0 + i, eyes: false)] : [];
+    await e.b.runQueue(1);
+    final d = e.b.disputes(); expect(d.length, 300); expect(d[0].photo, 199); expect(d[1].photo, 198);
+    await e.b.mark(d[0].photo, d[0].box, 'f'); await e.b.mark(d[1].photo, d[1].box, 'n');
+    expect(e.b.disputes().length, 298);
+    // ref-a again, now finding the left face of photo 199 elsewhere: the mark given for it attaches to nothing
+    e.drop('ref-a'); e.faces = (run, i) => run == 'ref-a' ? [rf(i == 199 ? 700 : 100, i == 199 ? 900 : 100, 40.0 + i), rf(1200, 100, 50.0 + i, eyes: false)] : [];
+    final b2 = e.fresh(); await b2.prepare(); await b2.runQueue(1); expect(b2.finished, phase1);
+    expect(b2.disputes().length, 298); // 399 unmarked disputed faces, 300 - 2 answers
+    await b2.writeExport(); final m = e.export()['marks'] as Map;
+    expect([m['disputed'], m['asked'], m['marked'], m['unmarked'], m['orphanMarks']], [400, 2, 1, 399, 1]);
+  });
+
+  test('real and realEl: undisputed faces plus disputed ones marked f', () async {
+    e = Env(); await e.b.prepare();
+    // 0, 1: eligible, every run; 2: not eligible, every run (3 undisputed, 2 eligible); 3: eligible, ref-a only; 4: not eligible, s1280 only;
+    // 5: eligible, s1024 only; 6: eligible, s1536 only. Marks: 3 f, 4 f, 5 n, 6 none -> real 5, realEl 3.
+    e.faces = (run, i) => switch (i) {
+      0 || 1 => [rf(100, 100, 200)], 2 => [rf(100, 100, 200, eyes: false)],
+      3 => [if (run == 'ref-a') rf(100, 100, 200)], 4 => [if (run == 's1280') rf(100, 100, 200, eyes: false)],
+      5 => [if (run == 's1024') rf(100, 100, 200)], 6 => [if (run == 's1536') rf(100, 100, 200)], _ => <RawFace>[] };
+    await e.b.runQueue(1);
+    final d = e.b.disputes(); expect(d.map((x) => x.photo).toSet(), {3, 4, 5, 6});
+    for (final x in d) { if (x.photo != 6) await e.b.mark(x.photo, x.box, x.photo == 5 ? 'n' : 'f'); }
+    await e.b.writeExport(); final ex = e.export(), m = ex['marks'] as Map;
+    expect([m['real'], m['realEl'], m['disputed'], m['marked'], m['unmarked'], m['asked'], m['mf'], m['mn']], [5, 3, 4, 3, 1, 3, 2, 1]);
+    final c = e.cmp(ex, 's1280'); expect([c['missed'], c['missedEl'], c['falseN']], [1, 1, 0]);
+    final r = e.cmp(ex, 'ref-a'); expect([r['missed'], r['missedEl']], [1, 0]);
+  });
+
+  test('real counts every face when only the reference has finished', () async {
+    e = Env(); await e.b.prepare();
+    e.faces = (run, i) => i < 4 ? [rf(100, 100, 200), if (i == 0) rf(1200, 100, 60, eyes: false)] : [];
+    e.hook = (run, i) { if (run == 's1536' && i == 0) e.b.stop(); return null; };
+    await e.b.runQueue(1); expect(e.b.finished, ['ref-a']);
+    await e.b.writeExport(); final m = e.export()['marks'] as Map;
+    expect([m['real'], m['realEl'], m['disputed'], m['asked'], m['unmarked'], m['orphanMarks']], [5, 4, 0, 0, 0, 0]);
+  });
+
+  test('people and changed pairs are null when the private file is missing or corrupt, and changed pairs when under 2 faces match', () async {
+    e = Env(); await e.b.prepare(); await e.b.runQueue(1);
+    File('${e.priv.path}/bench/s1536.private.json').deleteSync(); File('${e.priv.path}/bench/s1280.private.json').writeAsStringSync('{not json');
+    final b3 = e.fresh(); await b3.prepare(); await b3.writeExport(); final ex = e.export();
+    Map run(String n) => (ex['runs'] as List).firstWhere((r) => r['name'] == n) as Map;
+    for (final n in ['s1536', 's1280']) { expect(run(n)['people'], isNull, reason: n); final c = e.cmp(ex, n); expect([c['pairChange'], c['simMean'], c['simP10']], [null, null, null], reason: n); expect([c['pairN'], c['simN']], [0, 0]); }
+    expect(run('s1024')['people'], isA<int>()); expect(e.cmp(ex, 's1024')['pairChange'], 0);
+    // one matched face only: no pairs to compare
+    e.dispose(); e = Env(); await e.b.prepare(); e.faces = (run, i) => i == 0 ? [rf(100, 100, 200)] : []; await e.b.runQueue(1); await e.b.writeExport();
+    final c1 = e.cmp(e.export(), 's1536'); expect(c1['pairN'], 1); expect(c1['pairChange'], isNull); expect(c1['simN'], 1); expect(c1['simMean'] as double, closeTo(1, 1e-9));
+  });
+
+  test('similarity and changed pairs with vectors that differ', () async {
+    e = Env(); await e.b.prepare();
+    // photos 0-9 person A, 10-19 person B in every run; s1536 gives the B faces A's vector (so it merges the two). No other faces.
+    e.faces = (run, i) => i < 20 ? [rf(100, 100, 200)] : [];
+    e.vecOf = (run, i, k) => pvec(i < 10 || run == 's1536' ? 0 : 1);
+    await e.b.runQueue(1); await e.b.writeExport(); final ex = e.export();
+    final c = e.cmp(ex, 's1536');
+    expect([c['pairN'], c['simN']], [20, 20]);
+    expect(c['pairChange'] as double, closeTo(100 / 190, 1e-9)); // 190 pairs, ref says same for 45 + 45, s1536 for all 190
+    expect(c['simMean'] as double, closeTo(0.5, 1e-9)); expect(c['simP10'] as double, closeTo(0, 1e-9));
+    final o = e.cmp(ex, 's1280'); expect(o['pairChange'], 0); expect(o['simMean'] as double, closeTo(1, 1e-9));
+    Map run(String n) => (ex['runs'] as List).firstWhere((r) => r['name'] == n) as Map;
+    expect(run('ref-a')['people'], 2); expect(run('s1536')['people'], 1);
+  });
+
+  test('noVec counts photos whose eligible faces got no records; a run with no model has null people, pairs and similarity', () async {
+    e = Env(); await e.b.prepare();
+    e.faces = (run, i) => i < 20 ? [rf(100, 100, 200)] : i < 25 ? [rf(100, 100, 30)] : []; // 20-24: faces too small to be eligible
+    e.recsOf = (run, i) => !(run == 's1280' || (run == 's1024' && i == 5) || i >= 20);
+    await e.b.runQueue(1); await e.b.writeExport(); final ex = e.export();
+    Map run(String n) => (ex['runs'] as List).firstWhere((r) => r['name'] == n) as Map;
+    expect(run('s1280')['noVec'], 20); expect(run('s1024')['noVec'], 1); expect(run('ref-a')['noVec'], 0);
+    expect(run('s1280')['people'], isNull); final c = e.cmp(ex, 's1280'); expect([c['pairChange'], c['simMean'], c['simP10']], [null, null, null]);
+    expect(run('s1024')['people'], isA<int>()); expect(e.cmp(ex, 's1024')['simN'], 19); expect(e.cmp(ex, 's1024')['pairChange'], isNotNull);
+  });
+
+  test('a photo settled by the quick pass and a photo with a detection error, through the fake analyser', () async {
+    e = Env(); await e.b.prepare();
+    e.quickOf = (run, i) => i == 2; e.detErrOf = (run, i) => run == 's1536' && i == 4 ? 'FaceDetectorError: fictional' : null;
+    await e.b.runQueue(1);
+    final ph = e.runJson('s1536')['photos'] as List;
+    expect(ph[2]['q'], true); expect(ph[3]['q'], false);
+    expect(ph[4]['err'], 'FaceDetectorError: fictional'); expect(ph[4]['af'], false); expect(ph[4]['f'], isEmpty); expect(ph[4]['w'], 0);
+    await e.b.writeExport(); final ex = e.export(); final r = (ex['runs'] as List).firstWhere((r) => r['name'] == 's1536') as Map;
+    expect((r['qk'] as List)[2], true); expect((r['qk'] as List).where((x) => x == true).length, 1);
+    expect((r['err'] as List)[4], true); expect(r['errors'], 1); expect((r['fc'] as List)[4], 0);
+    expect(e.cmp(ex, 's1536')['lost'], 0); expect(e.cmp(ex, 's1536')['found'], 199); expect(e.b.disputes(), isEmpty);
+  });
+
+  test('stop during a pool of 3 starts nothing more, leaves no file and the next call redoes the run', () async {
+    e = Env(); await e.b.prepare(); var stopped = false, startedAfter = 0;
+    e.hook = (run, i) { if (run == 'p3-2048' && stopped) startedAfter++; if (run == 'p3-2048' && i == 30 && !stopped) { stopped = true; e.b.stop(); } return null; };
+    await e.b.runQueue(1);
+    expect(e.b.finished, phase1.take(6)); expect(e.run('p3-2048').existsSync(), false); expect(File('${e.priv.path}/bench/p3-2048.private.json').existsSync(), false);
+    expect(e.b.running, false); expect(e.b.msg, 'המדידה נעצרה');
+    final n = e.calls.where((c) => c.run == 'p3-2048').length; expect(n, lessThanOrEqualTo(33)); expect(n, greaterThanOrEqualTo(31));
+    expect(startedAfter, lessThanOrEqualTo(2)); // only the two already in flight finish
+    expect(e.calls.where((c) => c.run == 'ref-b'), isEmpty);
+    e.hook = null; final before = e.calls.length; await e.b.runQueue(1);
+    expect(e.calls.sublist(before).first.run, 'p3-2048'); expect(e.calls.sublist(before).where((c) => c.run == 'p3-2048').length, 200); expect(e.b.finished, phase1);
+  });
+
+  test('duplicate simulation: exact figures on a hand-built sample', () async {
+    e = Env();
+    // groups by hash: A = 0,1,2 (3 photos); B = 10,11; C = 20,21. Skip keeper by sharpness: A 1, B 10, C 21. Product keeper by tech: A 2 (differs), B 10, C 20 (differs).
+    e.hashOf = (i) => i <= 2 ? 7 : (i == 10 || i == 11) ? 99 : (i == 20 || i == 21) ? 0x55 : (i * 0x9E3779B1) & 0xFFFFFFFF;
+    e.sharpOf = (i) => const {0: 50, 1: 70, 2: 60, 10: 55, 11: 50, 20: 50, 21: 80}[i] ?? 50;
+    e.techOf = (i) => const {0: 10.0, 1: 20.0, 2: 90.0, 10: 80.0, 11: 10.0, 20: 70.0, 21: 30.0}[i];
+    // A: skip keeper 1 has lower eyes than 2 (worse). C: skip keeper 21 has unknown eyes, 20 measured -> counts as worse.
+    e.eyOf = (i) => const {1: .3, 2: .9, 20: .5}[i]; e.smOf = (i) => const {1: .5, 2: .5}[i];
+    // people: P in 0, 2, 5, 6 (loses 2, drops to 2); Q in 11, 30, 31, 32 (loses 1, stays at 3); R in 40, 41, 42 (untouched).
+    const per = {0: 0, 2: 0, 5: 0, 6: 0, 11: 1, 30: 1, 31: 1, 32: 1, 40: 2, 41: 2, 42: 2};
+    e.faces = (run, i) => per.containsKey(i) ? [rf(100, 100, 200)] : [];
+    e.vecOf = (run, i, k) => pvec(per[i]!);
+    await e.b.prepare(); await e.b.runQueue(1); await e.b.writeExport();
+    final ex = e.export(), d = ex['dup'] as Map, all = d['all'] as Map, g3 = d['g3'] as Map;
+    expect((ex['runs'] as List).first['people'], 3);
+    // every analysis adds 1 + 10 + 100 + 1000 ms of quick pass, large image, detection and people
+    expect(all, {'groups': 3, 'skipped': 4, 'savedMs': 4 * 1111, 'savedBigMs': 4 * 110, 'differ': 2, 'worse': 2, 'peopleLose': 2, 'peopleUnder3': 1});
+    expect(g3, {'groups': 1, 'skipped': 2, 'savedMs': 2 * 1111, 'savedBigMs': 2 * 110, 'differ': 1, 'worse': 1, 'peopleLose': 1, 'peopleUnder3': 1});
+  });
+
+  test('frames and memory never measured are null, not 0', () async {
+    e = Env(); await e.b.prepare();
+    e.b = Bench(priv: e.priv, pub: e.pub, analyze: e.fake, list: () async => [...e.gallery], rss: () => throw UnsupportedError('no rss'), coolMs: 0, full: () async => true, frames: (cb) => () {}, wait: (d) async {}, log: (_) {}, timing: e.timing);
+    await e.b.prepare(); e.hook = (run, i) { if (run == 's1536' && i == 0) e.b.stop(); return null; };
+    await e.b.runQueue(1); await e.b.writeExport();
+    final r = (e.export()['runs'] as List).first as Map;
+    expect(r['rssMax'], isNull); expect(r['frames'], {'n': 0, 'worstMs': null, 'over32': null});
+  });
 }
