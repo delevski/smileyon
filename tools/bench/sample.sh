@@ -23,8 +23,9 @@ if [ -e "$OUT" ] && [ "$APPEND" != yes ]; then
 fi
 
 RM_CMD="adb shell rm -f $DIR/bench/hold"
+released=""
 release() {
-  if adb shell "rm -f $DIR/bench/hold" >/dev/null 2>&1; then return 0; fi
+  if bounded 5 adb shell "rm -f $DIR/bench/hold" >/dev/null 2>&1; then return 0; fi
   echo "warning: could not remove the hold file; the app keeps waiting until it is removed. Run by hand: $RM_CMD (or press the stop button in the app)" >&2
   return 1
 }
@@ -39,8 +40,10 @@ release   # a hold file left by an earlier session must not stop the app
 [ -f "$OUT" ] || echo "epoch_ms,level,charge_uah,batt_temp_c,thermal_status,pss_kb" > "$OUT"
 now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 holding=no
-trap 'release; exit 0' INT TERM
-trap 'release' EXIT
+plug_prev=""
+final_release() { [ "$(release_once "$released")" = yes ] || return 0; released=done; release; }
+trap 'final_release; exit 0' INT TERM
+trap 'final_release' EXIT
 T0=""
 while :; do
   ts="$(now_ms)"
@@ -52,7 +55,12 @@ while :; do
   pss="$(adb shell dumpsys meminfo "$PKG" 2>/dev/null | parse_pss)"
   csv_line "$ts" "$level" "$charge" "$temp" "$therm" "$pss" >> "$OUT"
   if reading_failed "$level"; then echo "קריאה נכשלה ($(date +%H:%M:%S)): adb לא החזיר נתוני סוללה" >&2; fi
-  if [ "$(printf '%s\n' "$bat" | parse_plugged)" = yes ]; then echo "warning: the phone is plugged in now ($(date +%H:%M:%S)); battery figures are spoiled" >&2; fi
+  plug_now="$(printf '%s\n' "$bat" | parse_plugged)"
+  case "$(plug_event "$plug_prev" "$plug_now")" in
+    plugged) echo "warning: the phone is plugged in now ($(date +%H:%M:%S)); battery figures are spoiled" >&2 ;;
+    unplugged) echo "the phone is unplugged again ($(date +%H:%M:%S))" >&2 ;;
+  esac
+  plug_prev="$plug_now"
   [ -n "$T0" ] || T0="$temp"
   if [ -n "$temp" ] && [ -n "$T0" ]; then
     if [ "$(hold_wanted "$temp" "$T0")" = yes ] && adb shell "[ -d $DIR ]" >/dev/null 2>&1; then

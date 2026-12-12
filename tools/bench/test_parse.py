@@ -101,6 +101,22 @@ class ParseTest(unittest.TestCase):
         r = subprocess.run(['bash', os.path.join(HERE, 'sample.sh')], capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 2)
 
+    def test_release_once(self):
+        self.assertEqual(run('release_once ""', ''), 'yes')
+        self.assertEqual(run('release_once done', ''), 'no')
+
+    def test_plug_event_only_on_change(self):
+        for a, b, want in (('', '', ''), ('', 'yes', 'plugged'), ('yes', 'yes', ''), ('yes', '', 'unplugged')):
+            self.assertEqual(run('plug_event "%s" "%s"' % (a, b), ''), want, (a, b))
+
+    def test_bounded_cuts_a_hanging_command(self):
+        import time
+        t = time.time()
+        rc = subprocess.run(['bash', '-c', '. "%s/parse.sh"; bounded 1 sleep 10' % HERE]).returncode
+        self.assertNotEqual(rc, 0)
+        self.assertLess(time.time() - t, 5)
+        self.assertEqual(subprocess.run(['bash', '-c', '. "%s/parse.sh"; bounded 2 true' % HERE]).returncode, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

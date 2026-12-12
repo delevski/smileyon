@@ -42,3 +42,15 @@ csv_line() { printf '%s,%s,%s,%s,%s,%s\n' "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-
 
 # failed_reading: succeeds when the battery text has no level (adb returned nothing usable)
 reading_failed() { [ -z "$1" ]; }
+
+# release_once <flag>: prints "yes" the first time (flag empty), "no" afterwards (flag "done"), so the hold file is released at most once on exit
+release_once() { if [ "${1:-}" = done ]; then echo no; else echo yes; fi; }
+
+# plug_event <previous plugged yes|""> <now plugged yes|"">: prints "plugged" or "unplugged" when the state changed, else nothing
+plug_event() {
+  local a="${1:-}" b="${2:-}"
+  if [ "$a" != yes ] && [ "$b" = yes ]; then echo plugged; elif [ "$a" = yes ] && [ "$b" != yes ]; then echo unplugged; fi
+}
+
+# bounded <seconds> <command...>: runs the command, killed after the time (stock macOS has no timeout command); status 142 or non-zero when it was cut
+bounded() { local n="$1"; shift; perl -e 'alarm shift; exec @ARGV or exit 127' "$n" "$@"; }

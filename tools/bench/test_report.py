@@ -248,6 +248,18 @@ class ReportTest(unittest.TestCase):
         ok = self.render([run('ref-a', T0_MS)], steady(T0_MS, T0_MS + 100_000))
         self.assertNotIn('הסוללה עלתה', ok)
 
+    def test_battery_rise_blanks_both_battery_columns(self):
+        # charge falls (normal use) but the level rises: both columns must be not-measured
+        rows = [[T0_MS + i * 10_000, 70 + i, 3_000_000 - i * 1000, 30.0, 0, 400_000] for i in range(11)]
+        text = self.render([run('ref-a', T0_MS, wall=100_000)], rows)
+        line = [l for l in text.splitlines() if l.startswith('| ref-a |') and 'MB' in l][0]
+        cells = [c.strip() for c in line.split('|')]
+        self.assertEqual(cells[4:6], [NM, NM])
+        self.assertIn('סוללה שנצרכה (mAh)', text)
+        self.assertIn('סוללה שנצרכה (אחוזים)', text)
+        for bad in ('כבל הניפוי', 'שהעורך'):
+            self.assertNotIn(bad, text)
+
     def test_report_is_hebrew_except_run_names_numbers_units(self):
         import re
         runs = [run('ref-a', T0_MS), run('s1536', T0_MS + 200_000, noVec=2, cmp=cmp_(missedEl=12)), run('p2-2048', T0_MS + 400_000, par=2),
