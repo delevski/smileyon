@@ -360,6 +360,13 @@ void main() {
     expect(find.text('42%'), findsOneWidget); expect(find.byKey(const ValueKey('scan-pause')), findsNothing); expect(find.byKey(const ValueKey('scan-cancel')), findsNothing);
   });
 
+  testWidgets('after the last photo: the grouping message, full bar, no buttons, no time left', (t) async {
+    phoneView(t); final st = scanning()..job = ScanJob(m: 'all', y: [2024], f: false, n: 5200, d: 5200, t: 1)..demoLive = false..msg = 'מקבץ את האנשים שזוהו...'; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('מקבץ את האנשים שזוהו...'), findsOneWidget); expect(find.text('100%'), findsOneWidget);
+    expect(find.byKey(const ValueKey('scan-pause')), findsNothing); expect(find.byKey(const ValueKey('scan-cancel')), findsNothing); expect(find.byKey(const ValueKey('scan-eta')), findsNothing);
+    expect(find.text('נותחו 5,200 מתוך 5,200 תמונות'), findsNothing); expect(find.text('סורקים את הגלריה'), findsNothing); expect(find.text('המסך נשאר דולק בזמן הסריקה'), findsNothing);
+  });
+
   testWidgets('a leftover job shows the card and disables the scan actions', (t) async {
     phoneView(t); final st = demo(Stage.years)..job = ScanJob(m: 'all', y: [2024], f: false, n: 5200, d: 1768, st: 'pause', t: 1);
     await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
@@ -377,10 +384,10 @@ void main() {
   });
 
   testWidgets('no Latin letters on the scan screen and the leftover card', (t) async {
-    phoneView(t); final latin = RegExp(r'[A-Za-z]'); const brands = ['ML Kit', 'Gemini', 'smiley', 'ON', 'v0.11.4 (18)']; // names the app's own English-strings test allows (step list, logo)
+    phoneView(t); final latin = RegExp(r'[A-Za-z]'); const brands = ['ML Kit', 'Gemini', 'smiley', 'ON']; final ver = RegExp(r'v\d+\.\d+\.\d+ \(\d+\)'); // names the app's own English-strings test allows (step list, logo)
     for (final st in [scanning(), scanning(paused: true), demo(Stage.years)..job = ScanJob(m: 'all', y: [2024], f: false, n: 5200, d: 1768, st: 'pause', t: 1)]) {
       await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
-      for (final w in t.widgetList<Text>(find.byType(Text))) { var x = w.data ?? w.textSpan?.toPlainText() ?? ''; for (final b in brands) { x = x.replaceAll(b, ''); } expect(latin.hasMatch(x), isFalse, reason: x); }
+      for (final w in t.widgetList<Text>(find.byType(Text))) { var x = w.data ?? w.textSpan?.toPlainText() ?? ''; x = x.replaceAll(ver, ''); for (final b in brands) { x = x.replaceAll(b, ''); } expect(latin.hasMatch(x), isFalse, reason: x); }
     }
   });
 }

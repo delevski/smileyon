@@ -1226,10 +1226,10 @@ class _HomeState extends State<Home> {
           Text.rich(TextSpan(children: [TextSpan(text: '$pc', style: dx(sm ? 68 : 88, color: kPaper, h: 1)), TextSpan(text: '%', style: dx(sm ? 34 : 44, color: kSun, h: 1))]), key: scanning ? const ValueKey('scan-pct') : null, textDirection: TextDirection.ltr),
           if (scanning) ...[
             Padding(padding: const EdgeInsets.only(top: 6, bottom: 10), child: ClipRRect(borderRadius: BorderRadius.circular(99), child: LinearProgressIndicator(key: const ValueKey('scan-bar'), value: pc / 100, minHeight: 6, color: kSun, backgroundColor: kPaper.withValues(alpha: 0.18)))),
-            Rise(st.paused ? 'הסריקה מושהית' : 'סורקים את הגלריה', i: 1, style: dx(sm ? 20 : 24, w: 600, color: kPaper, h: 1.2)),
+            Rise(st.paused ? 'הסריקה מושהית' : st.scanLive ? 'סורקים את הגלריה' : 'מסיימים את הסריקה', i: 1, style: dx(sm ? 20 : 24, w: 600, color: kPaper, h: 1.2)),
             const SizedBox(height: 6),
-            if (tot > 0) Text(countLine(st.scanDone, tot), style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))) else Text(st.msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))),
-            if (st.eta.isNotEmpty && !st.paused) Padding(padding: const EdgeInsets.only(top: 3), child: Text(st.eta, key: const ValueKey('scan-eta'), style: tx(13.5, w: 600, color: kSun))),
+            if (tot > 0 && (st.scanLive || st.msg.isEmpty)) Text(countLine(st.scanDone, tot), style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))) else Text(st.msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))),
+            if (st.eta.isNotEmpty && st.scanLive && !st.paused) Padding(padding: const EdgeInsets.only(top: 3), child: Text(st.eta, key: const ValueKey('scan-eta'), style: tx(13.5, w: 600, color: kSun))),
             if (st.scanLive) ...[
               SizedBox(height: sm ? 12 : 16),
               Row(children: [
