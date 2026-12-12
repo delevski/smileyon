@@ -101,6 +101,8 @@ class Bench extends ChangeNotifier {
   List<String>? _sample; String? _hash; final Map<String, _Run> _runs = {}; final Set<String> _other = {}; List<_Mark> _marks = []; bool _stop = false; String _why = '';
   /// The app is in front ([setForeground]); a run in progress was cut by the app leaving ([_cut]); [_measuring]: inside [_runOne].
   bool _front = true, _cut = false, _measuring = false;
+  /// marks.json / best.json belong to another sample (another or no hash): ignored, and moved aside (<name>.other.json) before a new one is written.
+  bool _oldMarks = false, _oldBest = false;
   /// The sample's asset ids in order (null before [prepare]); position i is "photo i" everywhere else.
   List<String>? get sample => _sample;
   /// [stop] was asked and the run has not ended yet (the photo(s) in flight finish first).
@@ -109,6 +111,8 @@ class Bench extends ChangeNotifier {
   int get answered => _marks.length;
   /// Run files of another sample (their hash differs from the sample's, or they have none), in queue order: not finished, left out of every comparison.
   List<String> get foreign => [for (final r in kBenchRuns) if (_other.contains(r.name)) r.name];
+  /// Some file under bench/ (a run, the marks or the best size) belongs to another sample and is left out ([kBenchForeign]).
+  bool get otherSample => _other.isNotEmpty || _oldMarks || _oldBest;
 
   /// Whether the app is in front (resumed or inactive), told by the app's lifecycle. Leaving during a run discards that run; the queue then waits for the
   /// app to be in front again and runs it again after a full cool-down. Leaving during a cool-down discards nothing: the next run waits for the app.
@@ -155,14 +159,14 @@ class Bench extends ChangeNotifier {
         await _put('sample.json', {'v': 1, 'ids': ids}); _sample = ids;
       }
       _hash = sampleHash(_sample!);
-      final bj = await _get('best.json'); bestPx = bj is Map ? (bj['px'] as num?)?.toInt() : null;
-      final mj = await _get('marks.json');
-      _marks = mj is Map ? [for (final m in mj['m'] as List) (i: (m['i'] as num).toInt(), b: [for (final x in m['b'] as List) (x as num).toDouble()], v: m['v'] as String)] : [];
+      final bj = await _get('best.json'); _oldBest = bj is Map && bj['sh'] != _hash; bestPx = bj is Map && !_oldBest ? (bj['px'] as num?)?.toInt() : null;
+      final mj = await _get('marks.json'); _oldMarks = mj is Map && mj['sh'] != _hash;
+      _marks = mj is Map && !_oldMarks ? [for (final m in mj['m'] as List) (i: (m['i'] as num).toInt(), b: [for (final x in m['b'] as List) (x as num).toDouble()], v: m['v'] as String)] : [];
       for (final n in finished) {
         if (_runs.containsKey(n)) continue;
         try { final j = (await _get('$n.json')) as Map<String, dynamic>; if (j['sh'] != _hash) { _other.add(n); continue; } _runs[n] = _Run.parse(j); } catch (_) {}
       }
-      if (_other.isNotEmpty) msg = kBenchForeign;
+      if (otherSample) msg = kBenchForeign;
       return true;
     } catch (_) { msg = 'הכנת המדגם נכשלה'; return false; }
     finally { notifyListeners(); }
@@ -212,9 +216,10 @@ class Bench extends ChangeNotifier {
   static double? _fin(double? x) => x == null || x.isFinite ? x : null;
 
   /// One run over the sample: fresh Shots from the current listing, [DetCfg.par] analyses in flight with their own slots. Its files are written at the end only.
-  Future<bool> _runOne(BenchRun r) async { _measuring = true; try { return await _measure(r); } finally { _measuring = false; } }
+  /// [_cut] is cleared when a run starts and when it ends saved: a leave during its final write must not mark the next run as cut.
+  Future<bool> _runOne(BenchRun r) async { _cut = false; _measuring = true; try { final ok = await _measure(r); if (ok) _cut = false; return ok; } finally { _measuring = false; } }
   Future<bool> _measure(BenchRun r) async {
-    if (_cut || !_front) { _cut = true; return false; } // the app left after the cool-down, before the run began
+    if (!_front) { _cut = true; return false; } // the app left after the cool-down, before the run began
     List<Shot> shots; try { shots = await _list(); } catch (_) { msg = 'קריאת הגלריה נכשלה'; return false; }
     final byId = {for (final s in shots) s.a.id: s}, ss = <Shot>[];
     for (final id in _sample!) { final s = byId[id]; if (s == null) { msg = kBenchMissing; notifyListeners(); return false; } ss.add(s); }
@@ -304,7 +309,9 @@ class Bench extends ChangeNotifier {
     return [for (final d in all.where((d) => !d.marked).take(math.max(0, kBenchMarkCap - _marks.length))) (photo: d.photo, face: d.face, box: d.box)];
   }
 
-  Future<void> _saveMarks() => _put('marks.json', {'v': 1, 'm': [for (final m in _marks) {'i': m.i, 'b': m.b, 'v': m.v}]});
+  /// Moves a file of another sample aside once, so writing this sample's file does not delete it.
+  Future<void> _aside(String name) async { final f = _f('$name.json'); if (await f.exists()) await f.rename(_f('$name.other.json').path); }
+  Future<void> _saveMarks() async { if (_oldMarks) { await _aside('marks'); _oldMarks = false; } await _put('marks.json', {'v': 1, 'sh': _hash, 'm': [for (final m in _marks) {'i': m.i, 'b': m.b, 'v': m.v}]}); }
 
   /// The owner's answer for the face of photo [photo] shown with [box] (as [disputes] returned it): 'f' face, 'n' not a face, 'u' not sure. Stored with that box
   /// and attached to union faces by IoU >= 0.4, like every stored mark, so a run finishing in between cannot move it to another face. A face answered again
@@ -328,7 +335,7 @@ class Bench extends ChangeNotifier {
     if (px == bestPx) { msg = ''; notifyListeners(); return; }
     if (!phase1Done) { msg = kBenchNeedP1; notifyListeners(); return; }
     if (kBenchRuns.any((r) => r.name.endsWith('-B') && _has(r.name))) { msg = kBenchLocked; notifyListeners(); return; }
-    await _dir.create(recursive: true); await _put('best.json', {'v': 1, 'px': px}); bestPx = px; msg = ''; notifyListeners();
+    await _dir.create(recursive: true); if (_oldBest) { await _aside('best'); _oldBest = false; } await _put('best.json', {'v': 1, 'sh': _hash, 'px': px}); bestPx = px; msg = ''; notifyListeners();
   }
 
   Future<_Priv?> _priv(String name) async {

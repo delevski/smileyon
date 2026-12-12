@@ -45,6 +45,9 @@ first CSV, look at the raw `adb shell dumpsys ...` text and fix the matching fun
 the reference, people, device, measurement noise `ref-a` against `ref-b` / `ref-c`, the duplicate simulation, and each run against the opening
 thresholds). Several sample files are allowed (one per sampling session): T0 is taken per file, and a run is joined to the file whose time span
 (first to last sample) contains its start; a run that starts in no file's span gets `לא נמדד` for every device figure.
+It refuses (non-zero exit, usage on stderr, nothing written) when the export does not end in `.json`, the output does not end in `.md`, a
+samples file does not end in `.csv`, the output is one of the inputs, an input cannot be read, or a samples file has no data rows (the message
+names it). All inputs are read before the output is opened, so the old argument order can never overwrite a samples file.
 A figure missing in the export (null), the CSV (empty) or the run's time window prints `לא נמדד`, never 0. The report holds aggregate numbers
 only: the export carries no photo id, and nothing is added.
 

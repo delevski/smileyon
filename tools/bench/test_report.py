@@ -370,6 +370,69 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(R.main(['report.py', e, o, c, c2]), 0)
         self.assertEqual(R.main(['report.py', e, o]), 2)
 
+    def _files(self):
+        import json
+        d = tempfile.mkdtemp()
+        e, c, o = os.path.join(d, 'e.json'), os.path.join(d, 'phase1.csv'), os.path.join(d, 'report.md')
+        with open(e, 'w') as f:
+            json.dump(export([run('ref-a', T0_MS)]), f)
+        with open(samples_csv(steady(T0_MS, T0_MS + 100_000))) as src, open(c, 'w') as f:
+            f.write(src.read())
+        with open(o, 'w') as f:
+            f.write('# an earlier report\n')
+        return d, e, c, o
+
+    def _refused(self, argv, *keep):
+        import io
+        import contextlib
+        before = {p: open(p, 'rb').read() for p in keep}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = R.main(argv)
+        self.assertNotEqual(rc, 0, argv)
+        for p, b in before.items():
+            self.assertEqual(open(p, 'rb').read(), b, p)
+        return err.getvalue()
+
+    def test_old_argument_order_is_refused_and_the_csv_is_untouched(self):
+        d, e, c, o = self._files()
+        msg = self._refused(['report.py', e, c, o], c, o)
+        self.assertIn('usage', msg)
+
+    def test_wrong_suffixes_are_refused(self):
+        d, e, c, o = self._files()
+        self._refused(['report.py', e, os.path.join(d, 'out.txt'), c], c)
+        self.assertFalse(os.path.exists(os.path.join(d, 'out.txt')))
+        txt = os.path.join(d, 'samples.txt')
+        with open(txt, 'w') as f:
+            f.write(open(c).read())
+        self._refused(['report.py', e, os.path.join(d, 'new.md'), c, txt], c, txt)
+        self.assertFalse(os.path.exists(os.path.join(d, 'new.md')))
+        self._refused(['report.py', c, os.path.join(d, 'new.md'), c], c)
+
+    def test_output_equal_to_an_input_is_refused(self):
+        d, e, c, o = self._files()
+        md_csv = os.path.join(d, 'x.md')
+        with open(md_csv, 'w') as f:
+            f.write(open(c).read())
+        self._refused(['report.py', e, o, c, o], c, o)  # .md given as samples too: suffix and equality
+        same = os.path.join(d, 'sub', '..', 'report.md')
+        self._refused(['report.py', e, same, os.path.join(d, 'sub', '..', 'phase1.csv'), c], c, o)
+
+    def test_samples_file_without_data_rows_is_an_error_naming_it(self):
+        d, e, c, o = self._files()
+        empty = os.path.join(d, 'phase2.csv')
+        with open(empty, 'w') as f:
+            f.write('epoch_ms,level,charge_uah,batt_temp_c,thermal_status,pss_kb\n')
+        msg = self._refused(['report.py', e, o, c, empty], c, o, empty)
+        self.assertIn('phase2.csv', msg)
+
+    def test_unreadable_export_does_not_touch_the_output(self):
+        d, e, c, o = self._files()
+        with open(e, 'w') as f:
+            f.write('{not json')
+        self._refused(['report.py', e, o, c], c, o)
+
 
 if __name__ == '__main__':
     unittest.main()

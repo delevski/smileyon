@@ -68,7 +68,7 @@ class _BenchBodyState extends State<_BenchBody> {
           _head(c, 'מדידת מהירות הסריקה'),
           line(s != null ? 'המדגם: ${s.length} תמונות' : (b.msg.isNotEmpty ? b.msg : 'מכין את המדגם...'), key: const ValueKey('bench-sample')),
           if (s != null && b.msg.isNotEmpty) line(b.msg, key: const ValueKey('bench-msg'), color: kInk),
-          if (b.foreign.isNotEmpty && b.msg != kBenchForeign) line(kBenchForeign, key: const ValueKey('bench-foreign'), color: kInk),
+          if (b.otherSample && b.msg != kBenchForeign) line(kBenchForeign, key: const ValueKey('bench-foreign'), color: kInk),
           if (!pDone) line(kBenchWaitPeople, key: const ValueKey('bench-people'), color: mut) else if (!pOk) line(kBenchNoPeople, key: const ValueKey('bench-people'), color: mut),
           if (run) Panel(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('הרצה ${b.runPos} מתוך ${b.runCnt} · ${b.runName ?? ''}', style: tx(15, w: 700)),

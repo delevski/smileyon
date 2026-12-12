@@ -36,7 +36,9 @@ class Env {
   String? Function(String run, int i) detErrOf = (run, i) => null;
   /// Fake Analyzer.timing: every analysis adds quick 1, large image 10, detection 100, people 1000 ms.
   int tn = 0, tq = 0, ti = 0, td = 0, tp = 0;
-  ScanTiming timing() => (n: tn, quickN: 0, base: 0, quick: tq, bigImg: ti, bigDet: td, people: tp);
+  void Function()? onTiming;
+  ScanTiming timing() { onTiming?.call(); return _timing(); }
+  ScanTiming _timing() => (n: tn, quickN: 0, base: 0, quick: tq, bigImg: ti, bigDet: td, people: tp);
   late List<Shot> gallery; int clk = 1000000;
   Env({int coolMs = 0, bool full = true}) {
     root = Directory.systemTemp.createTempSync('bench_t'); priv = Directory('${root.path}/docs')..createSync(); pub = Directory('${root.path}/ext')..createSync();
@@ -206,6 +208,38 @@ void main() {
     await b2.writeExport(); expect([for (final r in e.export()['runs'] as List) r['name']], b2.finished);
     e.calls.clear(); await b2.runQueue(1);
     expect({for (final c in e.calls) c.run}.toList(), ['s1536', 's1280']); expect(b2.finished, phase1); expect(b2.foreign, isEmpty); expect(e.runJson('s1536')['sh'], h);
+  });
+
+  test('marks and the best size belong to the sample: with another or no hash they are ignored, kept on disk, and the screen line says so', () async {
+    e = Env(); await e.b.prepare(); e.faces = (run, i) => run == 's1024' && i == 3 ? [] : [rf(100, 100, 200)]; await e.b.runQueue(1);
+    final d = e.b.disputes().single; await e.b.mark(d.photo, d.box, 'f'); await e.b.setBest(1536);
+    final orig = [...e.b.sample!], h = sampleHash(orig), mf = File('${e.priv.path}/bench/marks.json'), bf = File('${e.priv.path}/bench/best.json');
+    expect(jsonDecode(mf.readAsStringSync())['sh'], h); expect(jsonDecode(bf.readAsStringSync())['sh'], h);
+    var b2 = e.fresh(); await b2.prepare(); expect([b2.answered, b2.bestPx, b2.otherSample], [1, 1536, false]); // same sample: loaded
+    // another sample: the order of the ids changes the hash
+    final sf = File('${e.priv.path}/bench/sample.json'), ids = [...orig.reversed];
+    sf.writeAsStringSync(jsonEncode({'v': 1, 'ids': ids}));
+    final m0 = mf.readAsStringSync(), b0 = bf.readAsStringSync();
+    b2 = e.fresh(); await b2.prepare();
+    expect([b2.answered, b2.bestPx, b2.otherSample, b2.msg], [0, null, true, kBenchForeign]); expect(b2.disputes(), isEmpty);
+    expect(mf.readAsStringSync(), m0); expect(bf.readAsStringSync(), b0); // not deleted
+    // files without a hash are ignored the same way
+    mf.writeAsStringSync('{"v":1,"m":[{"i":3,"b":[0.05,0.06,0.15,0.2],"v":"f"}]}'); bf.writeAsStringSync('{"v":1,"px":1280}');
+    sf.writeAsStringSync(jsonEncode({'v': 1, 'ids': orig})); b2 = e.fresh(); await b2.prepare();
+    expect([b2.answered, b2.bestPx, b2.otherSample], [0, null, true]); expect(b2.finished, phase1, reason: 'the runs are of this sample');
+    // a new answer or size does not lose the old file: it moves aside before the new one is written
+    await b2.setBest(1280); expect(jsonDecode(bf.readAsStringSync())['sh'], h); expect(File('${e.priv.path}/bench/best.other.json').readAsStringSync(), '{"v":1,"px":1280}');
+    final dd = b2.disputes().single; await b2.mark(dd.photo, dd.box, 'n'); expect(jsonDecode(mf.readAsStringSync())['sh'], h);
+    expect(File('${e.priv.path}/bench/marks.other.json').existsSync(), true);
+  });
+
+  test('leaving during the final write of a run: that run is saved, the next one is not treated as cut', () async {
+    e = Env(coolMs: 1000); await e.b.prepare(); final st = AppState()..useBench(e.b); var once = false; final msgs = <String>{};
+    e.onTiming = () { if (e.b.runName == 's1536' && e.b.done == 200 && !once) { once = true; st.onLifecycle(AppLifecycleState.paused); st.onLifecycle(AppLifecycleState.resumed); } };
+    e.onWait = (d) async => msgs.add(e.b.msg);
+    await e.b.runQueue(1);
+    expect(once, true); expect(e.run('s1536').existsSync(), true); expect(e.b.finished, phase1); expect(e.calls.length, 8 * 200);
+    expect(e.waits.length, 8, reason: 'one cool-down per run, no extra one'); expect(msgs.contains(kBenchLeft), false); expect(e.b.msg, 'השלב הסתיים');
   });
 
   test('refEl and elLost: a face found but no longer eligible is lost for recognition; a photo with an error is left out for that run', () async {
@@ -402,7 +436,7 @@ void main() {
     await e.b.runQueue(1); expect(e.b.finished, ['ref-a', 's1536']); e.hook = null;
     await e.b.setBest(1280); expect(e.b.msg, kNeedP1); expect(e.b.bestPx, isNull);
     // a best.json written by hand does not let phase 2 start either
-    File('${e.priv.path}/bench/best.json').writeAsStringSync('{"v":1,"px":1280}');
+    File('${e.priv.path}/bench/best.json').writeAsStringSync('{"v":1,"px":1280,"sh":"${sampleHash(e.b.sample!)}"}');
     final b2 = e.fresh(); await b2.prepare(); expect(b2.bestPx, 1280); e.calls.clear();
     await b2.runQueue(2); expect(e.calls, isEmpty); expect(b2.msg, kNeedP1); expect(b2.finished, ['ref-a', 's1536']);
   });

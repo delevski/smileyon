@@ -43,6 +43,7 @@ class FakeBench extends Bench {
   @override Future<void> writeExport() async => calls.add('export');
   List<String> fakeForeign = [];
   @override List<String> get foreign => fakeForeign;
+  @override bool get otherSample => fakeForeign.isNotEmpty;
 }
 
 /// The fictional crop and whole photo of the marking screen (painted colour PNGs), recorded by asset id.

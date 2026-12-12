@@ -7,6 +7,7 @@ A figure that is missing (null in the export, empty in the CSV, no sample inside
 Standard library only."""
 import csv
 import json
+import os
 import sys
 
 NM = 'לא נמדד'
@@ -392,14 +393,43 @@ def render(export, samples):
     return '\n'.join(L)
 
 
+USAGE = 'usage: report.py <export.json> <out.md> <samples.csv> [<samples2.csv> ...]'
+
+
 def main(argv):
-    if len(argv) < 4:
-        print('usage: report.py <export.json> <out.md> <samples.csv> [<samples2.csv> ...]', file=sys.stderr)
+    """Every input is checked and read before the output is opened, so a wrong argument order can never overwrite a samples file."""
+    def refuse(why):
+        print('%s\n%s' % (why, USAGE), file=sys.stderr)
         return 2
-    with open(argv[1]) as f:
-        export = json.load(f)
-    text = render(export, [load_samples(p) for p in argv[3:]])
-    with open(argv[2], 'w', encoding='utf-8') as f:
+    if len(argv) < 4:
+        return refuse('missing arguments')
+    exp, out, csvs = argv[1], argv[2], argv[3:]
+    if not exp.endswith('.json'):
+        return refuse('the export must end in .json: %s' % exp)
+    if not out.endswith('.md'):
+        return refuse('the output must end in .md: %s' % out)
+    bad = [p for p in csvs if not p.endswith('.csv')]
+    if bad:
+        return refuse('every samples file must end in .csv: %s' % ', '.join(bad))
+    real = os.path.realpath
+    if real(out) in {real(p) for p in [exp] + csvs}:
+        return refuse('the output must not be one of the inputs: %s' % out)
+    try:
+        with open(exp) as f:
+            export = json.load(f)
+    except (OSError, ValueError) as e:
+        return refuse('cannot read the export %s: %s' % (exp, e))
+    sets = []
+    for p in csvs:
+        try:
+            rows = load_samples(p)
+        except OSError as e:
+            return refuse('cannot read the samples file %s: %s' % (p, e))
+        if not rows:
+            return refuse('the samples file has no data rows: %s' % p)
+        sets.append(rows)
+    text = render(export, sets)
+    with open(out, 'w', encoding='utf-8') as f:
         f.write(text)
     return 0
 
