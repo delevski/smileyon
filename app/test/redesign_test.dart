@@ -25,6 +25,7 @@ import 'demo.dart';
 Finder badge() => find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text));
 
 void main() {
+  setUp(Analyzer.resetTmpDir); // the temp directory is looked up once per process: a lookup begun in an earlier test's fake-async zone must not be waited on
   setUpAll(loadFonts);
 
   testWidgets('every stage builds in the new system', (t) async {

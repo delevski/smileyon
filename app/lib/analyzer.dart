@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' show Rect;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
@@ -234,7 +235,11 @@ class Analyzer {
   static FaceDetector _quickDet(int slot) => _quicks.putIfAbsent(slot, () => FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08)));
   /// Longest wait for one detection; a hang then counts as a failed detection, not as "no faces".
   static const Duration _detTimeout = Duration(seconds: 30);
-  static Directory? _tmp;
+  static Future<Directory>? _tmpF;
+  /// Test seam: where the temp directory comes from.
+  @visibleForTesting static Future<Directory> Function() tmpLookup = getTemporaryDirectory;
+  @visibleForTesting static void resetTmpDir() => _tmpF = null;
+  @visibleForTesting static Future<Directory> tmpDirForTest() => _tmpDir();
   /// Detection timeouts in a row in this scan ([detTimeoutStreak]) and the first one's text; reset by [newScan].
   static int _timeouts = 0; static String _firstTimeout = '';
   /// Starts a scan's detection afresh: an earlier scan's timeouts do not skip this one.
@@ -252,11 +257,18 @@ class Analyzer {
   }
   static int _seq = 0;
   /// The temp directory, emptied of detection files left by an earlier process (killed between writing and deleting one) on first use.
-  static Future<Directory> _tmpDir() async {
-    final t = _tmp; if (t != null) return t;
-    final d = await getTemporaryDirectory();
-    try { for (final f in d.listSync()) { if (f is File && f.path.split('/').last.startsWith('smy_det_')) { try { f.deleteSync(); } catch (_) {} } } } catch (_) {}
-    return _tmp = d;
+  static Future<Directory> _tmpDir() => _tmpF ??= _tmpInit();
+  static Future<Directory> _tmpInit() async {
+    try {
+      final d = await tmpLookup();
+      try { for (final f in d.listSync()) { if (f is File && f.path.split('/').last.startsWith('smy_det_')) { try { f.deleteSync(); } catch (_) {} } } } catch (_) {}
+      return d;
+    } catch (_) { _tmpF = null; rethrow; } // a failed lookup is not kept: the next call asks again
+  }
+  /// Closes and forgets every detector except the two product ones ([_det], [_detFast]); close errors are ignored. For benchmark runs, between settings.
+  static Future<void> closeExtra() async {
+    final x = <FaceDetector>[]; _dets.removeWhere((k, v) { if (identical(v, _det)) return false; x.add(v); return true; }); _quicks.removeWhere((k, v) { if (identical(v, _detFast)) return false; x.add(v); return true; });
+    for (final d in x) { try { await d.close(); } catch (_) {} }
   }
 
   /// Metadata only: all gallery photos newest first (screenshots and tiny images skipped).
@@ -316,10 +328,11 @@ class Analyzer {
   }
 
   /// Gallery thumbnails and ML Kit on this isolate (plugins); pixel maths through Isolate.run. Pixel statistics on the 640px thumbnail (false when it fails:
-  /// a failed analysis). Faces: first the quick pass on that thumbnail ([quickOk]); when it does not settle the photo, a second thumbnail of [kDetectPx] short
+  /// a failed analysis). Faces: first the quick pass on that thumbnail ([quickOk]); when it does not settle the photo, a second thumbnail of [DetCfg.px] short
   /// side ([capPx]) in accurate mode. Smile and eyes come from the prominent faces only. [Shot.dw] x [Shot.dh] is the image the kept faces were found on.
   /// A detection that fails (no image, an ML Kit error, a hang) leaves the faces not measured and keeps [errText] in [Shot.detErr]: never "0 faces".
   /// With a working [model], also the eligible faces with their embeddings ([Shot.faceRecs]); a failure there leaves the other measurements as they are.
+  /// With several calls in flight, [timing] sums their overlapping per-photo times (throughput must come from the wall clock) and the timeout streak follows completion order.
   /// The detection image stays inside this method (the agent gets its own small thumbnails, see _rankThumb in main.dart).
   static Future<bool> analyze(Shot s, {DetCfg cfg = DetCfg.product, int slot = 0, FacesOut? onFaces}) async {
     final sw = Stopwatch()..start(); int lap() { final t = sw.elapsedMilliseconds; sw..reset()..start(); return t; }
@@ -328,9 +341,10 @@ class Analyzer {
     _tn++; _tBase += lap();
     s.sharp = p.sharp; s.expo = p.expo; s.hash = p.hash; s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; s.faceRecs = null; s.dw = 0; s.dh = 0; s.detErr = null;
     if (detSkip(_timeouts)) { s.detErr = skipText(_firstTimeout); s.score(); return true; } // ML Kit hung in this scan: no image, no call (counts as a failed detection)
+    (List<RawFace>, int, int, bool)? cb; // the kept detection, reported to onFaces once settled
     Uint8List? src; List<RawFace>? raws; var timedOut = false; // src: the image the kept faces [raws] were found on
     void fail(Object e) { s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null; timedOut = e is TimeoutException; if (timedOut && _timeouts == 0) _firstTimeout = s.detErr!; }
-    void keep(List<RawFace> r, Uint8List im, int w, int h, bool q) { raws = r; src = im; s.dw = w; s.dh = h; final fs = faceSummary(r, w, h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb; onFaces?.call(r, w, h, q); }
+    void keep(List<RawFace> r, Uint8List im, int w, int h, bool q) { raws = r; src = im; s.dw = w; s.dh = h; final fs = faceSummary(r, w, h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb; cb = (r, w, h, q); }
     var quick = false;
     if (cfg.quickPass) {
       try { final q = await _detect(_quickDet(slot), data); if (quickOk(q)) { final z = jpegSize(data); keep(q, data, z?.w ?? p.w, z?.h ?? p.h, true); quick = true; _tq++; } }
@@ -347,6 +361,7 @@ class Analyzer {
       _tDet += lap();
     }
     _timeouts = detTimeoutStreak(_timeouts, timedOut: timedOut);
+    final c = cb; if (c != null && onFaces != null) { try { onFaces(c.$1, c.$2, c.$3, c.$4); } catch (_) {} }
     final m = model, r = raws, im = src;
     if (r != null && im != null && m != null && m.ok) { try { s.faceRecs = await _recs(m, im, r, s.dw, s.dh, s.sharp); } catch (_) {} }
     _tPeople += lap();
@@ -372,7 +387,7 @@ class Analyzer {
 
   /// Union of all faces in an image (PNG bytes, [w] x [h] pixels) as a normalised rect, or null.
   static Future<Rect?> faceUnion(Uint8List png, int w, int h) async {
-    _tmp ??= await getTemporaryDirectory(); final f = File('${_tmp!.path}/f.png'); await f.writeAsBytes(png, flush: true);
+    final f = File('${(await _tmpDir()).path}/f.png'); await f.writeAsBytes(png, flush: true);
     final faces = await _detFast.processImage(InputImage.fromFilePath(f.path)); if (faces.isEmpty) return null;
     double l = 1e9, t = 1e9, r = -1, b = -1;
     for (final fc in faces) { final bb = fc.boundingBox; l = math.min(l, bb.left); t = math.min(t, bb.top); r = math.max(r, bb.right); b = math.max(b, bb.bottom); }
