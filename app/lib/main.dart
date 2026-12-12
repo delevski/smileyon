@@ -469,6 +469,8 @@ class AppState extends ChangeNotifier {
   int get scanDone => (_cur ?? job)?.d ?? 0;
   /// Photos of the job still to analyse (the to-do length when it was last built, minus those finished since).
   int get scanLeft { final j = _cur ?? job; return j == null ? 0 : (j.n - j.d).clamp(0, j.n); }
+  /// A scan loop is alive (from its start to the end of its analysis loop): the only time pause and cancel act, so the scan screen offers them only then.
+  bool get scanLive => _loopOn;
   /// A scan that did not finish and is not running (paused before the app was closed, killed, or ended by a throw): the card on the years screen offers to continue or cancel it.
   bool get jobLeftover => job != null && !_job.on;
   /// Pauses the running scan after the photo in work. Nothing without a live loop, when already paused, or once cancelled.
@@ -1067,6 +1069,7 @@ class _HomeState extends State<Home> {
     // A short ink fade above the pinned block lets the list run out softly instead of being cut; the list's end padding clears the fade.
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Expanded(child: Stack(children: [Positioned.fill(child: ListView(padding: const EdgeInsets.only(top: 4, bottom: 36), children: [
+      if (st.jobLeftover) _jobCard(),
       Stack(children: [_title('בחרו שנים', sub: st.all.isEmpty ? null : 'בגלריה ${Analyzer.total} תמונות, ${st.all.length} מתאימות לניתוח' + (Analyzer.skipSmall + Analyzer.skipShot > 0 ? ' (דולגו ${Analyzer.skipSmall} קטנות מדי ו-${Analyzer.skipShot} צילומי מסך)' : '') + '. סרטונים לא נכללים.'),
         PositionedDirectional(end: 0, top: 2, child: Pressable(onTap: () { st.chosenYears.clear(); st.notifyListeners(); }, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), child: Text('נקה', style: tx(14, w: 700, color: kSun))))),
       ]),
@@ -1113,9 +1116,29 @@ class _HomeState extends State<Home> {
       const SizedBox(height: 6),
       Padding(padding: const EdgeInsets.only(bottom: 8), child: BrandButton('סריקת כל הגלריה', key: const ValueKey('scan-all'), icon: Icons.bolt_rounded, onTap: st.busy || st.all.isEmpty || st.job != null ? null : () => _askScan('all'))),
       BrandButton('סריקת השנים שנבחרו', key: const ValueKey('scan-years'), ghost: true, icon: Icons.tune_rounded, onTap: st.chosenYears.isEmpty || st.busy || st.all.isEmpty || st.job != null ? null : () => _askScan('years')),
+      if (st.jobLeftover) Padding(padding: const EdgeInsets.only(top: 8), child: Text('יש סריקה שלא הסתיימה. המשיכו או בטלו אותה כדי להתחיל סריקה אחרת.', key: const ValueKey('job-note'), style: tx(12.5, h: 1.4, color: mut))),
       if (st.all.isEmpty && !st.busy) TextButton(onPressed: st.loadYears, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('טען שוב / בקשת הרשאה', style: tx(14, w: 600))),
     ]);
   }
+
+  /// The card at the top of the years screen for a scan that did not finish: what was done, "המשיכו" continues it, "בטלו" asks (same dialog as the scan screen) and then deletes the job. Reads the job and cached counters only.
+  Widget _jobCard() { final j = st.job; if (j == null) return const SizedBox.shrink();
+    return Padding(padding: const EdgeInsets.only(bottom: 16), child: Panel(key: const ValueKey('job-card'), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text('סריקה שלא הסתיימה', style: dx(22, w: 600, h: 1.2)),
+      const SizedBox(height: 4),
+      Text(countLine(j.d, j.n), style: tx(14.5, h: 1.5, color: kPaper.withValues(alpha: 0.78))),
+      const SizedBox(height: 14),
+      Row(children: [
+        Expanded(child: BrandButton('המשיכו', key: const ValueKey('job-resume'), icon: Icons.play_arrow_rounded, onTap: st.busy ? null : st.continueJob)),
+        const SizedBox(width: 10),
+        Expanded(child: BrandButton('בטלו', key: const ValueKey('job-drop'), ghost: true, onTap: st.busy ? null : _confirmCancel)),
+      ]),
+    ])));
+  }
+
+  /// Asks before a scan is cancelled (scan screen "ביטול" and the card's "בטלו" share it): "ביטול הסריקה" calls cancelScan, "המשיכו לסרוק" closes the dialog.
+  void _confirmCancel() => showDialog(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('לבטל את הסריקה? התמונות שכבר נותחו נשמרות.', style: dx(22, color: kInk, h: 1.25)),
+      actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('המשיכו לסרוק', style: dx(16, color: kInk))), TextButton(onPressed: () { Navigator.pop(c); st.cancelScan(); }, child: Text('ביטול הסריקה', style: dx(16, color: kBad)))])));
 
   /// The confirmation before a scan of [mode] ('all' | 'years'): what will be analysed and what is skipped; "התחילו" starts it, "ביטול" closes the sheet.
   void _askScan(String mode) {
@@ -1172,6 +1195,8 @@ class _HomeState extends State<Home> {
     var cov = [for (final y in ys) if (_covers[y] != null) MapEntry(y, _covers[y]!)];
     if (cov.isEmpty) cov = [for (final e in _covers.entries) if (e.value != null) MapEntry(e.key, e.value!)];
     final w = kPaper.withValues(alpha: 0.72);
+    // Scanning: the counts of the running scan (or of the transient one without a stored job); with none known yet, the loop's own prog and msg. Ranking keeps prog.
+    final tot = st.scanDone + st.scanLeft, pc = scanning && tot > 0 ? pct(st.scanDone, tot) : (st.prog * 100).round();
     Widget step(String t, bool done, bool cur, int i, bool sm) => Reveal(i: i + 3, dy: 0.03, child: Padding(padding: EdgeInsets.symmetric(vertical: sm ? 4 : 7), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
       AnimatedSwitcher(duration: reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 250), child: done ? Container(key: const ValueKey('d'), width: 22, height: 22, decoration: const BoxDecoration(color: kSun, shape: BoxShape.circle), child: const Icon(Icons.check_rounded, size: 15, color: kInk))
           : Container(key: ValueKey(cur ? 'c' : 'p'), width: 22, height: 22, alignment: Alignment.center, decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: cur ? kSun : kPaper.withValues(alpha: 0.3), width: cur ? 2.5 : 1.5)),
@@ -1198,11 +1223,28 @@ class _HomeState extends State<Home> {
           Reveal(child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10), child: Container(padding: const EdgeInsets.fromLTRB(11, 6, 11, 6), color: kPaper.withValues(alpha: 0.16),
               child: Text(scanning ? 'שלב 1 מתוך 2 · ניתוח במכשיר' : 'שלב 2 מתוך 2 · בחירת הסוכן', style: tx(12, w: 600, color: kPaper, h: 1)))))),
           const SizedBox(height: 6),
-          Text.rich(TextSpan(children: [TextSpan(text: '${(st.prog * 100).round()}', style: dx(sm ? 68 : 88, color: kPaper, h: 1)), TextSpan(text: '%', style: dx(sm ? 34 : 44, color: kSun, h: 1))]), textDirection: TextDirection.ltr),
+          Text.rich(TextSpan(children: [TextSpan(text: '$pc', style: dx(sm ? 68 : 88, color: kPaper, h: 1)), TextSpan(text: '%', style: dx(sm ? 34 : 44, color: kSun, h: 1))]), key: scanning ? const ValueKey('scan-pct') : null, textDirection: TextDirection.ltr),
+          if (scanning) ...[
+            Padding(padding: const EdgeInsets.only(top: 6, bottom: 10), child: ClipRRect(borderRadius: BorderRadius.circular(99), child: LinearProgressIndicator(key: const ValueKey('scan-bar'), value: pc / 100, minHeight: 6, color: kSun, backgroundColor: kPaper.withValues(alpha: 0.18)))),
+            Rise(st.paused ? 'הסריקה מושהית' : 'סורקים את הגלריה', i: 1, style: dx(sm ? 20 : 24, w: 600, color: kPaper, h: 1.2)),
+            const SizedBox(height: 6),
+            if (tot > 0) Text(countLine(st.scanDone, tot), style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))) else Text(st.msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))),
+            if (st.eta.isNotEmpty && !st.paused) Padding(padding: const EdgeInsets.only(top: 3), child: Text(st.eta, key: const ValueKey('scan-eta'), style: tx(13.5, w: 600, color: kSun))),
+            if (st.scanLive) ...[
+              SizedBox(height: sm ? 12 : 16),
+              Row(children: [
+                Expanded(child: st.paused ? BrandButton('המשך', key: const ValueKey('scan-resume'), icon: Icons.play_arrow_rounded, onTap: st.resumeScan) : BrandButton('השהיה', key: const ValueKey('scan-pause'), icon: Icons.pause_rounded, onTap: st.pauseScan)),
+                const SizedBox(width: 10),
+                Expanded(child: BrandButton('ביטול', key: const ValueKey('scan-cancel'), ghost: true, onTap: _confirmCancel)),
+              ]),
+              if (!st.paused) Padding(padding: const EdgeInsets.only(top: 8), child: Text('המסך נשאר דולק בזמן הסריקה', style: tx(12.5, color: kPaper.withValues(alpha: 0.6)))),
+            ],
+          ] else ...[
           Rise('הסוכן עובד על המכשיר שלכם', i: 1, style: dx(sm ? 20 : 24, w: 600, color: kPaper, h: 1.2)),
           const SizedBox(height: 6),
           Text(st.msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))),
           if (st.analyzed.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 3), child: Text('נותחו ${st.analyzed.length} תמונות, ב-${st.facesSeen} מהן זוהו פנים', style: tx(13, color: kPaper.withValues(alpha: 0.6)))),
+          ],
           SizedBox(height: sm ? 12 : 18),
           Panel(padding: EdgeInsets.fromLTRB(16, sm ? 6 : 9, 16, sm ? 6 : 9), child: Column(children: [
             step('חדות וחשיפה בכל תמונה (על המכשיר)', !scanning, scanning, 0, sm),

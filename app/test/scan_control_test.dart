@@ -325,4 +325,62 @@ void main() {
     await t.tap(find.byKey(const ValueKey('scan-years')), warnIfMissed: false); await t.pumpAndSettle();
     expect(find.byKey(const ValueKey('scan-go')), findsNothing);
   });
+
+  // Task 6: the scan screen and the card for an unfinished scan.
+  DemoState scanning({bool paused = false}) { final st = demo(Stage.scanning)..job = ScanJob(m: 'all', y: [2024], f: false, n: 5200, d: 1768, t: 1)..eta = paused ? '' : 'נשארו בערך 48 דקות'..paused = paused..msg = ''; return st; }
+
+  testWidgets('scanning: percent, counts, time left, pause and cancel', (t) async {
+    phoneView(t); final st = scanning(); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('34%'), findsOneWidget); expect(find.byKey(const ValueKey('scan-pct')), findsOneWidget);
+    expect(find.text('סורקים את הגלריה'), findsOneWidget); expect(find.text('נותחו 1,768 מתוך 5,200 תמונות'), findsOneWidget);
+    expect(find.text('נשארו בערך 48 דקות'), findsOneWidget); expect(find.byKey(const ValueKey('scan-eta')), findsOneWidget); expect(find.text('המסך נשאר דולק בזמן הסריקה'), findsOneWidget);
+    expect(find.byKey(const ValueKey('scan-resume')), findsNothing);
+    await t.tap(find.byKey(const ValueKey('scan-pause'))); expect(st.calls, contains('pauseScan'));
+  });
+
+  testWidgets('paused: title, resume, no time left, no screen-on line', (t) async {
+    phoneView(t); final st = scanning(paused: true); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('הסריקה מושהית'), findsOneWidget); expect(find.text('סורקים את הגלריה'), findsNothing);
+    expect(find.byKey(const ValueKey('scan-eta')), findsNothing); expect(find.text('המסך נשאר דולק בזמן הסריקה'), findsNothing);
+    expect(find.byKey(const ValueKey('scan-pause')), findsNothing); expect(find.text('34%'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('scan-resume'))); expect(st.calls, contains('resumeScan'));
+  });
+
+  testWidgets('cancel asks first', (t) async {
+    phoneView(t); final st = scanning(); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    await t.tap(find.byKey(const ValueKey('scan-cancel'))); await t.pumpAndSettle();
+    expect(find.text('לבטל את הסריקה? התמונות שכבר נותחו נשמרות.'), findsOneWidget); expect(st.calls, isNot(contains('cancelScan')));
+    await t.tap(find.text('המשיכו לסרוק')); await t.pumpAndSettle(); expect(st.calls, isNot(contains('cancelScan'))); expect(find.text('ביטול הסריקה'), findsNothing);
+    await t.tap(find.byKey(const ValueKey('scan-cancel'))); await t.pumpAndSettle();
+    await t.tap(find.text('ביטול הסריקה')); await t.pumpAndSettle(); expect(st.calls, contains('cancelScan'));
+  });
+
+  testWidgets('scanning without a job and without a live loop: no crash, no pause or cancel', (t) async {
+    phoneView(t); final st = demo(Stage.scanning)..msg = 'מקבצים את הפנים'..demoLive = false; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.text('42%'), findsOneWidget); expect(find.byKey(const ValueKey('scan-pause')), findsNothing); expect(find.byKey(const ValueKey('scan-cancel')), findsNothing);
+  });
+
+  testWidgets('a leftover job shows the card and disables the scan actions', (t) async {
+    phoneView(t); final st = demo(Stage.years)..job = ScanJob(m: 'all', y: [2024], f: false, n: 5200, d: 1768, st: 'pause', t: 1);
+    await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('job-card')), findsOneWidget); expect(find.text('סריקה שלא הסתיימה'), findsOneWidget); expect(find.text('נותחו 1,768 מתוך 5,200 תמונות'), findsOneWidget);
+    expect(find.text('יש סריקה שלא הסתיימה. המשיכו או בטלו אותה כדי להתחיל סריקה אחרת.'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('scan-all')), warnIfMissed: false); await t.pumpAndSettle(); expect(find.byKey(const ValueKey('scan-go')), findsNothing);
+    await t.tap(find.byKey(const ValueKey('job-drop'))); await t.pumpAndSettle(); expect(find.text('לבטל את הסריקה? התמונות שכבר נותחו נשמרות.'), findsOneWidget); expect(st.calls, isNot(contains('cancelScan')));
+    await t.tap(find.text('ביטול הסריקה')); await t.pumpAndSettle(); expect(st.calls, contains('cancelScan'));
+    await t.tap(find.byKey(const ValueKey('job-resume'))); expect(st.calls, contains('continueJob'));
+  });
+
+  testWidgets('no card and no explanation without a leftover job', (t) async {
+    phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('job-card')), findsNothing); expect(find.textContaining('יש סריקה שלא הסתיימה'), findsNothing);
+  });
+
+  testWidgets('no Latin letters on the scan screen and the leftover card', (t) async {
+    phoneView(t); final latin = RegExp(r'[A-Za-z]'); const brands = ['ML Kit', 'Gemini', 'smiley', 'ON', 'v0.11.4 (18)']; // names the app's own English-strings test allows (step list, logo)
+    for (final st in [scanning(), scanning(paused: true), demo(Stage.years)..job = ScanJob(m: 'all', y: [2024], f: false, n: 5200, d: 1768, st: 'pause', t: 1)]) {
+      await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+      for (final w in t.widgetList<Text>(find.byType(Text))) { var x = w.data ?? w.textSpan?.toPlainText() ?? ''; for (final b in brands) { x = x.replaceAll(b, ''); } expect(latin.hasMatch(x), isFalse, reason: x); }
+    }
+  });
 }
