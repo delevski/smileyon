@@ -16,6 +16,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'analyzer.dart';
 import 'api.dart';
+import 'bench.dart';
+import 'bench_ui.dart';
 import 'book.dart';
 import 'cache.dart';
 import 'face_model.dart';
@@ -191,9 +193,19 @@ class AppState extends ChangeNotifier {
     try { await book.load(); } catch (_) {}
     // a job in the file is a scan that did not finish (paused, or the process was killed while it ran): it is offered on the years screen ([jobLeftover]), nothing starts by itself
     try { final d = await docsDir(); cache = ScanCache('$d/scan_cache.json'); await cache!.load(); jobFile = ScanJobFile('$d/scan_job.json'); job = await jobFile!.load(); if (job?.st == 'run') job!.st = 'pause'; } catch (_) { cache = null; }
+    if (Bench.enabled) { try { useBench(Bench(priv: Directory(await docsDir()), pub: await _extDir())); } catch (_) {} } // dev builds only: the scan benchmark (nothing of it runs until its screen is opened)
     try { final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first); links.uriLinkStream.listen(_onLink); } catch (_) {}
     _peopleLoad ??= loadPeople(); // not awaited: the first screen never waits for the model; a scan waits for it (see [_peopleUp])
   }
+  /// The scan-speed benchmark of a dev build ([Bench.enabled]); always null in a release build. Opened by a long press on the version label.
+  Bench? bench; bool _benchOn = false;
+  /// Uses [b] as the benchmark and keeps the screen on while one of its runs is in progress ([keepAwake]).
+  void useBench(Bench b) { if (!Bench.enabled) return; bench = b..addListener(_benchAwake); }
+  void _benchAwake() { if (!Bench.enabled) return; final r = bench?.running ?? false; if (r == _benchOn) return; _benchOn = r; keepAwake(r); }
+  /// The benchmark screen may open: nothing busy, no gallery listing, no scan or ranking alive (a paused scan holds the guard too).
+  bool get benchOk => !busy && !_listing && !_job.on && !scanLive;
+  /// The app's external files directory (the benchmark's export and hold file), or null.
+  static Future<Directory?> _extDir() async { try { return await getExternalStorageDirectory(); } catch (_) { return null; } }
   /// The app documents directory (scan cache, job file). A seam for tests.
   @visibleForTesting Future<String> docsDir() async => (await getApplicationDocumentsDirectory()).path;
   /// Starts the people load ([_loadPeople]). A seam for tests (no model there).
@@ -424,6 +436,7 @@ class AppState extends ChangeNotifier {
   /// The guard is taken before anything changes: the re-list (photos taken since), the chosen years ('all': every year) and the job all happen inside it, so a refused start changes nothing.
   Future<void> startScan(String mode) async {
     if (_listing || busy || _job.on || job != null) return;
+    if (Bench.enabled && bench?.running == true) return; // a benchmark run measures the analyser alone
     await _job.run(() async {
       await _relistShown();
       if (mode == 'all') { chosenYears..clear()..addAll(yearCounts.keys); }
@@ -857,10 +870,14 @@ class _HomeState extends State<Home> {
   Widget _header(BuildContext c) { final fg = fgOf(c); return Padding(padding: const EdgeInsets.fromLTRB(20, 4, 12, 0), child: Row(children: [
         const Wordmark(size: 20),
         const SizedBox(width: 10),
-        Text('v0.12.0 (19)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
+        if (Bench.enabled) GestureDetector(key: const ValueKey('bench-open'), behavior: HitTestBehavior.opaque, onLongPress: _openBench, child: Text('v0.12.0 (19)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))))
+        else Text('v0.12.0 (19)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
         const Spacer(),
         if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), child: Text('יציאה', style: tx(14, w: 600, color: fg.withValues(alpha: 0.72))))),
       ])); }
+
+  /// Dev builds only: the benchmark screen, when nothing scans, ranks or lists.
+  void _openBench() { if (!Bench.enabled) return; final b = st.bench; if (b == null || !st.benchOk) return; Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => BenchScreen(bench: b))); }
 
   // Gallery tile: square photo, radius 6. Selected: 3px sun border inside the tile and a tick that springs in. No bytes yet: faint sun surface (spinner unless reduced motion). Undecodable bytes: icon placeholder.
   Widget _tile(String o, {bool sel = false, VoidCallback? onTap, int i = 0}) => Builder(builder: (c) {
