@@ -1,0 +1,358 @@
+// Dev-only scan-speed benchmark: runs detection settings ([kBenchRuns]) over one fixed sample of 200 gallery photos, keeps one file per finished run under
+// <documents>/bench/, collects the owner's face marks and writes an aggregate export. Callers create it only when [Bench.enabled] (never in a release build).
+// It never reads or writes scan_cache.json, faces.json or scan_job.json. Asset ids live only in bench/sample.json, boxes in the run files, embeddings only in
+// <run>.private.json; the export and the log hold counts, timings and per-position figures, nothing that identifies a photo or a person.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:photo_manager/photo_manager.dart';
+import 'analyzer.dart';
+import 'bench_math.dart';
+import 'people.dart';
+
+typedef BenchRun = ({String name, DetCfg cfg, int phase});
+typedef BenchAnalyze = Future<bool> Function(Shot s, {DetCfg cfg, int slot, FacesOut? onFaces});
+
+/// The queue, in order. Phase 2 names end in '-B' and take their size from [Bench.bestPx] (px 0 here is a placeholder, never run).
+const List<BenchRun> kBenchRuns = [
+  (name: 'ref-a', cfg: DetCfg(), phase: 1),
+  (name: 's1536', cfg: DetCfg(px: 1536), phase: 1),
+  (name: 's1280', cfg: DetCfg(px: 1280), phase: 1),
+  (name: 's1024', cfg: DetCfg(px: 1024), phase: 1),
+  (name: 'noquick-2048', cfg: DetCfg(quickPass: false), phase: 1),
+  (name: 'p2-2048', cfg: DetCfg(par: 2), phase: 1),
+  (name: 'p3-2048', cfg: DetCfg(par: 3), phase: 1),
+  (name: 'ref-b', cfg: DetCfg(), phase: 1),
+  (name: 'mf04-B', cfg: DetCfg(px: 0, minFace: 0.04), phase: 2),
+  (name: 'fast-B', cfg: DetCfg(px: 0, accurate: false), phase: 2),
+  (name: 'noquick-B', cfg: DetCfg(px: 0, quickPass: false), phase: 2),
+  (name: 'p2-B', cfg: DetCfg(px: 0, par: 2), phase: 2),
+  (name: 'p3-B', cfg: DetCfg(px: 0, par: 3), phase: 2),
+  (name: 'ref-c', cfg: DetCfg(), phase: 2),
+];
+/// Sizes the owner can choose as the best size.
+const List<int> kBenchSizes = [2048, 1536, 1280, 1024];
+/// Phase-2 runs that phase 1 already holds when the best size is 2048.
+const Set<String> kBenchSkipAt2048 = {'noquick-B', 'p2-B', 'p3-B'};
+/// Disputed faces asked at most ([Bench.disputes]).
+const int kBenchMarkCap = 300;
+const String kBenchRef = 'ref-a';
+const String kBenchMissing = 'תמונה מהמדגם נמחקה מהגלריה, ההרצה נעצרה';
+const String kBenchNeedFull = 'נדרשת גישה לכל התמונות';
+const String kBenchTooFew = 'במדגם צריכות להיות 200 תמונות לפחות';
+const String kBenchNoBest = 'קודם סמנו פנים ובחרו גודל';
+
+/// One finished run as read from its file: the photos (by sample position) and the figures the comparison needs beside them.
+class _Run {
+  final Map<String, dynamic> j; final List<BPhoto> ph; final List<bool> af; final List<double> tech; final List<double?> sm, ey; final List<int?> saved, savedBig;
+  _Run(this.j, this.ph, this.af, this.tech, this.sm, this.ey, this.saved, this.savedBig);
+  static _Run parse(Map<String, dynamic> j) {
+    final ps = [for (final p in j['photos'] as List) p as Map];
+    double? d(Object? x) => (x as num?)?.toDouble();
+    int? sum(Map p, List<String> ks) { var t = 0; for (final k in ks) { final v = p[k]; if (v == null) return null; t += (v as num).toInt(); } return t; }
+    final ph = <BPhoto>[for (final p in ps) (ms: (p['ms'] as num).toInt(), w: (p['w'] as num).toInt(), h: (p['h'] as num).toInt(), quick: p['q'] == true, err: p['err'] as String?,
+        faces: <BFace>[for (final f in p['f'] as List) (b: [for (final x in f['b'] as List) (x as num).toDouble()], wPx: (f['w'] as num).toDouble(), el: f['el'] == true, smile: d(f['s']), eyes: d(f['e']))],
+        sharp: (p['sh'] as num).toInt(), expo: (p['ex'] as num).toInt(), hash: (p['hs'] as num).toInt(), tSec: (p['t'] as num).toInt())];
+    return _Run(j, ph, [for (final p in ps) p['af'] == true], [for (final p in ps) d(p['tech']) ?? 0], [for (final p in ps) d(p['sm'])], [for (final p in ps) d(p['ey'])],
+        [for (final p in ps) sum(p, ['tq', 'ti', 'td', 'tp'])], [for (final p in ps) sum(p, ['ti', 'td'])]);
+  }
+}
+
+typedef _Mark = ({int i, List<double> b, String v});
+typedef _Priv = List<Map<int, ({Int8List? e, int p})>>; // per photo: face index -> vector and person id
+
+class Bench extends ChangeNotifier {
+  /// [priv]: the app documents directory (files go to priv/bench). [pub]: the app's external files directory, or null (export only in the log, no hold file).
+  /// Every plugin touchpoint is injected, with production defaults: [analyze], [list] (the gallery), [nowMs] (epoch ms), [rss] (resident memory),
+  /// [full] (full gallery access), [frames] (registers a frame timings callback and returns its unregister), [wait] (cool-down and hold sleeps), [log] (logcat).
+  Bench({required this.priv, required this.pub, BenchAnalyze? analyze, Future<List<Shot>> Function()? list, int Function()? nowMs, int Function()? rss, this.coolMs = 300000,
+      Future<bool> Function()? full, VoidCallback Function(TimingsCallback cb)? frames, Future<void> Function(Duration d)? wait, void Function(String line)? log})
+      : _analyze = analyze ?? Analyzer.analyze, _list = list ?? Analyzer.list, _now = nowMs ?? _wallNow, _rss = rss ?? _procRss, _full = full ?? _askFull,
+        _frames = frames ?? _schedFrames, _wait = wait ?? _sleep, _log = log ?? _debugLog;
+
+  static const enabled = !kReleaseMode;
+  final Directory priv; final Directory? pub; final int coolMs;
+  final BenchAnalyze _analyze; final Future<List<Shot>> Function() _list; final int Function() _now, _rss; final Future<bool> Function() _full;
+  final VoidCallback Function(TimingsCallback cb) _frames; final Future<void> Function(Duration d) _wait; final void Function(String line) _log;
+
+  /// [cooling]: in the cool-down or waiting for the hold file before a run. [runPos] of [runCnt]: the run in progress among those this [runQueue] call runs.
+  bool running = false, cooling = false; String? runName; int done = 0, total = 0, runPos = 0, runCnt = 0; String msg = '';
+  int? bestPx;
+  List<String>? _sample; final Map<String, _Run> _runs = {}; List<_Mark> _marks = []; bool _stop = false;
+  /// The sample's asset ids in order (null before [prepare]); position i is "photo i" everywhere else.
+  List<String>? get sample => _sample;
+
+  static int _wallNow() => DateTime.now().millisecondsSinceEpoch;
+  static int _procRss() => ProcessInfo.currentRss;
+  static Future<void> _sleep(Duration d) => Future<void>.delayed(d);
+  static void _debugLog(String s) => debugPrint(s);
+  static Future<bool> _askFull() async => (await PhotoManager.requestPermissionExtend(requestOption: const PermissionRequestOption(androidPermission: AndroidPermission(type: RequestType.image, mediaLocation: false)))).isAuth;
+  static VoidCallback _schedFrames(TimingsCallback cb) { final b = SchedulerBinding.instance; b.addTimingsCallback(cb); return () => b.removeTimingsCallback(cb); }
+
+  Directory get _dir => Directory('${priv.path}/bench');
+  File _f(String n) => File('${_dir.path}/$n');
+  bool _has(String name) { try { return _f('$name.json').existsSync(); } catch (_) { return false; } }
+  /// Names of runs with a complete result file, in queue order.
+  List<String> get finished => [for (final r in kBenchRuns) if (_has(r.name)) r.name];
+
+  /// The runs of [phase] as they would run now: '-B' runs at [bestPx]; at 2048 the three that phase 1 holds are left out. Empty for phase 2 while [bestPx] is null.
+  List<BenchRun> planned(int phase) {
+    if (phase == 2 && bestPx == null) return const [];
+    return [for (final r in kBenchRuns) if (r.phase == phase && !(bestPx == 2048 && kBenchSkipAt2048.contains(r.name)))
+      r.name.endsWith('-B') ? (name: r.name, cfg: DetCfg(px: bestPx!, accurate: r.cfg.accurate, minFace: r.cfg.minFace, quickPass: r.cfg.quickPass, par: r.cfg.par), phase: r.phase) : r];
+  }
+
+  Future<void> _put(String name, Object data) async { final t = _f('$name.tmp'); await t.writeAsString(jsonEncode(data), flush: true); await t.rename(_f(name).path); }
+  Future<Object?> _get(String name) async { final f = _f(name); return await f.exists() ? jsonDecode(await f.readAsString()) : null; }
+
+  /// Loads the sample (or creates it from the gallery listing), the best size, the marks and the finished runs. False with [msg] when it cannot.
+  Future<bool> prepare() async {
+    msg = '';
+    try {
+      if (!await _full()) { msg = kBenchNeedFull; return false; }
+      await _dir.create(recursive: true);
+      final sj = await _get('sample.json');
+      if (sj is Map) { _sample = [for (final x in sj['ids'] as List) x as String]; }
+      else {
+        final all = await _list(); final ids = all.length < 200 ? null : pickSample([for (final s in all) (id: s.a.id, date: s.date)]);
+        if (ids == null) { msg = all.length < 200 ? kBenchTooFew : 'אין בגלריה מספיק תמונות רצופות לבניית המדגם'; return false; }
+        await _put('sample.json', {'v': 1, 'ids': ids}); _sample = ids;
+      }
+      final bj = await _get('best.json'); bestPx = bj is Map ? (bj['px'] as num?)?.toInt() : null;
+      final mj = await _get('marks.json');
+      _marks = mj is Map ? [for (final m in mj['m'] as List) (i: (m['i'] as num).toInt(), b: [for (final x in m['b'] as List) (x as num).toDouble()], v: m['v'] as String)] : [];
+      for (final n in finished) { if (_runs.containsKey(n)) continue; try { _runs[n] = _Run.parse((await _get('$n.json')) as Map<String, dynamic>); } catch (_) {} }
+      return true;
+    } catch (_) { msg = 'הכנת המדגם נכשלה'; return false; }
+    finally { notifyListeners(); }
+  }
+
+  /// Runs every unfinished run of [phase] in order, each after the cool-down and while no hold file exists. Stops at the first run that cannot complete.
+  Future<void> runQueue(int phase) async {
+    if (running) return;
+    if (_sample == null && !await prepare()) return;
+    if (phase == 2 && bestPx == null) { msg = kBenchNoBest; notifyListeners(); return; }
+    final todo = [for (final r in planned(phase)) if (!_has(r.name)) r];
+    running = true; _stop = false; msg = ''; runCnt = todo.length; runPos = 0; notifyListeners();
+    try {
+      for (final r in todo) {
+        runPos++; runName = r.name; done = 0; total = _sample!.length; notifyListeners();
+        if (!await _coolDown() || !await _runOne(r)) break;
+      }
+      if (!_stop && msg.isEmpty) msg = 'השלב הסתיים';
+    } catch (_) { if (msg.isEmpty) msg = 'המדידה נכשלה'; }
+    finally { if (_stop) msg = 'המדידה נעצרה'; running = false; cooling = false; runName = null; _stop = false; notifyListeners(); }
+  }
+
+  /// Ends after the photo(s) in flight; the partial run is discarded.
+  void stop() { if (!running) return; _stop = true; notifyListeners(); }
+
+  /// The cool-down ([coolMs], in steps of a second), then every 5 s while pub/bench/hold exists. False when stopped meanwhile.
+  Future<bool> _coolDown() async {
+    cooling = true; notifyListeners();
+    var left = coolMs; while (left > 0 && !_stop) { final d = math.min(left, 1000); await _wait(Duration(milliseconds: d)); left -= d; }
+    final p = pub, hold = p == null ? null : File('${p.path}/bench/hold');
+    bool held() { try { return hold != null && hold.existsSync(); } catch (_) { return false; } }
+    while (!_stop && held()) { await _wait(const Duration(seconds: 5)); }
+    cooling = false; notifyListeners(); return !_stop;
+  }
+
+  int _rssNow() { try { return _rss(); } catch (_) { return 0; } }
+  static double? _fin(double? x) => x == null || x.isFinite ? x : null;
+
+  /// One run over the sample: fresh Shots from the current listing, [DetCfg.par] analyses in flight with their own slots. Its files are written at the end only.
+  Future<bool> _runOne(BenchRun r) async {
+    List<Shot> shots; try { shots = await _list(); } catch (_) { msg = 'קריאת הגלריה נכשלה'; return false; }
+    final byId = {for (final s in shots) s.a.id: s}, ss = <Shot>[];
+    for (final id in _sample!) { final s = byId[id]; if (s == null) { msg = kBenchMissing; notifyListeners(); return false; } ss.add(s); }
+    Analyzer.newScan();
+    final n = ss.length, res = List<({Map<String, dynamic> j, List<Int8List?> vs})?>.filled(n, null);
+    var fN = 0, fWorst = 0, fSlow = 0;
+    final unreg = _frames((ts) { for (final t in ts) { fN++; final us = t.totalSpan.inMicroseconds; if (us > fWorst) fWorst = us; if (us > 32000) fSlow++; } });
+    var rssMax = _rssNow(), next = 0; final start = _now();
+    Future<void> worker(int slot) async {
+      while (!_stop) { final i = next++; if (i >= n) return; res[i] = await _one(ss[i], r.cfg, slot); final m = _rssNow(); if (m > rssMax) rssMax = m; done++; notifyListeners(); }
+    }
+    try { await Future.wait([for (var w = 0; w < math.max(1, r.cfg.par); w++) worker(w)]); }
+    finally { try { unreg(); } catch (_) {} await Analyzer.closeExtra(); }
+    final end = _now();
+    if (_stop || res.any((x) => x == null)) return false;
+    // people: the run's embedded faces clustered at normal sensitivity; person id per face into the private file
+    final pe = People()..sens = 1; final keep = <List<int>>[]; // per photo: face indexes given to People, in order
+    for (var i = 0; i < n; i++) {
+      final vs = res[i]!.vs, fs = res[i]!.j['f'] as List, ks = <int>[], recs = <FaceRec>[];
+      for (var k = 0; k < vs.length; k++) { final v = vs[k]; if (v == null || v.length != 128) continue; ks.add(k); recs.add(FaceRec(b: [...(fs[k]['b'] as List<double>)], e: v, q: (fs[k]['w'] as double))); }
+      keep.add(ks); pe.add('$i', recs);
+    }
+    pe.finish();
+    final pv = [for (var i = 0; i < n; i++) [
+      for (var k = 0; k < res[i]!.vs.length; k++) if (res[i]!.vs[k] != null) {'f': k, 'e': base64Encode(res[i]!.vs[k]!.buffer.asUint8List(res[i]!.vs[k]!.offsetInBytes, res[i]!.vs[k]!.length)), 'p': keep[i].contains(k) ? (pe.face(faceKey('$i', keep[i].indexOf(k)))?.p ?? -1) : -1}]];
+    final t = Analyzer.timing;
+    final j = <String, dynamic>{'v': 1, 'name': r.name, 'phase': r.phase, 'cfg': r.cfg.toJson(), 'start': start, 'end': end, 'wallMs': end - start,
+      'timing': {'n': t.n, 'quickN': t.quickN, 'base': t.base, 'quick': t.quick, 'bigImg': t.bigImg, 'bigDet': t.bigDet, 'people': t.people},
+      'rssMax': rssMax, 'frames': {'n': fN, 'worstMs': fWorst / 1000, 'over32': fSlow}, 'people': pe.shown().length, 'photos': [for (final x in res) x!.j]};
+    try { await _put('${r.name}.private.json', {'v': 1, 'photos': pv}); await _put('${r.name}.json', j); } // the run file last: it existing means complete
+    catch (_) { msg = 'שמירת ההרצה נכשלה'; try { await _f('${r.name}.private.json').delete(); } catch (_) {} return false; }
+    _runs[r.name] = _Run.parse(j);
+    return true;
+  }
+
+  /// One photo: wall time of its own analyze call, its faces as found (eligible by the product's rule) and the vectors of the eligible ones (parallel to the faces).
+  /// Analysis false or thrown: err, no faces (af = analysis failed). Detection failed: err = the Shot's detection error. Timing deltas only with par 1 (they overlap otherwise).
+  Future<({Map<String, dynamic> j, List<Int8List?> vs})> _one(Shot s, DetCfg cfg, int slot) async {
+    List<RawFace>? raws; var w = 0, h = 0, quick = false; String? err; var af = false;
+    final t0 = Analyzer.timing, a = _now();
+    try {
+      final ok = await _analyze(s, cfg: cfg, slot: slot, onFaces: (r, ww, hh, q) { raws = r; w = ww; h = hh; quick = q; });
+      if (!ok) { err = 'analysis returned false'; af = true; } else if (s.detErr != null) { err = s.detErr; }
+    } catch (e) { err = errText(e); af = true; }
+    final ms = _now() - a, t1 = Analyzer.timing, one = cfg.par <= 1;
+    final rs = err == null ? (raws ?? const <RawFace>[]) : const <RawFace>[]; if (raws == null || err != null) { w = af ? 0 : s.dw; h = af ? 0 : s.dh; quick = false; }
+    final el = eligibleFaces(rs), recs = err == null ? (s.faceRecs ?? const <FaceRec>[]) : const <FaceRec>[], used = <int>{};
+    final fs = <Map<String, dynamic>>[], vs = <Int8List?>[];
+    for (final f in rs) {
+      final b = w > 0 && h > 0 ? normBox(f.l, f.t, f.r, f.b, w, h) : <double>[0, 0, 0, 0], e = el.contains(f);
+      fs.add({'b': b, 'w': f.r - f.l, 'el': e, 's': _fin(f.smile), 'e': _fin(f.eyes)});
+      Int8List? v; if (e) { for (var k = 0; k < recs.length; k++) { if (!used.contains(k) && listEquals(recs[k].b, b)) { used.add(k); v = recs[k].e; break; } } }
+      vs.add(v);
+    }
+    return (j: <String, dynamic>{'ms': ms, 'w': w, 'h': h, 'q': quick, 'err': err, 'af': af, 'sh': s.sharp, 'ex': s.expo, 'hs': s.hash, 't': s.date.millisecondsSinceEpoch ~/ 1000,
+      'tech': _fin(s.tech) ?? 0, 'sm': af ? null : _fin(s.smile), 'ey': af ? null : _fin(s.eyes),
+      'tq': one ? t1.quick - t0.quick : null, 'ti': one ? t1.bigImg - t0.bigImg : null, 'td': one ? t1.bigDet - t0.bigDet : null, 'tp': one ? t1.people - t0.people : null, 'f': fs}, vs: vs);
+  }
+
+  // ---- comparison ----
+
+  List<String> get _done => [for (final r in kBenchRuns) if (_runs.containsKey(r.name)) r.name];
+  ({List<List<double>> boxes, List<List<int?>> found}) _union(int i, List<String> names) => unionFaces([for (final nm in names) _runs[nm]!.ph[i]]);
+  /// Eligible in any run that found it.
+  bool _elU(int i, List<int?> row, List<String> names) { for (var r = 0; r < row.length; r++) { final k = row[r]; if (k != null && k >= 0 && _runs[names[r]]!.ph[i].faces[k].el) return true; } return false; }
+  /// The marks of photo [i] assigned to its union faces (best overlap first, IoU >= 0.4, each mark and face once): per union face its answer or null.
+  List<int?> _markIdx(int i, List<List<double>> boxes) {
+    final out = List<int?>.filled(boxes.length, null), c = <({int m, int u, double v})>[];
+    for (var m = 0; m < _marks.length; m++) { if (_marks[m].i != i) continue; for (var u = 0; u < boxes.length; u++) { final v = iou(_marks[m].b, boxes[u]); if (v >= 0.4) c.add((m: m, u: u, v: v)); } }
+    c.sort((x, y) { final d = y.v.compareTo(x.v); return d != 0 ? d : (x.m != y.m ? y.m.compareTo(x.m) : x.u.compareTo(y.u)); }); // equal overlap: the later mark wins
+    final usedM = <int>{}; for (final x in c) { if (usedM.contains(x.m) || out[x.u] != null) continue; usedM.add(x.m); out[x.u] = x.m; }
+    return out;
+  }
+
+  /// Disputed union faces over the finished runs: eligible in any run first, then by box width (normalised) descending, then photo and face; the first
+  /// [kBenchMarkCap] of them, without the ones already marked. face = index of the union face in its photo (stable while no run finishes).
+  List<({int photo, int face, List<double> box})> disputes() {
+    final names = _done, s = _sample; if (s == null || names.length < 2) return [];
+    final all = <({int photo, int face, List<double> box, bool el, bool marked})>[];
+    for (var i = 0; i < s.length; i++) {
+      final u = _union(i, names), mk = _markIdx(i, u.boxes);
+      for (var k = 0; k < u.boxes.length; k++) { if (disputed(u.found[k])) all.add((photo: i, face: k, box: u.boxes[k], el: _elU(i, u.found[k], names), marked: mk[k] != null)); }
+    }
+    all.sort((a, b) { if (a.el != b.el) return a.el ? -1 : 1; final c = (b.box[2] - b.box[0]).compareTo(a.box[2] - a.box[0]); if (c != 0) return c; return a.photo != b.photo ? a.photo.compareTo(b.photo) : a.face.compareTo(b.face); });
+    return [for (final d in all.take(kBenchMarkCap)) if (!d.marked) (photo: d.photo, face: d.face, box: d.box)];
+  }
+
+  Future<void> _saveMarks() => _put('marks.json', {'v': 1, 'm': [for (final m in _marks) {'i': m.i, 'b': m.b, 'v': m.v}]});
+
+  /// The owner's answer for union face [face] of photo [photo]: 'f' face, 'n' not a face, 'u' not sure. A face answered again keeps the newer answer.
+  Future<void> mark(int photo, int face, String v) async {
+    final names = _done; if (!const {'f', 'n', 'u'}.contains(v) || _sample == null || photo < 0 || photo >= _sample!.length || names.isEmpty) return;
+    final u = _union(photo, names); if (face < 0 || face >= u.boxes.length) return;
+    final old = _markIdx(photo, u.boxes)[face]; if (old != null) _marks.removeAt(old);
+    _marks.add((i: photo, b: u.boxes[face], v: v)); await _saveMarks(); notifyListeners();
+  }
+
+  Future<void> unmarkLast() async { if (_marks.isEmpty) return; _marks.removeLast(); await _saveMarks(); notifyListeners(); }
+
+  Future<void> setBest(int px) async { if (!kBenchSizes.contains(px)) return; bestPx = px; await _dir.create(recursive: true); await _put('best.json', {'v': 1, 'px': px}); notifyListeners(); }
+
+  Future<_Priv?> _priv(String name) async {
+    try {
+      final j = await _get('$name.private.json'); if (j is! Map) return null;
+      return [for (final p in j['photos'] as List) {for (final f in p as List) (f['f'] as num).toInt(): (e: f['e'] == null ? null : Int8List.fromList(base64Decode(f['e'] as String)), p: (f['p'] as num).toInt())}];
+    } catch (_) { return null; }
+  }
+
+  static int _shown(_Priv? pv) { if (pv == null) return 0; final c = <int, int>{}; for (final ph in pv) { for (final f in ph.values) { if (f.p >= 0) c[f.p] = (c[f.p] ?? 0) + 1; } } return c.values.where((x) => x >= kMinFaces).length; }
+
+  /// Aggregates only (see the export keys in the tests): written to pub/bench/export.json and logged between SMYBENCH-BEGIN and SMYBENCH-END.
+  Future<void> writeExport() async {
+    final names = _done, n = _sample?.length ?? 0, pvs = {for (final nm in names) nm: await _priv(nm)}, ri = names.indexOf(kBenchRef);
+    final us = [for (var i = 0; i < n; i++) _union(i, names)], mks = [for (var i = 0; i < n; i++) _markIdx(i, us[i].boxes)];
+    String? mv(int i, int u) { final m = mks[i][u]; return m == null ? null : _marks[m].v; }
+    final runs = <Map<String, dynamic>>[];
+    for (var r = 0; r < names.length; r++) {
+      final run = _runs[names[r]]!, j = run.j, ph = run.ph;
+      final o = <String, dynamic>{for (final k in ['name', 'phase', 'cfg', 'start', 'end', 'wallMs', 'timing', 'rssMax', 'frames']) k: j[k]};
+      o['people'] = _shown(pvs[names[r]]); o['n'] = ph.length; o['errors'] = ph.where((p) => p.err != null).length;
+      o['faces'] = ph.fold<int>(0, (a, p) => a + p.faces.length); o['eligible'] = ph.fold<int>(0, (a, p) => a + p.faces.where((f) => f.el).length);
+      o['ms'] = [for (final p in ph) p.ms]; o['qk'] = [for (final p in ph) p.quick]; o['fc'] = [for (final p in ph) p.faces.length]; o['ec'] = [for (final p in ph) p.faces.where((f) => f.el).length]; o['err'] = [for (final p in ph) p.err != null];
+      o['cmp'] = ri < 0 ? null : _cmp(r, ri, names, us, mv, pvs);
+      runs.add(o);
+    }
+    var disp = 0, marked = 0; final mc = {'f': 0, 'n': 0, 'u': 0};
+    for (var i = 0; i < n; i++) { for (var u = 0; u < us[i].boxes.length; u++) { if (!disputed(us[i].found[u])) continue; disp++; final v = mv(i, u); if (v != null) { marked++; mc[v] = mc[v]! + 1; } } }
+    final out = <String, dynamic>{'v': 1, 'photos': n, 'runs': runs, 'marks': {'disputed': disp, 'asked': math.min(disp, kBenchMarkCap), 'marked': marked, 'mf': mc['f'], 'mn': mc['n'], 'mu': mc['u']},
+      'dup': ri < 0 ? null : {'all': _dupSim(_runs[kBenchRef]!, pvs[kBenchRef], 2), 'g3': _dupSim(_runs[kBenchRef]!, pvs[kBenchRef], 3)}};
+    final text = jsonEncode(out);
+    _log('SMYBENCH-BEGIN'); for (var k = 0; k < text.length; k += 800) { _log(text.substring(k, math.min(text.length, k + 800))); } _log('SMYBENCH-END');
+    final p = pub;
+    if (p == null) { msg = 'התוצאות נכתבו ליומן בלבד'; notifyListeners(); return; }
+    try { final d = Directory('${p.path}/bench'); await d.create(recursive: true); final t = File('${d.path}/export.json.tmp'); await t.writeAsString(text, flush: true); await t.rename('${d.path}/export.json'); msg = 'התוצאות נשמרו'; }
+    catch (_) { msg = 'שמירת הייצוא נכשלה, התוצאות ביומן'; }
+    notifyListeners();
+  }
+
+  /// Run [r] against the reference [ri] over the union faces: counts, marks, person pairs and vector similarity of matched faces.
+  Map<String, dynamic> _cmp(int r, int ri, List<String> names, List<({List<List<double>> boxes, List<List<int?>> found})> us, String? Function(int, int) mv, Map<String, _Priv?> pvs) {
+    final run = _runs[names[r]]!, ref = _runs[names[ri]]!, pr = pvs[names[r]], p0 = pvs[names[ri]];
+    var found = 0, foundEl = 0, lost = 0, lostEl = 0, added = 0, addedEl = 0, missed = 0, missedEl = 0, fN = 0, fEl = 0, mF = 0, mFEl = 0, mN = 0, unm = 0;
+    final pa = <int>[], pb = <int>[], sims = <double>[];
+    for (var i = 0; i < us.length; i++) {
+      final ph = run.ph[i]; if (ph.err == null) { found += ph.faces.length; foundEl += ph.faces.where((f) => f.el).length; }
+      for (var u = 0; u < us[i].boxes.length; u++) {
+        final row = us[i].found[u], fr = row[r], f0 = row[ri]; if (fr == null) continue;
+        final elU = _elU(i, row, names), v = mv(i, u), rEl = fr >= 0 && ph.faces[fr].el;
+        if (v == 'f') { mF++; if (elU) mFEl++; if (fr < 0) { missed++; if (elU) missedEl++; } }
+        if (v == 'n') { mN++; if (fr >= 0) { fN++; if (rEl) fEl++; } }
+        if (v == null && disputed(row)) unm++;
+        if (f0 == null) continue;
+        final e0 = f0 >= 0 && ref.ph[i].faces[f0].el;
+        if (f0 >= 0 && fr < 0) { lost++; if (e0) lostEl++; }
+        if (f0 < 0 && fr >= 0) { added++; if (rEl) addedEl++; }
+        if (f0 >= 0 && fr >= 0) {
+          final a = p0?[i][f0], b = pr?[i][fr];
+          if (e0 && rEl) { pa.add(a?.p ?? -1); pb.add(b?.p ?? -1); }
+          if (a?.e != null && b?.e != null) sims.add(sim(a!.e!, b!.e!));
+        }
+      }
+    }
+    sims.sort(); final mean = sims.isEmpty ? null : sims.reduce((x, y) => x + y) / sims.length, p10 = sims.isEmpty ? null : sims[math.max(0, (sims.length * 0.1).ceil() - 1)];
+    return {'found': found, 'foundEl': foundEl, 'lost': lost, 'lostEl': lostEl, 'added': added, 'addedEl': addedEl, 'missed': missed, 'missedEl': missedEl, 'falseN': fN, 'falseEl': fEl,
+      'markedF': mF, 'markedFEl': mFEl, 'markedN': mN, 'unmarked': unm, 'pairN': pa.length, 'pairChange': pairChange(pa, pb), 'simN': sims.length, 'simMean': mean, 'simP10': p10};
+  }
+
+  /// Duplicate skipping simulated on the reference: groups of [minG] or more photos by [dupKeepers] (photos whose analysis failed are left out); every photo but
+  /// the keeper (by sharpness and exposure) is skipped. Saved time = the skipped photos' quick pass, large image, detection and embedding (null when unknown).
+  /// differ: groups whose keeper is not the product's (highest tech); worse: of those, the skip keeper has lower eyes or smile (unknown counts as lower).
+  /// peopleLose / peopleUnder3: people with 3 faces or more in the reference that lose faces / drop under 3 when the skipped photos' faces are removed.
+  Map<String, dynamic> _dupSim(_Run ref, _Priv? pv, int minG) {
+    final ok = [for (var i = 0; i < ref.ph.length; i++) if (!ref.af[i]) i], kp = dupKeepers([for (final i in ok) ref.ph[i]]);
+    final gs = <int, List<int>>{}; for (var x = 0; x < ok.length; x++) { (gs[ok[kp[x]]] ??= []).add(ok[x]); }
+    final skipped = <int>{}; var groups = 0, differ = 0, worse = 0; int? saved = 0, savedBig = 0;
+    for (final e in gs.entries) {
+      if (e.value.length < minG) continue; groups++;
+      final k = e.key; for (final i in e.value) { if (i == k) continue; skipped.add(i); final s = ref.saved[i], sb = ref.savedBig[i]; saved = saved == null || s == null ? null : saved + s; savedBig = savedBig == null || sb == null ? null : savedBig + sb; }
+      var prod = e.value.first; for (final i in e.value) { if (ref.tech[i] > ref.tech[prod] || (ref.tech[i] == ref.tech[prod] && i < prod)) prod = i; }
+      if (prod != k) { differ++; if ((ref.ey[k] ?? -1) < (ref.ey[prod] ?? -1) || (ref.sm[k] ?? -1) < (ref.sm[prod] ?? -1)) worse++; }
+    }
+    var lose = 0, under = 0;
+    if (pv != null) {
+      final all = <int, int>{}, gone = <int, int>{};
+      for (var i = 0; i < pv.length; i++) { for (final f in pv[i].values) { if (f.p < 0) continue; all[f.p] = (all[f.p] ?? 0) + 1; if (skipped.contains(i)) gone[f.p] = (gone[f.p] ?? 0) + 1; } }
+      for (final e in all.entries) { if (e.value < kMinFaces) continue; final g = gone[e.key] ?? 0; if (g > 0) lose++; if (e.value - g < kMinFaces) under++; }
+    }
+    return {'groups': groups, 'skipped': skipped.length, 'savedMs': saved, 'savedBigMs': savedBig, 'differ': differ, 'worse': worse, 'peopleLose': pv == null ? null : lose, 'peopleUnder3': pv == null ? null : under};
+  }
+}
