@@ -1,6 +1,7 @@
 // On-device scan cache (pure Dart: no Flutter, no plugins) and the delta scan planner.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 /// 4 (0.11.2): faces measured on the large detection image (kDetectPx in analyzer.dart) in accurate mode, and the detection outcome kept per photo.
 const int kAnalysisVersion = 4;
@@ -126,12 +127,15 @@ class ScanCache {
   /// Writes the current data (as it is when this write starts) to a temp file, then renames it over the cache file. Saves run one after the other, never overlapping on the temp file.
   Future<void> save() => _pending = _pending.then((_) => _write());
 
+  /// Encoding and file write run in another isolate: with 20,000 records the encoding alone took 99-150 ms on the development Mac (test in cache_test.dart), more on a phone,
+  /// and a save runs every 20 s of a scan. The isolate gets copies taken now (the records are immutable; the maps and the last run are copied), so later changes do not reach this write.
   Future<void> _write() async {
     try {
-      final data = jsonEncode({'v': 1, 'an': kAnalysisVersion, 't': since, 'shots': {for (final e in _shots.entries) e.key: e.value.toJson()}, 'ranks': {for (final e in _ranks.entries) e.key: e.value.toJson()}, 'fails': {for (final e in _fails.entries) e.key: [e.value.$1, e.value.$2]}, if (pruneBlocked > 0) 'pb': pruneBlocked, 'last': last?.toJson()});
-      final tmp = File('$path.tmp');
-      await tmp.writeAsString(data, flush: true);
-      await tmp.rename(path);
+      final shots = Map.of(_shots), ranks = Map.of(_ranks), fails = Map.of(_fails), t = since, pb = pruneBlocked, last = this.last?.toJson(), p = path;
+      await Isolate.run(() {
+        final data = jsonEncode({'v': 1, 'an': kAnalysisVersion, 't': t, 'shots': {for (final e in shots.entries) e.key: e.value.toJson()}, 'ranks': {for (final e in ranks.entries) e.key: e.value.toJson()}, 'fails': {for (final e in fails.entries) e.key: [e.value.$1, e.value.$2]}, if (pb > 0) 'pb': pb, 'last': last});
+        final tmp = File('$p.tmp'); tmp.writeAsStringSync(data, flush: true); tmp.renameSync(p);
+      });
     } catch (_) {}
   }
 
