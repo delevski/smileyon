@@ -114,6 +114,15 @@ void main() {
     expect(t.widget<BrandButton>(find.byKey(const ValueKey('bench-newsample'))).onTap, isNull); expect(t.widget<BrandButton>(find.byKey(const ValueKey('bench-p3'))).onTap, isNull);
   });
 
+  testWidgets('while the sample is being replaced every action button is disabled and the line says so', (t) async {
+    phoneView(t); final fb = FakeBench()..p1 = true..fin = []; fb.bestPx = 1280;
+    await t.pumpWidget(hostScreen(BenchScreen(bench: fb))); await t.pumpAndSettle();
+    fb.replacing = true; fb.notifyListeners(); await t.pumpAndSettle(); expect(find.text('מחליף את המדגם...'), findsOneWidget);
+    for (final k in ['bench-p1', 'bench-p2', 'bench-p3', 'bench-newsample', 'bench-mark', 'bench-export']) { expect(t.widget<BrandButton>(find.byKey(ValueKey(k))).onTap, isNull, reason: k); }
+    fb.replacing = false; fb.notifyListeners(); await t.pumpAndSettle(); expect(find.text('מחליף את המדגם...'), findsNothing);
+    expect(t.widget<BrandButton>(find.byKey(const ValueKey('bench-p3'))).onTap, isNotNull); expect(t.widget<BrandButton>(find.byKey(const ValueKey('bench-p1'))).onTap, isNotNull);
+  });
+
   testWidgets('phase 2 is disabled until a best size is chosen', (t) async {
     phoneView(t); final fb = FakeBench()..p1 = true..fin = [];
     await t.pumpWidget(hostScreen(BenchScreen(bench: fb))); await t.pumpAndSettle();

@@ -65,7 +65,7 @@ class _BenchBodyState extends State<_BenchBody> {
         final at = run ? '${b.runPos}|${b.runName}' : null; if (at == null || at != _at) { _fin = b.finished; _p1 = b.phase1Done; } _at = at;
         final pDone = pp == null || pp.done(), pOk = pp == null || pp.ok();
         final p2Why = b.bestPx == null ? kBenchNoBest : (!_p1 ? kBenchNeedP1 : null);
-        final idle = s != null && !run, go = idle && pDone, nDisp = idle ? b.disputes().length : null; // not counted during a run: the comparison would cost time inside the measurement
+        final rep = b.replacing, idle = s != null && !run && !rep, go = idle && pDone, nDisp = idle ? b.disputes().length : null; // not counted during a run: the comparison would cost time inside the measurement
         Widget line(String t, {Key? key, Color? color}) => Padding(padding: const EdgeInsets.only(top: 8), child: Text(t, key: key, style: tx(14, h: 1.4, color: color)));
         return PopScope(canPop: !run, onPopInvokedWithResult: (did, _) { if (!did && b.running) _askStop(c); }, child: _page([
           _head(c, 'מדידת מהירות הסריקה'),
@@ -73,6 +73,7 @@ class _BenchBodyState extends State<_BenchBody> {
           if (s != null && b.msg.isNotEmpty) line(b.msg, key: const ValueKey('bench-msg'), color: kInk),
           if (b.otherSample && b.msg != kBenchForeign) line(kBenchForeign, key: const ValueKey('bench-foreign'), color: kInk),
           if (!pDone) line(kBenchWaitPeople, key: const ValueKey('bench-people'), color: mut) else if (!pOk) line(kBenchNoPeople, key: const ValueKey('bench-people'), color: mut),
+          if (rep) line(kBenchReplacing, key: const ValueKey('bench-replacing'), color: kInk),
           if (run) Panel(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('הרצה ${b.runPos} מתוך ${b.runCnt} · ${b.runName ?? ''}', style: tx(15, w: 700)),
             const SizedBox(height: 8), LinearProgressIndicator(value: b.total <= 0 ? 0 : b.done / b.total, minHeight: 6, borderRadius: BorderRadius.circular(99)),

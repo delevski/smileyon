@@ -53,6 +53,10 @@ const String kBenchNeedP1 = 'קודם השלימו את כל הרצות שלב 1
 const String kBenchLocked = 'אי אפשר לשנות את הגודל אחרי שהרצות שלב 2 התחילו';
 const String kBenchLeft = 'המדידה הושהתה כי האפליקציה יצאה מהמסך. ההרצה שנקטעה תתחיל מחדש';
 const String kBenchNoLarge = 'אין בגלריה מספיק תמונות גדולות לבניית המדגם';
+const String kBenchReplacing = 'מחליף את המדגם...';
+const String kBenchSwapFailed = 'החלפת המדגם נכשלה';
+const String kBenchNoSampleFile = 'קובץ המדגם חסר, אי אפשר להמשיך';
+const String kBenchReplaced = 'המדגם הוחלף';
 const String kBenchForeign = 'נמצאו הרצות ממדגם אחר, הן לא ייכללו';
 
 /// The sample's identity in the run files: 64-bit FNV-1a over the ids (UTF-8, one per line), as 16 hex digits. The hash only, never an id.
@@ -101,6 +105,8 @@ class Bench extends ChangeNotifier {
 
   /// [cooling]: in the cool-down or waiting (for the hold file or for the app to be in front) before a run; [coolSec]: seconds waited so far in it.
   /// [runPos] of [runCnt]: the run in progress among those this [runQueue] call runs.
+  /// [newSample] is in progress: every other action is refused until it ends.
+  bool replacing = false;
   bool running = false, cooling = false; String? runName; int done = 0, total = 0, runPos = 0, runCnt = 0, coolSec = 0; String msg = '';
   int? bestPx;
   List<String>? _sample; String? _hash; int? _min; final Map<String, _Run> _runs = {}; final Set<String> _other = {}; List<_Mark> _marks = []; bool _stop = false; String _why = '';
@@ -162,6 +168,7 @@ class Bench extends ChangeNotifier {
       final sj = await _get('sample.json');
       if (sj is Map) { _sample = [for (final x in sj['ids'] as List) x as String]; _min = (sj['min'] as num?)?.toInt(); }
       else {
+        await for (final f in _dir.list()) { if (f is File && f.path.endsWith('.json')) { msg = kBenchNoSampleFile; return false; } } // run, marks or best files without their sample: never start another sample over them
         final all = await _list(); final ids = all.length < 200 ? null : pickSample([for (final s in all) (id: s.a.id, date: s.date)]);
         if (ids == null) { msg = all.length < 200 ? kBenchTooFew : 'אין בגלריה מספיק תמונות רצופות לבניית המדגם'; return false; }
         await _put('sample.json', {'v': 1, 'ids': ids}); _sample = ids;
@@ -184,7 +191,8 @@ class Bench extends ChangeNotifier {
   /// marks, run files, private files, files of other samples) into bench/old-<its hash>[-2...] (renamed, never deleted); export.json is not touched. False with
   /// [msg], and nothing on disk changed, while a run is in progress, without full access, or with too few large photos.
   Future<bool> newSample({int minShort = 2000}) async {
-    if (running) { msg = 'אי אפשר להחליף את המדגם באמצע הרצה'; notifyListeners(); return false; }
+    if (running || replacing) { msg = replacing ? kBenchReplacing : 'אי אפשר להחליף את המדגם באמצע הרצה'; notifyListeners(); return false; }
+    replacing = true; msg = ''; notifyListeners();
     try {
       if (!await _full()) { msg = kBenchNeedFull; notifyListeners(); return false; }
       final all = [for (final s in await _list()) if (math.min(s.a.width, s.a.height) >= minShort) s];
@@ -196,18 +204,19 @@ class Bench extends ChangeNotifier {
         final sj = await _get('sample.json'); final h = _hash ?? (sj is Map ? sampleHash([for (final x in sj['ids'] as List) x as String]) : 'unknown');
         var d = Directory('${_dir.path}/old-$h'), n = 2; while (await d.exists()) { d = Directory('${_dir.path}/old-$h-${n++}'); }
         await d.create();
+        files.sort((a, b) => (a.path.endsWith('/sample.json') ? 1 : 0) - (b.path.endsWith('/sample.json') ? 1 : 0)); // sample.json last
         for (final f in files) { await f.rename('${d.path}/${f.uri.pathSegments.last}'); }
       }
       await _put('sample.json', {'v': 1, 'ids': ids, 'min': minShort});
-      _runs.clear(); _other.clear(); _marks = []; _oldMarks = false; _oldBest = false; bestPx = null; _sample = ids; _hash = sampleHash(ids); _min = minShort; msg = '';
+      _runs.clear(); _other.clear(); _marks = []; _oldMarks = false; _oldBest = false; bestPx = null; _sample = ids; _hash = sampleHash(ids); _min = minShort; msg = kBenchReplaced;
       return true;
-    } catch (_) { msg = 'החלפת המדגם נכשלה'; return false; }
-    finally { notifyListeners(); }
+    } catch (_) { _runs.clear(); _other.clear(); _marks = []; _oldMarks = false; _oldBest = false; bestPx = null; _sample = null; _hash = null; _min = null; msg = kBenchSwapFailed; return false; }
+    finally { replacing = false; notifyListeners(); }
   }
 
   /// Runs every unfinished run of [phase] in order, each after the cool-down and while no hold file exists. Stops at the first run that cannot complete.
   Future<void> runQueue(int phase) async {
-    if (running) return;
+    if (running || replacing) return;
     if (_sample == null && !await prepare()) return;
     if (phase == 2 && !phase1Done) { msg = kBenchNeedP1; notifyListeners(); return; }
     if (phase == 2 && bestPx == null) { msg = kBenchNoBest; notifyListeners(); return; }
@@ -350,7 +359,7 @@ class Bench extends ChangeNotifier {
   /// and attached to union faces by IoU >= 0.4, like every stored mark, so a run finishing in between cannot move it to another face. A face answered again
   /// (the mark attached to the same union face, or with no such face, a mark of the photo overlapping the box at IoU >= 0.4) keeps the newer answer.
   Future<void> mark(int photo, List<double> box, String v) async {
-    final names = _done; if (!const {'f', 'n', 'u'}.contains(v) || _sample == null || photo < 0 || photo >= _sample!.length || names.isEmpty || box.length != 4) return;
+    final names = _done; if (replacing || !const {'f', 'n', 'u'}.contains(v) || _sample == null || photo < 0 || photo >= _sample!.length || names.isEmpty || box.length != 4) return;
     final u = _union(photo, names); var best = -1; var bv = 0.4;
     for (var k = 0; k < u.boxes.length; k++) { final x = iou(box, u.boxes[k]); if (x >= bv) { bv = x; best = k; } }
     int? old = best >= 0 ? _markIdx(photo, u.boxes)[best] : null;
@@ -359,12 +368,12 @@ class Bench extends ChangeNotifier {
     _marks.add((i: photo, b: [...box], v: v)); await _saveMarks(); notifyListeners();
   }
 
-  Future<void> unmarkLast() async { if (_marks.isEmpty) return; _marks.removeLast(); await _saveMarks(); notifyListeners(); }
+  Future<void> unmarkLast() async { if (_marks.isEmpty || replacing) return; _marks.removeLast(); await _saveMarks(); notifyListeners(); }
 
   /// Sets the size phase 2 runs at. Refused ([msg]) before every phase-1 run is complete, and once any '-B' run file exists (a finished phase-2 run would
   /// otherwise be compared with runs at another size); asking again for the current size is not a change and returns normally.
   Future<void> setBest(int px) async {
-    if (!kBenchSizes.contains(px)) return;
+    if (!kBenchSizes.contains(px) || replacing) return;
     if (px == bestPx) { msg = ''; notifyListeners(); return; }
     if (!phase1Done) { msg = kBenchNeedP1; notifyListeners(); return; }
     if (kBenchRuns.any((r) => r.name.endsWith('-B') && _has(r.name))) { msg = kBenchLocked; notifyListeners(); return; }
@@ -401,6 +410,7 @@ class Bench extends ChangeNotifier {
   /// - duplicate simulation (dup): an unknown smile or eyes value counts as lower than any measured one when comparing the two keepers ('worse').
   /// - noVec = photos with a result and at least one eligible face whose analysis gave no face records (Shot.faceRecs null).
   Future<void> writeExport() async {
+    if (replacing) return;
     final names = _done, n = _sample?.length ?? 0, pvs = {for (final nm in names) nm: await _priv(nm)}, ri = names.indexOf(kBenchRef);
     final us = [for (var i = 0; i < n; i++) _union(i, names)], mks = [for (var i = 0; i < n; i++) _markIdx(i, us[i].boxes)];
     String? mv(int i, int u) { final m = mks[i][u]; return m == null ? null : _marks[m].v; }

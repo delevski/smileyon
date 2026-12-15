@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -119,7 +120,7 @@ void main() {
     final old = e.b.sample!, h = sampleHash(old), dir = '${e.priv.path}/bench'; File('$dir/ref-x.other.json').writeAsStringSync('{}'); File('${e.pub.path}/export.json').writeAsStringSync('{"x":1}');
     expect(File('$dir/best.json').existsSync(), true);
     expect(await e.b.newSample(), true);
-    expect(e.b.sample!.length, 200); expect(e.b.sampleMin, 2000); expect(e.b.bestPx, null); expect(e.b.finished, isEmpty); expect(e.b.foreign, isEmpty); expect(e.b.msg, ''); expect(e.b.answered, 0); expect(e.b.otherSample, false);
+    expect(e.b.sample!.length, 200); expect(e.b.sampleMin, 2000); expect(e.b.bestPx, null); expect(e.b.finished, isEmpty); expect(e.b.foreign, isEmpty); expect(e.b.msg, 'המדגם הוחלף'); expect(e.b.answered, 0); expect(e.b.otherSample, false);
     final nj = jsonDecode(File('$dir/sample.json').readAsStringSync()) as Map; expect(nj['min'], 2000); expect(nj['v'], 1); expect((nj['ids'] as List).length, 200);
     expect(File('$dir/ref-a.json').existsSync(), false); expect(File('$dir/best.json').existsSync(), false);
     for (final n in ['ref-a.json', 'ref-a.private.json', 'ref-b.json', 'sample.json', 'best.json', 'ref-x.other.json']) { expect(File('$dir/old-$h/$n').existsSync(), true, reason: n); }
@@ -150,6 +151,30 @@ void main() {
     expect(Directory('${e.priv.path}/bench').listSync().whereType<Directory>(), isEmpty); expect(b.finished, phase1);
     e.dispose(); e = Env(full: false); expect(await e.b.newSample(), false); expect(e.b.msg, kBenchNeedFull);
     e.dispose(); e = Env(); e.gallery = [for (final s in e.gallery) Shot(AssetEntity(id: s.a.id, typeInt: 1, width: 2100, height: 4000), s.date)]; expect(await e.b.newSample(), true);
+  });
+
+  test('newSample holds the replacing flag: while the listing is open every action is refused and nothing is written; success says so', () async {
+    e = Env(); await e.b.prepare(); await e.b.runQueue(1); final gate = Completer<void>(); final before = snap(e.priv);
+    final b = Bench(priv: e.priv, pub: e.pub, analyze: e.fake, list: () async { await gate.future; return [...e.gallery]; }, nowMs: () => 1, rss: () => 1, coolMs: 0, full: () async => true, frames: (cb) => () {}, wait: (d) async {}, log: (_) {});
+    e.b = b; await b.prepare(); final f = b.newSample(); await Future<void>.delayed(Duration.zero);
+    expect(b.replacing, true);
+    await b.runQueue(3); expect(b.running, false); expect(e.calls.where((c) => c.run == 'ref-d'), isEmpty);
+    await b.setBest(1280); await b.writeExport(); await b.mark(0, [0, 0, 1, 1], 'f'); expect(await b.newSample(), false);
+    expect(snap(e.priv), before); expect(File('${e.pub.path}/export.json').existsSync(), false);
+    gate.complete(); expect(await f, true); expect(b.replacing, false); expect(b.msg, 'המדגם הוחלף'); expect(b.sampleMin, 2000);
+  });
+
+  test('a failure while replacing resets the memory; prepare then refuses to start another sample over run files without sample.json', () async {
+    e = Env(); await e.b.prepare(); await e.b.runQueue(1); final dir = '${e.priv.path}/bench', h = sampleHash(e.b.sample!);
+    Directory('$dir/sample.json.tmp').createSync(); // the final write of the new sample.json cannot succeed
+    expect(await e.b.newSample(), false); expect(e.b.msg, 'החלפת המדגם נכשלה'); expect(e.b.replacing, false);
+    expect(e.b.sample, null); expect(e.b.finished, isEmpty); expect(e.b.bestPx, null); expect(e.b.sampleMin, null);
+    expect(File('$dir/old-$h/sample.json').existsSync(), true); expect(File('$dir/old-$h/ref-a.json').existsSync(), true); expect(File('$dir/sample.json').existsSync(), false);
+    Directory('$dir/sample.json.tmp').deleteSync(); expect(await e.b.prepare(), true); expect(e.b.sample!.length, 200); // nothing of the old runs is left in bench/
+    // run files but no sample.json: refused, files untouched
+    e.dispose(); e = Env(); await e.b.prepare(); await e.b.runQueue(1);
+    File('${e.priv.path}/bench/sample.json').deleteSync(); final before = snap(e.priv);
+    final b2 = e.fresh(); expect(await b2.prepare(), false); expect(b2.msg, 'קובץ המדגם חסר, אי אפשר להמשיך'); expect(b2.sample, null); expect(snap(e.priv), before);
   });
 
   test('a queue phase writes one complete file per run and skips finished runs on the next call', () async {
