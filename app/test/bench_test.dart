@@ -93,9 +93,63 @@ void main() {
 
   test('kBenchRuns is the planned queue', () {
     e = Env();
-    expect([for (final r in kBenchRuns) r.name], [...phase1, 'mf04-B', 'fast-B', 'noquick-B', 'p2-B', 'p3-B', 'ref-c']);
+    expect([for (final r in kBenchRuns) r.name], [...phase1, 'mf04-B', 'fast-B', 'noquick-B', 'p2-B', 'p3-B', 'ref-c', 'noquick-p2', 'p2-c', 'noquick-c', 'ref-d']);
     final m = {for (final r in kBenchRuns) r.name: r};
     expect([m['s1280']!.cfg.px, m['noquick-2048']!.cfg.quickPass, m['p3-2048']!.cfg.par, m['mf04-B']!.cfg.minFace, m['fast-B']!.cfg.accurate, m['ref-c']!.phase], [1280, false, 3, 0.04, false, 2]);
+  });
+
+  test('phase 3: planned has ref-a first only while it is missing; runQueue(3) needs no phase 1 and no best size', () async {
+    e = Env(); await e.b.prepare();
+    expect([for (final r in e.b.planned(3)) r.name], ['ref-a', 'noquick-p2', 'p2-c', 'noquick-c', 'ref-d']);
+    expect(e.b.planned(3).first.phase, 1);
+    final m = {for (final r in kBenchRuns) r.name: r};
+    expect([m['noquick-p2']!.cfg.quickPass, m['noquick-p2']!.cfg.par, m['p2-c']!.cfg.par, m['p2-c']!.cfg.quickPass, m['noquick-c']!.cfg.quickPass, m['noquick-c']!.cfg.par, m['ref-d']!.cfg.par, m['ref-d']!.phase], [false, 2, 2, true, false, 1, 1, 3]);
+    expect(e.b.phase1Done, false); expect(e.b.bestPx, null);
+    await e.b.runQueue(3);
+    expect(e.b.finished, containsAll(['ref-a', 'noquick-p2', 'p2-c', 'noquick-c', 'ref-d'])); expect(e.b.msg, 'השלב הסתיים');
+    expect(e.runJson('ref-a')['phase'], 1); expect(e.runJson('p2-c')['phase'], 3);
+    expect([for (final r in e.b.planned(3)) r.name], ['noquick-p2', 'p2-c', 'noquick-c', 'ref-d']);
+    expect(e.b.planned(1).any((r) => r.name == 'ref-d'), false);
+  });
+
+  Map<String, Object?> snap(Directory d) => {for (final f in d.listSync(recursive: true).whereType<File>()) f.path: f.readAsStringSync()};
+
+  test('newSample moves every file of the current sample to bench/old-<hash>, writes a large sample and resets the state', () async {
+    e = Env(); await e.b.prepare(); await e.b.runQueue(1); await e.b.setBest(1280);
+    final old = e.b.sample!, h = sampleHash(old), dir = '${e.priv.path}/bench'; File('$dir/ref-x.other.json').writeAsStringSync('{}'); File('${e.pub.path}/export.json').writeAsStringSync('{"x":1}');
+    expect(File('$dir/best.json').existsSync(), true);
+    expect(await e.b.newSample(), true);
+    expect(e.b.sample!.length, 200); expect(e.b.sampleMin, 2000); expect(e.b.bestPx, null); expect(e.b.finished, isEmpty); expect(e.b.foreign, isEmpty); expect(e.b.msg, ''); expect(e.b.answered, 0); expect(e.b.otherSample, false);
+    final nj = jsonDecode(File('$dir/sample.json').readAsStringSync()) as Map; expect(nj['min'], 2000); expect(nj['v'], 1); expect((nj['ids'] as List).length, 200);
+    expect(File('$dir/ref-a.json').existsSync(), false); expect(File('$dir/best.json').existsSync(), false);
+    for (final n in ['ref-a.json', 'ref-a.private.json', 'ref-b.json', 'sample.json', 'best.json', 'ref-x.other.json']) { expect(File('$dir/old-$h/$n').existsSync(), true, reason: n); }
+    expect((jsonDecode(File('$dir/old-$h/sample.json').readAsStringSync()) as Map)['ids'], old);
+    expect(File('${e.pub.path}/export.json').readAsStringSync(), '{"x":1}');
+    // names are free again: a fresh Bench sees the new sample and no runs; the planned phase 3 starts with ref-a
+    final b2 = e.fresh(); expect(await b2.prepare(), true); expect(b2.sampleMin, 2000); expect(b2.finished, isEmpty); expect(b2.otherSample, false); expect(b2.planned(3).first.name, 'ref-a');
+    // a second replacement whose old hash folder exists gets -2
+    await b2.runQueue(3); final h2 = sampleHash(b2.sample!); Directory('$dir/old-$h2').createSync();
+    expect(await b2.newSample(), true); expect(Directory('$dir/old-$h2-2').existsSync(), true); expect(File('$dir/old-$h2-2/ref-a.json').existsSync(), true);
+  });
+
+  test('newSample with too few large photos changes nothing on disk', () async {
+    e = Env(); await e.b.prepare(); await e.b.runQueue(1); final before = snap(e.priv), sm = e.b.sample, fin = e.b.finished;
+    e.gallery = [for (final s in e.gallery) Shot(AssetEntity(id: s.a.id, typeInt: 1, width: 4000, height: 1999), s.date)];
+    expect(await e.b.newSample(), false); expect(e.b.msg, kBenchNoLarge); expect(e.b.msg, 'אין בגלריה מספיק תמונות גדולות לבניית המדגם');
+    expect(snap(e.priv), before); expect(e.b.sample, sm); expect(e.b.finished, fin); expect(e.b.sampleMin, null);
+    // fewer than 200 candidates (only some are large)
+    final g = [...e.gallery]; e.gallery = [for (var i = 0; i < g.length; i++) Shot(AssetEntity(id: g[i].a.id, typeInt: 1, width: i < 150 ? 4000 : 800, height: 3000), g[i].date)];
+    expect(await e.b.newSample(), false); expect(snap(e.priv), before);
+    expect(await e.b.newSample(minShort: 3001), false); expect(snap(e.priv), before);
+  });
+
+  test('newSample is refused while a run is in progress and without full access; orientation does not matter', () async {
+    e = Env(); await e.b.prepare(); final b = e.b; var r = true; var m = '';
+    e.hook = (run, i) { if (i == 3 && b.running) { e.hook = null; b.newSample().then((v) { r = v; m = b.msg; }); } return null; };
+    await b.runQueue(1); expect(r, false); expect(m, isNotEmpty); expect(b.sampleMin, null); expect(b.sample!.length, 200);
+    expect(Directory('${e.priv.path}/bench').listSync().whereType<Directory>(), isEmpty); expect(b.finished, phase1);
+    e.dispose(); e = Env(full: false); expect(await e.b.newSample(), false); expect(e.b.msg, kBenchNeedFull);
+    e.dispose(); e = Env(); e.gallery = [for (final s in e.gallery) Shot(AssetEntity(id: s.a.id, typeInt: 1, width: 2100, height: 4000), s.date)]; expect(await e.b.newSample(), true);
   });
 
   test('a queue phase writes one complete file per run and skips finished runs on the next call', () async {

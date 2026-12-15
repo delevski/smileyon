@@ -56,6 +56,9 @@ class _BenchBodyState extends State<_BenchBody> {
   void _askStop(BuildContext context) => showDialog<void>(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('לעצור את המדידה?', style: dx(22, color: kInk, h: 1.25)),
       actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('המשיכו', style: dx(16, color: kInk))), TextButton(onPressed: () { Navigator.pop(c); widget.bench.stop(); Navigator.of(context).pop(); }, child: Text('עצרו', style: dx(16, color: kBad)))])));
 
+  void _askNew(BuildContext context) => showDialog<void>(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('להחליף את המדגם? ההרצות הקיימות יישמרו בצד ולא ייכללו בייצוא', style: dx(22, color: kInk, h: 1.25)),
+      actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('ביטול', style: dx(16, color: kInk))), TextButton(onPressed: () { Navigator.pop(c); widget.bench.newSample(); }, child: Text('החליפו', style: dx(16, color: kBad)))])));
+
   @override
   Widget build(BuildContext context) { final pp = widget.people; return ListenableBuilder(listenable: Listenable.merge([widget.bench, if (pp != null) pp.on]), builder: (c, _) {
         final b = widget.bench, s = b.sample, run = b.running, mut = kInk.withValues(alpha: 0.62);
@@ -66,7 +69,7 @@ class _BenchBodyState extends State<_BenchBody> {
         Widget line(String t, {Key? key, Color? color}) => Padding(padding: const EdgeInsets.only(top: 8), child: Text(t, key: key, style: tx(14, h: 1.4, color: color)));
         return PopScope(canPop: !run, onPopInvokedWithResult: (did, _) { if (!did && b.running) _askStop(c); }, child: _page([
           _head(c, 'מדידת מהירות הסריקה'),
-          line(s != null ? 'המדגם: ${s.length} תמונות' : (b.msg.isNotEmpty ? b.msg : 'מכין את המדגם...'), key: const ValueKey('bench-sample')),
+          line(s != null ? (b.sampleMin != null ? 'מדגם: ${s.length} תמונות גדולות (צד קצר מ-${b.sampleMin} פיקסלים)' : 'המדגם: ${s.length} תמונות') : (b.msg.isNotEmpty ? b.msg : 'מכין את המדגם...'), key: const ValueKey('bench-sample')),
           if (s != null && b.msg.isNotEmpty) line(b.msg, key: const ValueKey('bench-msg'), color: kInk),
           if (b.otherSample && b.msg != kBenchForeign) line(kBenchForeign, key: const ValueKey('bench-foreign'), color: kInk),
           if (!pDone) line(kBenchWaitPeople, key: const ValueKey('bench-people'), color: mut) else if (!pOk) line(kBenchNoPeople, key: const ValueKey('bench-people'), color: mut),
@@ -81,6 +84,10 @@ class _BenchBodyState extends State<_BenchBody> {
           const SizedBox(height: 10),
           BrandButton('הריצו את שלב 2', key: const ValueKey('bench-p2'), icon: Icons.play_arrow_rounded, onTap: go && p2Why == null ? () => b.runQueue(2) : null),
           if (p2Why != null) line(p2Why, color: mut),
+          const SizedBox(height: 10),
+          BrandButton('הריצו את שלב 3 (אימות)', key: const ValueKey('bench-p3'), icon: Icons.play_arrow_rounded, onTap: go ? () => b.runQueue(3) : null),
+          const SizedBox(height: 10),
+          BrandButton('מדגם חדש: תמונות גדולות', key: const ValueKey('bench-newsample'), ghost: true, icon: Icons.photo_library_rounded, onTap: idle ? () => _askNew(c) : null),
           const SizedBox(height: 10),
           BrandButton(b.stopping ? 'עוצרים...' : 'עצרו', key: const ValueKey('bench-stop'), ghost: true, icon: Icons.stop_rounded, onTap: run && !b.stopping ? b.stop : null),
           const SizedBox(height: 18),

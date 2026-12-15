@@ -36,6 +36,9 @@ class FakeBench extends Bench {
   @override List<({int photo, int face, List<double> box})> disputes() => [...disp];
   @override Future<bool> prepare() async { calls.add('prepare'); await Future<void>.delayed(Duration.zero); if (prepFail != null) { msg = prepFail!; fakeSample = null; } notifyListeners(); return fakeSample != null; }
   @override Future<void> runQueue(int phase) async => calls.add('run:$phase');
+  int? fakeMin;
+  @override int? get sampleMin => fakeMin;
+  @override Future<bool> newSample({int minShort = 2000}) async { calls.add('newsample:$minShort'); return true; }
   @override void stop([String why = '']) { calls.add('stop'); if (running) fakeStopping = true; notifyListeners(); }
   @override Future<void> mark(int photo, List<double> box, String v) async { calls.add('mark:$photo:${box.join(',')}:$v'); _answered.add(disp.removeAt(0)); notifyListeners(); }
   @override Future<void> unmarkLast() async { calls.add('undo'); if (_answered.isNotEmpty) disp.insert(0, _answered.removeLast()); notifyListeners(); }
@@ -92,6 +95,23 @@ void main() {
     st..demoLive = false..busy = true..notifyListeners(); await t.pump();
     await t.longPress(find.byKey(const ValueKey('bench-open'))); await t.pump(const Duration(milliseconds: 600)); expect(find.text('מדידת מהירות הסריקה'), findsNothing);
     st..busy = false..notifyListeners(); await t.pump(); await t.longPress(find.byKey(const ValueKey('bench-open'))); await t.pumpAndSettle(); expect(find.text('מדידת מהירות הסריקה'), findsOneWidget); // free again
+  });
+
+  testWidgets('phase 3 and the new large sample: buttons, confirmation dialog, sample line', (t) async {
+    phoneView(t); final fb = FakeBench()..p1 = false..fin = [];
+    await t.pumpWidget(hostScreen(BenchScreen(bench: fb))); await t.pumpAndSettle();
+    expect(find.text('מדגם: 200 תמונות גדולות (צד קצר מ-2000 פיקסלים)'), findsNothing); expect(find.text('המדגם: 200 תמונות'), findsOneWidget);
+    await t.ensureVisible(find.byKey(const ValueKey('bench-p3'))); expect(t.widget<BrandButton>(find.byKey(const ValueKey('bench-p3'))).onTap, isNotNull);
+    await t.tap(find.byKey(const ValueKey('bench-p3'))); expect(fb.calls, contains('run:3'));
+    await t.ensureVisible(find.byKey(const ValueKey('bench-newsample'))); await t.tap(find.byKey(const ValueKey('bench-newsample'))); await t.pumpAndSettle();
+    expect(find.text('להחליף את המדגם? ההרצות הקיימות יישמרו בצד ולא ייכללו בייצוא'), findsOneWidget);
+    await t.tap(find.text('ביטול')); await t.pumpAndSettle(); expect(fb.calls.where((c) => c.startsWith('newsample')), isEmpty);
+    await t.tap(find.byKey(const ValueKey('bench-newsample'))); await t.pumpAndSettle(); await t.tap(find.text('החליפו')); await t.pumpAndSettle();
+    expect(fb.calls, contains('newsample:2000'));
+    fb.fakeMin = 2000; fb.notifyListeners(); await t.pumpAndSettle(); expect(find.text('מדגם: 200 תמונות גדולות (צד קצר מ-2000 פיקסלים)'), findsOneWidget);
+    // during a run: the new-sample button is off, phase 3 is off too
+    fb.running = true; fb.runPos = 1; fb.runCnt = 4; fb.runName = 'ref-a'; fb.total = 200; fb.notifyListeners(); await t.pumpAndSettle();
+    expect(t.widget<BrandButton>(find.byKey(const ValueKey('bench-newsample'))).onTap, isNull); expect(t.widget<BrandButton>(find.byKey(const ValueKey('bench-p3'))).onTap, isNull);
   });
 
   testWidgets('phase 2 is disabled until a best size is chosen', (t) async {

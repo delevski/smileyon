@@ -33,6 +33,10 @@ const List<BenchRun> kBenchRuns = [
   (name: 'p2-B', cfg: DetCfg(px: 0, par: 2), phase: 2),
   (name: 'p3-B', cfg: DetCfg(px: 0, par: 3), phase: 2),
   (name: 'ref-c', cfg: DetCfg(), phase: 2),
+  (name: 'noquick-p2', cfg: DetCfg(quickPass: false, par: 2), phase: 3),
+  (name: 'p2-c', cfg: DetCfg(par: 2), phase: 3),
+  (name: 'noquick-c', cfg: DetCfg(quickPass: false), phase: 3),
+  (name: 'ref-d', cfg: DetCfg(), phase: 3),
 ];
 /// Sizes the owner can choose as the best size.
 const List<int> kBenchSizes = [2048, 1536, 1280, 1024];
@@ -48,6 +52,7 @@ const String kBenchNoBest = 'קודם סמנו פנים ובחרו גודל';
 const String kBenchNeedP1 = 'קודם השלימו את כל הרצות שלב 1';
 const String kBenchLocked = 'אי אפשר לשנות את הגודל אחרי שהרצות שלב 2 התחילו';
 const String kBenchLeft = 'המדידה הושהתה כי האפליקציה יצאה מהמסך. ההרצה שנקטעה תתחיל מחדש';
+const String kBenchNoLarge = 'אין בגלריה מספיק תמונות גדולות לבניית המדגם';
 const String kBenchForeign = 'נמצאו הרצות ממדגם אחר, הן לא ייכללו';
 
 /// The sample's identity in the run files: 64-bit FNV-1a over the ids (UTF-8, one per line), as 16 hex digits. The hash only, never an id.
@@ -98,13 +103,15 @@ class Bench extends ChangeNotifier {
   /// [runPos] of [runCnt]: the run in progress among those this [runQueue] call runs.
   bool running = false, cooling = false; String? runName; int done = 0, total = 0, runPos = 0, runCnt = 0, coolSec = 0; String msg = '';
   int? bestPx;
-  List<String>? _sample; String? _hash; final Map<String, _Run> _runs = {}; final Set<String> _other = {}; List<_Mark> _marks = []; bool _stop = false; String _why = '';
+  List<String>? _sample; String? _hash; int? _min; final Map<String, _Run> _runs = {}; final Set<String> _other = {}; List<_Mark> _marks = []; bool _stop = false; String _why = '';
   /// The app is in front ([setForeground]); a run in progress was cut by the app leaving ([_cut]); [_measuring]: inside [_runOne].
   bool _front = true, _cut = false, _measuring = false;
   /// marks.json / best.json belong to another sample (another or no hash): ignored, and moved aside (<name>.other.json) before a new one is written.
   bool _oldMarks = false, _oldBest = false;
   /// The sample's asset ids in order (null before [prepare]); position i is "photo i" everywhere else.
   List<String>? get sample => _sample;
+  /// The minimum short side (px) the sample was built from ([newSample]); null for a sample built from the whole gallery.
+  int? get sampleMin => _min;
   /// [stop] was asked and the run has not ended yet (the photo(s) in flight finish first).
   bool get stopping => running && _stop;
   /// Marks stored (answers given so far, also those that no longer attach to a face).
@@ -136,6 +143,7 @@ class Bench extends ChangeNotifier {
 
   /// The runs of [phase] as they would run now: '-B' runs at [bestPx]; at 2048 the three that phase 1 holds are left out. Empty for phase 2 while [bestPx] is null.
   List<BenchRun> planned(int phase) {
+    if (phase == 3) return [if (!_has(kBenchRef)) kBenchRuns.first, for (final r in kBenchRuns) if (r.phase == 3) r];
     if (phase == 2 && bestPx == null) return const [];
     return [for (final r in kBenchRuns) if (r.phase == phase && !(bestPx == 2048 && kBenchSkipAt2048.contains(r.name)))
       r.name.endsWith('-B') ? (name: r.name, cfg: DetCfg(px: bestPx!, accurate: r.cfg.accurate, minFace: r.cfg.minFace, quickPass: r.cfg.quickPass, par: r.cfg.par), phase: r.phase) : r];
@@ -152,7 +160,7 @@ class Bench extends ChangeNotifier {
       await _dir.create(recursive: true);
       await for (final f in _dir.list()) { if (f is File && f.path.endsWith('.tmp')) { try { await f.delete(); } catch (_) {} } } // left by a process killed mid-write
       final sj = await _get('sample.json');
-      if (sj is Map) { _sample = [for (final x in sj['ids'] as List) x as String]; }
+      if (sj is Map) { _sample = [for (final x in sj['ids'] as List) x as String]; _min = (sj['min'] as num?)?.toInt(); }
       else {
         final all = await _list(); final ids = all.length < 200 ? null : pickSample([for (final s in all) (id: s.a.id, date: s.date)]);
         if (ids == null) { msg = all.length < 200 ? kBenchTooFew : 'אין בגלריה מספיק תמונות רצופות לבניית המדגם'; return false; }
@@ -169,6 +177,31 @@ class Bench extends ChangeNotifier {
       if (otherSample) msg = kBenchForeign;
       return true;
     } catch (_) { msg = 'הכנת המדגם נכשלה'; return false; }
+    finally { notifyListeners(); }
+  }
+
+  /// Builds a new sample from the gallery photos whose original short side is at least [minShort] and moves every file of the current sample (sample, best size,
+  /// marks, run files, private files, files of other samples) into bench/old-<its hash>[-2...] (renamed, never deleted); export.json is not touched. False with
+  /// [msg], and nothing on disk changed, while a run is in progress, without full access, or with too few large photos.
+  Future<bool> newSample({int minShort = 2000}) async {
+    if (running) { msg = 'אי אפשר להחליף את המדגם באמצע הרצה'; notifyListeners(); return false; }
+    try {
+      if (!await _full()) { msg = kBenchNeedFull; notifyListeners(); return false; }
+      final all = [for (final s in await _list()) if (math.min(s.a.width, s.a.height) >= minShort) s];
+      final ids = all.length < 200 ? null : pickSample([for (final s in all) (id: s.a.id, date: s.date)]);
+      if (ids == null) { msg = kBenchNoLarge; notifyListeners(); return false; }
+      await _dir.create(recursive: true);
+      final files = <File>[]; await for (final f in _dir.list()) { if (f is File && !f.path.endsWith('.tmp')) files.add(f); }
+      if (files.isNotEmpty) {
+        final sj = await _get('sample.json'); final h = _hash ?? (sj is Map ? sampleHash([for (final x in sj['ids'] as List) x as String]) : 'unknown');
+        var d = Directory('${_dir.path}/old-$h'), n = 2; while (await d.exists()) { d = Directory('${_dir.path}/old-$h-${n++}'); }
+        await d.create();
+        for (final f in files) { await f.rename('${d.path}/${f.uri.pathSegments.last}'); }
+      }
+      await _put('sample.json', {'v': 1, 'ids': ids, 'min': minShort});
+      _runs.clear(); _other.clear(); _marks = []; _oldMarks = false; _oldBest = false; bestPx = null; _sample = ids; _hash = sampleHash(ids); _min = minShort; msg = '';
+      return true;
+    } catch (_) { msg = 'החלפת המדגם נכשלה'; return false; }
     finally { notifyListeners(); }
   }
 

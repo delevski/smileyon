@@ -314,7 +314,7 @@ def render(export, samples):
     L += ['## רעש מדידה (ייחוס מול חזרות)', '']
     base = spp.get(REF)
     rows = []
-    for nm in ('ref-b', 'ref-c'):
+    for nm in ('ref-b', 'ref-c', 'ref-d'):
         r = by.get(nm)
         if r is None:
             rows.append([nm, NM, NM, NM, NM, NM])

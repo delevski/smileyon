@@ -10,7 +10,15 @@ Nothing here is device-tested: the scripts were checked only against fictional t
 3. Then start `tools/bench/sample.sh phase1.csv` on the Mac, so that T0 (its first temperature) is the temperature of a phone with its screen on.
 4. Tap `הריצו את שלב 1` and leave the phone alone until the phase ends; stop `sample.sh` with Ctrl-C.
 5. Phase 2 the same way, with its own file (`phase2.csv`).
-6. One report at the end with both files: `python3 tools/bench/report.py export.json report.md phase1.csv phase2.csv`.
+6. Phase 3 (verification, `הריצו את שלב 3 (אימות)`): `noquick-p2`, `p2-c`, `noquick-c`, `ref-d`, preceded by `ref-a` when the current sample has no complete `ref-a`. It needs neither phase 1 nor a best size. Its own CSV (`phase3.csv`).
+7. One report at the end with both files: `python3 tools/bench/report.py export.json report.md phase1.csv phase2.csv`.
+
+### Large-sample session
+
+`מדגם חדש: תמונות גדולות` (`Bench.newSample`) builds a new 200-photo sample from gallery photos whose original short side is at least 2000 px, and moves every
+file of the current sample (sample, best size, marks, run and private files) into `bench/old-<hash of the old sample>/` on the phone (`-2`, `-3` when it exists); nothing is deleted, and `export.json` is not touched.
+With fewer than 200 large photos nothing changes. Order of a large-sample session: new sample -> phase 3 (`ref-a` first, since the new sample has none) -> mark faces -> export -> report with that session's CSV only
+(`report.py export.json report.md phase3.csv`). The noise table then also lists `ref-d`. Not run on a device.
 
 The CSV files, `export*.json` and `report*.md` in this directory are ignored by git (`.gitignore`); a report that should be kept goes under `docs/`.
 

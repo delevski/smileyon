@@ -349,13 +349,19 @@ class ReportTest(unittest.TestCase):
         text += R.render(export([run('ref-a', T0_MS)], dict(unmarked=3)), [])  # no samples at all
         text += R.render(export([run('s1536', T0_MS)]), [])  # no reference
         text += R.render(export([run('ref-a', T0_MS), run('ref-b', T0_MS)]), [])
-        names = {r['name'] for r in runs} | {'ref-a', 'ref-b', 'ref-c'}
+        names = {r['name'] for r in runs} | {'ref-a', 'ref-b', 'ref-c', 'ref-d'}
         for n in sorted(names, key=len, reverse=True):
             text = text.replace(n, '')
         text = text.replace('ref-a', '')
         units = {'mAh', 'MB', 'ms', 'C', 'px'}
         bad = sorted({w for w in re.findall(r'[A-Za-z]+', text) if w not in units})
         self.assertEqual(bad, [])
+
+    def test_noise_table_lists_ref_d_after_ref_c(self):
+        text = self.render([run('ref-a', T0_MS), run('ref-b', T0_MS + 200_000), run('ref-d', T0_MS + 400_000)], steady(T0_MS, T0_MS + 600_000))
+        sec = text.split('## רעש מדידה')[1].split('\n## ')[0]
+        rows = [l.split('|')[1].strip() for l in sec.splitlines() if l.startswith('|') and l.split('|')[1].strip().startswith('ref-')]
+        self.assertEqual(rows, ['ref-b', 'ref-c', 'ref-d'])
 
     def test_main_writes_file(self):
         import json
