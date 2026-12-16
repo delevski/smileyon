@@ -510,8 +510,10 @@ class AppState extends ChangeNotifier {
     else if (s == AppLifecycleState.resumed && held) { held = false; _open(); notifyListeners(); }
   }
   void _open() { final g = _gate; _gate = null; if (g != null && !g.isCompleted) g.complete(); }
-  /// One photo's analysis (gallery and ML Kit plugins). A seam for tests.
-  @visibleForTesting Future<bool> analyzeShot(Shot s) => Analyzer.analyze(s);
+  /// One photo's analysis (gallery and ML Kit plugins) on detector [slot] (each analysis running at the same time has a slot of its own). A seam for tests.
+  @visibleForTesting Future<bool> analyzeShot(Shot s, {int slot = 0}) => Analyzer.analyze(s, slot: slot);
+  /// Photos the scan loop analyses at once ([DetCfg.product]); tests set 1 for the one-at-a-time order.
+  @visibleForTesting int scanPar = DetCfg.product.par;
   /// Keeps the screen on while photos are analysed (wakelock_plus); errors are swallowed (no plugin in tests).
   @visibleForTesting Future<void> keepAwake(bool on) async { try { if (on) { await WakelockPlus.enable(); } else { await WakelockPlus.disable(); } } catch (_) {} }
   @visibleForTesting int nowMs() => DateTime.now().millisecondsSinceEpoch;
@@ -531,13 +533,15 @@ class AppState extends ChangeNotifier {
   /// Analyses the to-do list of the job, groups the faces, then ranks. [own]: the run of [job] (only [startScan] and [continueJob] pass it), whose progress and state go to [jobFile];
   /// otherwise a transient job of the chosen years (300 a year with the people filter), and a leftover [job] stays as it is.
   /// With the filter of the run on and nobody chosen yet: the people screen opens (ranking waits for [confirmPeople]), or, when no person is shown, ranking runs unfiltered with a note.
-  /// Before each photo: cancelled, the loop ends; paused or held, cache, faces and job are saved and the screen may sleep until resume, a released hold or cancel.
-  /// A photo whose analysis spanned a hold is thrown away and analysed again (the system may have stopped the plugins meanwhile). Cache and job are saved every 20 s ([saveDue]).
-  /// Cancel: what was analysed is kept and saved as at a normal end, the job is deleted, no ranking; back to the picks if any, otherwise the years. False.
+  /// Up to [scanPar] photos are analysed at once, each on a detector slot of its own; a photo counts as done (job.d) only when its own analysis has finished, and everything after an
+  /// analysis returns runs in one synchronous block. Before a photo starts: cancelled, the loop ends; paused or held, the photos in work finish first, then cache, faces and job are saved
+  /// and the screen may sleep until resume, a released hold or cancel. A photo whose analysis spanned a hold is thrown away and analysed again first (the system may have stopped the
+  /// plugins meanwhile). Cache and job are saved every 20 s ([saveDue]). Time left ([eta]) and the time line use the wall time between finished photos (pause and hold waits not counted).
+  /// Cancel: what was analysed is kept (also the photos in work, which are awaited) and saved as at a normal end, the job is deleted, no ranking; back to the picks if any, otherwise the years. False.
   /// A throw (a cache save, planning) ends on the picks if there are any, otherwise on the years, with an error line, never on the scan screen; the job is kept (paused) so it can be continued. False.
   Future<bool> _scanAll({bool own = false}) async {
     stage = Stage.scanning; fYear = null; prog = 0; _rescore = false; _detNote = ''; _loopOn = true; _cancel = false; eta = ''; notifyListeners();
-    final c = cache, fs = faceStore, failed = <Shot>[]; var detFailed = 0;
+    final c = cache, fs = faceStore, failed = <Shot>[]; var detFailed = 0, wall = 0; // wall: active wall time of the analysis loop (waits not counted)
     try {
       try {
         _recount(); await _peopleUp(); newScan(); // timeouts of an earlier scan do not skip this one
@@ -545,39 +549,50 @@ class AppState extends ChangeNotifier {
         _cur = j; _runF = j.f;
         final byId = {for (final s in all) s.a.id: s}, todo = [for (final id in jobTodo(j, gallery: _gallery, scanned: plan)) if (byId[id] != null) byId[id]!];
         j.n = j.d + todo.length; msg = countLine(j.d, j.n); prog = j.n == 0 ? 0 : j.d / j.n; notifyListeners();
-        final times = <int>[]; var lastSave = nowMs(), lastNote = lastSave - 250;
+        var lastSave = nowMs(), lastNote = lastSave - 250, lastDone = lastSave, done = 0; final pace = <int>[];
         if (todo.isNotEmpty) {
           await keepAwake(true);
+          final par = scanPar < 1 ? 1 : scanPar, free = [for (var k = par - 1; k >= 0; k--) k], redo = <Shot>[], fly = <Future<void>>{}; var next = 0;
+          // one photo on [slot]: its analysis, then everything after it in one synchronous block (two completions never interleave)
+          Future<void> one(Shot s, int slot) async {
+            final h = _holdN; var ok = false;
+            try { ok = await analyzeShot(s, slot: slot); } catch (_) {} // a throw counts as a failed analysis
+            free.add(slot);
+            // the app went to the background meanwhile: the result is not trusted, the same photo again (first); a timeout it caused must not count towards the skip streak
+            if (_holdN != h) { resetTimeouts(); redo.add(s); return; } // Analyzer.timing keeps the discarded photo's time (not subtracted)
+            // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [isScanned])
+            // a throw while storing (the record, the people) counts as a failed analysis of that photo, so a continued job does not start with it again
+            if (ok) { final had = _done.contains(s.a.id), hadT = _tried.contains(s.a.id); try { storeShot(s); } catch (_) { ok = false; if (!had) _done.remove(s.a.id); if (!hadT) _tried.remove(s.a.id); }
+              if (ok) { if (s.detErr != null) detFailed++; if (!had) { analyzed.add(s); if (s.faces > 0) facesSeen++; } } }
+            if (!ok) { _failed.add(s.a.id); failed.add(s); }
+            final t = nowMs(); done++; j.d++; pace.add(t - lastDone); wall += t - lastDone; lastDone = t; if (pace.length > 30) pace.removeAt(0); // pace: wall time between finished photos
+            eta = paused || held ? '' : etaLine(pace, todo.length - done, done); msg = countLine(j.d, j.n); prog = j.d / j.n;
+            if (done == todo.length || t - lastNote >= 250) { lastNote = t; notifyListeners(); }
+          }
           try {
-            for (int i = 0; i < todo.length;) {
+            while (true) {
               if (_cancel) break;
               if (paused || held) {
+                if (fly.isNotEmpty) { await Future.wait(fly.toList()); continue; } // the photos in work finish first (kept, or thrown away after a hold)
                 if (c != null) await c.save(); if (fs != null && peopleReady) unawaited(fs.save(kFaceModelId));
                 if (own) { j.st = paused ? 'pause' : 'run'; await jobFile?.save(j); }
                 lastSave = nowMs(); await keepAwake(false); eta = ''; notifyListeners();
                 while ((paused || held) && !_cancel) { final g = _gate = Completer<void>(); await g.future; } // checked again after every wake: a released hold does not end a pause
                 if (_cancel) break;
-                await keepAwake(true); resetTimeouts(); j.st = 'run'; continue; // the plugins may have been stopped meanwhile: no timeout streak carries over (the run's timing goes on)
+                await keepAwake(true); resetTimeouts(); j.st = 'run'; lastDone = nowMs(); continue; // the plugins may have been stopped meanwhile: no timeout streak carries over (the run's timing goes on); the wait is not a slow photo
               }
-              final s = todo[i], h = _holdN, t0 = nowMs(); var ok = false;
-              try { ok = await analyzeShot(s); } catch (_) {} // a throw counts as a failed analysis
-              // the app went to the background meanwhile: the result is not trusted, the same photo again; a timeout it caused must not count towards the skip streak
-              if (_holdN != h) { resetTimeouts(); continue; } // Analyzer.timing keeps the discarded photo's time (not subtracted)
-              // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [isScanned])
-              // a throw while storing (the record, the people) counts as a failed analysis of that photo, so a continued job does not start with it again
-              if (ok) { final had = _done.contains(s.a.id), hadT = _tried.contains(s.a.id); try { storeShot(s); } catch (_) { ok = false; if (!had) _done.remove(s.a.id); if (!hadT) _tried.remove(s.a.id); }
-                if (ok) { if (s.detErr != null) detFailed++; if (!had) { analyzed.add(s); if (s.faces > 0) facesSeen++; } } }
-              if (!ok) { _failed.add(s.a.id); failed.add(s); }
-              i++; j.d++; times.add(nowMs() - t0); if (times.length > 30) times.removeAt(0);
-              eta = paused || held ? '' : etaLine(times, todo.length - i, i); msg = countLine(j.d, j.n); prog = j.d / j.n;
-              if (i == todo.length || nowMs() - lastNote >= 250) { lastNote = nowMs(); notifyListeners(); }
+              while (fly.length < par && (redo.isNotEmpty || next < todo.length)) {
+                final s = redo.isNotEmpty ? redo.removeAt(0) : todo[next++]; late final Future<void> f; f = one(s, free.removeLast()).whenComplete(() => fly.remove(f)); fly.add(f);
+              }
+              if (fly.isEmpty) break;
+              await Future.any(fly.toList());
               if (saveDue(nowMs(), lastSave)) { lastSave = nowMs(); if (c != null) await c.save(); if (fs != null && peopleReady) unawaited(fs.save(kFaceModelId)); if (own) await jobFile?.save(j); } // faces not awaited: its saves run in order
             }
-          } finally { await keepAwake(false); }
+          } finally { try { if (fly.isNotEmpty) await Future.wait(fly.toList()); } finally { try { await Analyzer.closeExtra(); } catch (_) {} await keepAwake(false); } } // a cancel or a throw keeps what was in flight
         }
       } finally { _loopOn = false; paused = false; eta = ''; _open(); }
       final cancelled = _cancel; _cancel = false;
-      _detNote = cancelled ? '' : [detFailLine(detFailed), scanTimeLine(Analyzer.timing)].where((x) => x.isNotEmpty).join('\n'); // shown under the picks after the ranking (the photos themselves are analysed and can be picked; their faces are not measured)
+      _detNote = cancelled ? '' : [detFailLine(detFailed), scanTimeLine(Analyzer.timing, wallMs: wall)].where((x) => x.isNotEmpty).join('\n'); // shown under the picks after the ranking (the photos themselves are analysed and can be picked; their faces are not measured)
       if (c != null && keepFailures(_tried.length)) { for (final s in failed) { c.putFail(s.a.id, s.a.modifiedDateSecond ?? 0); } } // counted towards giving up only when this session analysed something (_tried: successes only, see _store)
       if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
       if (fs != null && peopleReady) { msg = 'מקבץ את האנשים שזוהו...'; notifyListeners(); try { fs.people = await peopleOff(fs.people, 0); } catch (_) {} await fs.save(kFaceModelId); }

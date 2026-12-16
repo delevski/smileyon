@@ -65,7 +65,7 @@ class _ScanProbe extends AppState {
   final List<String> calls = [];
   @override Future<({bool access, bool full})> askGallery() async { calls.add('ask'); return (access: true, full: true); }
   @override Future<List<Shot>> listGallery() async { calls.add('list'); return [for (var i = 0; i < 3; i++) demoShot(i, 2024)]; }
-  @override Future<bool> analyzeShot(Shot s) async { calls.add('analyze'); return true; }
+  @override Future<bool> analyzeShot(Shot s, {int slot = 0}) async { calls.add('analyze'); return true; }
   @override Future<void> keepAwake(bool on) async => calls.add('awake:$on');
   @override Future<void> rankStep() async => calls.add('rank');
   @override Future<void> rank() async => calls.add('rank');
