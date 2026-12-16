@@ -117,6 +117,15 @@ void main() {
       SharedPreferences.setMockInitialValues({}); expect(await st.resumeUpload(), isFalse);
     });
 
+    test('a sign-in return in mid-upload does not clear the upRun of the running upload', () async {
+      final st = await _st(); bool? after; st.during = (id) async { if (id == _id(0)) { await st.resumeUpload(); after = await flag('upRun'); } };
+      await st.uploadPicks(); expect(after, isTrue); expect(st.calls.length, 3); expect(await flag('upRun'), isNull);
+    });
+
+    test('logout drops the token before its first wait, so the loop cannot start another photo under the old account', () async {
+      final st = await _st(); final f = st.logout(); expect(st.token, isNull); await f;
+    });
+
     test('a token that changes in mid-upload ends the loop: nothing is recorded under the other account', () async {
       final st = await _st(); st.during = (id) async { if (id == _id(1)) st.token = 'other-demo-token'; };
       await st.uploadPicks();

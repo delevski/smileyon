@@ -246,6 +246,7 @@ class AppState extends ChangeNotifier {
   /// With the 'upRun' flag (an upload that was cut by the process dying, see [uploadPicks]): always clears it, and with a token and a pick on screen
   /// that has no object name yet, uploads; the picks already saved as uploaded are skipped. One upload for both flags. True when an upload ran.
   Future<bool> _resumeUpload() async {
+    if (_uploading) return true; // an upload runs: its own 'upRun' stays (a sign-in link arriving meanwhile must not clear it)
     final sp = await SharedPreferences.getInstance(); final run = sp.getBool('upRun') ?? false, pend = sp.getBool('upPending') ?? false;
     if (run) await sp.remove('upRun');
     if (token == null || !(run || pend)) return false;
@@ -265,7 +266,8 @@ class AppState extends ChangeNotifier {
   Future<void> skipLogin() async { stage = Stage.years; await loadYears(); notifyListeners(); }
   /// Drops the account and what came from the server; the stage, the picks and the on-device cache stay. Uploaded objects belong to the account, so every pick forgets its obj (also in the saved last run).
   Future<void> logout() async {
-    final sp = await SharedPreferences.getInstance(); await sp.remove('token'); await sp.remove('upRun'); token = null; album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
+    token = null; // before the first wait: a running upload sees it at once and starts no further photo under this account
+    final sp = await SharedPreferences.getInstance(); await sp.remove('token'); await sp.remove('upRun'); album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
     for (final p in results.values.expand((e) => e)) { p.obj = null; p.at = null; }
     final c = cache; for (final l in c?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) { l.obj = null; l.at = null; }
     notifyListeners(); await c?.save();
