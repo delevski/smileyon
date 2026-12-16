@@ -10,6 +10,11 @@ if 'READ_MEDIA_VISUAL_USER_SELECTED' not in s:
     s = s.replace('<application', '<uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>\n    <application', 1)
 # The label comes from the smyLabel placeholder (Gradle file below): SmileyON in release, "SmileyON בדיקה" in the local debug/profile builds
 s = re.sub(r'android:label="[^"]*"', 'android:label="${smyLabel}"', s, count=1)
+# Checked before anything is written: a manifest without the label, or a project without an app Gradle file, would otherwise pass every check below (they only run on a Gradle file that exists) and build with the wrong label, without a word.
+if 'android:label="${smyLabel}"' not in s:
+    sys.exit('patch.py: FAILED to set android:label="${smyLabel}" in ' + m + ': no android:label="..." found; the Flutter template changed, update patch.py')
+if not (os.path.exists('android/app/build.gradle') or os.path.exists('android/app/build.gradle.kts')):
+    sys.exit('patch.py: FAILED: no android/app/build.gradle or build.gradle.kts found, so signing, minify and the .dev variant cannot be set; the Flutter template changed, update patch.py')
 if 'android:scheme="smileyon"' not in s: s = s.replace('</activity>', '<intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="smileyon" android:host="auth"/></intent-filter>\n        </activity>', 1)
 open(m, 'w').write(s)
 for g in ['android/app/build.gradle', 'android/app/build.gradle.kts']:
