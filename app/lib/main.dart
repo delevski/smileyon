@@ -753,32 +753,44 @@ class AppState extends ChangeNotifier {
     finally { stage = Stage.results; prog = 1; notifyListeners(); }
   }
 
+  bool _uploading = false; // an upload loop runs: a second [uploadPicks] returns at once
+  /// One pick's upload: the original when it is a known image type of at most 24 MB, otherwise (or when that fails) a copy re-encoded on the device, once. The object name, or null.
+  @visibleForTesting Future<String?> uploadOne(Pick p, String token) async {
+    final okExt = RegExp(r'\.(jpe?g|png|webp|heic|heif)$', caseSensitive: false); String? o; final a = p.s.a;
+    try {
+      final f = await a.originFile; var name = (await a.titleAsync).trim(); if (name.isEmpty) name = 'photo.jpg';
+      if (f != null && okExt.hasMatch(name) && await f.length() <= 24 * 1024 * 1024) { o = await Api.upload(f, name, token, (_) {}); }
+      if (o == null) {
+        // fallback: re-encode on device (large, odd-format or extension-less originals) and retry once
+        final b = await a.thumbnailDataWithSize(const ThumbnailSize(3000, 3000), quality: 90);
+        if (b != null) {
+          final base = name.replaceAll(RegExp(r'\.[A-Za-z0-9]{1,5}$'), '');
+          final tmp = File('${Directory.systemTemp.path}/up_${DateTime.now().microsecondsSinceEpoch}.jpg'); await tmp.writeAsBytes(b);
+          try { o = await Api.upload(tmp, '${base.isEmpty ? 'photo' : base}.jpg', token, (_) {}); } finally { try { await tmp.delete(); } catch (_) {} }
+        }
+      }
+    } catch (_) {}
+    return o;
+  }
+  /// Writes [p]'s object name into the saved last run and saves the cache, so an upload cut after this photo does not send it again. A failing save is swallowed: the upload goes on.
+  Future<void> _savePick(Pick p) async {
+    final cc = cache; if (cc == null) return;
+    for (final l in cc.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) { if (l.id == p.s.a.id) { l.obj = p.obj; l.at = p.at; } }
+    try { await cc.save(); } catch (_) {}
+  }
   Future<void> uploadPicks() async {
     if (token == null) { upMsg = 'להעלאה צריך להתחבר עם Google'; notifyListeners(); return; }
-    final list = results.values.expand((e) => e).toList(); int ok = list.where((p) => p.obj != null).length, fail = 0; busy = true;
-    final okExt = RegExp(r'\.(jpe?g|png|webp|heic|heif)$', caseSensitive: false);
-    for (int i = 0; i < list.length; i++) {
-      if (list[i].obj != null) continue;
-      upMsg = 'מעלה ${i + 1} מתוך ${list.length}'; notifyListeners();
-      String? o; final a = list[i].s.a;
-      try {
-        final f = await a.originFile; var name = (await a.titleAsync).trim(); if (name.isEmpty) name = 'photo.jpg';
-        if (f != null && okExt.hasMatch(name) && await f.length() <= 24 * 1024 * 1024) { o = await Api.upload(f, name, token!, (_) {}); }
-        if (o == null) {
-          // fallback: re-encode on device (large, odd-format or extension-less originals) and retry once
-          final b = await a.thumbnailDataWithSize(const ThumbnailSize(3000, 3000), quality: 90);
-          if (b != null) {
-            final base = name.replaceAll(RegExp(r'\.[A-Za-z0-9]{1,5}$'), '');
-            final tmp = File('${Directory.systemTemp.path}/up_${DateTime.now().microsecondsSinceEpoch}.jpg'); await tmp.writeAsBytes(b);
-            try { o = await Api.upload(tmp, '${base.isEmpty ? 'photo' : base}.jpg', token!, (_) {}); } finally { try { await tmp.delete(); } catch (_) {} }
-          }
-        }
-      } catch (_) {}
-      if (o != null) { list[i]..obj = o..at = nowSec(); cart.add(o); imgs[o] = list[i].thumb; if (!album.contains(o)) album.insert(0, o); ok++; } else { fail++; }
-    }
-    final cc = cache, last = cc?.last;
-    if (cc != null && last != null) { for (final e in results.entries) { for (final p in e.value) { for (final l in last.picks[e.key] ?? const <LastPick>[]) { if (l.id == p.s.a.id && p.obj != null) { l.obj = p.obj; l.at = p.at; } } } } await cc.save(); }
-    upOk = ok; busy = false; rescorePicks(); upMsg = 'הועלו $ok תמונות' + (fail > 0 ? ', $fail נכשלו. לחצו "העלו שוב" לנסות את אלה שנכשלו' : '') + '. הן ממתינות בענן הפרטי שלכם.'; notifyListeners();
+    if (_uploading) return;
+    _uploading = true; busy = true; final list = results.values.expand((e) => e).toList(); int ok = list.where((p) => p.obj != null).length, fail = 0;
+    try {
+      for (int i = 0; i < list.length; i++) {
+        if (list[i].obj != null) continue;
+        upMsg = 'מעלה ${i + 1} מתוך ${list.length}'; notifyListeners();
+        String? o; try { o = await uploadOne(list[i], token!); } catch (_) {}
+        if (o != null) { list[i]..obj = o..at = nowSec(); cart.add(o); imgs[o] = list[i].thumb; if (!album.contains(o)) album.insert(0, o); ok++; await _savePick(list[i]); } else { fail++; }
+      }
+    } finally { _uploading = false; busy = false; }
+    upOk = ok; rescorePicks(); upMsg = 'הועלו $ok תמונות' + (fail > 0 ? ', $fail נכשלו. לחצו "העלו שוב" לנסות את אלה שנכשלו' : '') + '. הן ממתינות בענן הפרטי שלכם.'; notifyListeners();
   }
   /// Loads the account's album. Stops cleanly when the account goes away meanwhile (logout): what comes back after that is dropped; albumBusy is always reset.
   Future<void> loadAlbum() async {
