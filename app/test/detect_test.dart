@@ -91,6 +91,18 @@ void main() {
     expect(skipText('y' * 400).length, kErrChars);
   });
 
+  test('timeout breaker per slot: a hang on slot 1 trips the skip although slot 0 keeps succeeding', () {
+    Analyzer.newScan(); expect(Analyzer.skipping, isFalse);
+    Analyzer.noteDetection(1, timedOut: true); expect(Analyzer.skipping, isFalse);
+    Analyzer.noteDetection(0, timedOut: false); expect(Analyzer.skipping, isFalse, reason: 'slot 0 succeeds in between');
+    Analyzer.noteDetection(1, timedOut: true); expect(Analyzer.skipping, isTrue, reason: 'slot 1 timed out twice in a row: the rest of the scan skips detection');
+    Analyzer.noteDetection(0, timedOut: false); expect(Analyzer.skipping, isTrue, reason: 'a later success on another slot does not lift it');
+    Analyzer.resetTimeouts(); expect(Analyzer.skipping, isFalse, reason: 'cleared for every slot');
+    Analyzer.noteDetection(0, timedOut: true); Analyzer.noteDetection(1, timedOut: true); expect(Analyzer.skipping, isFalse, reason: 'one timeout on each slot is no row');
+    Analyzer.noteDetection(0, timedOut: true); expect(Analyzer.skipping, isTrue);
+    Analyzer.newScan(); expect(Analyzer.skipping, isFalse);
+  });
+
   group('failed versus zero through the cache', () {
     late Directory dir; late String path;
     setUp(() { dir = Directory.systemTemp.createTempSync(); path = '${dir.path}/scan_cache.json'; });

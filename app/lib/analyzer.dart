@@ -130,7 +130,7 @@ String errText(Object e) {
   return t.length > kErrChars ? t.substring(0, kErrChars) : t;
 }
 
-/// Detections that timed out in a row after which the rest of the scan skips detection ([detSkip]): ML Kit's task keeps running after a Dart timeout,
+/// Detections that timed out in a row on one detector slot after which the rest of the scan skips detection ([detSkip], [Analyzer.skipping]): ML Kit's task keeps running after a Dart timeout,
 /// so every later call queues behind it (30 s each) and holds its own decoded bitmap.
 const int kDetTimeoutTrip = 2;
 /// Timeouts in a row after one detection: a timeout adds one, anything else (a result or another error) ends the row.
@@ -240,12 +240,16 @@ class Analyzer {
   @visibleForTesting static Future<Directory> Function() tmpLookup = getTemporaryDirectory;
   @visibleForTesting static void resetTmpDir() => _tmpF = null;
   @visibleForTesting static Future<Directory> tmpDirForTest() => _tmpDir();
-  /// Detection timeouts in a row in this scan ([detTimeoutStreak]) and the first one's text; reset by [newScan].
-  static int _timeouts = 0; static String _firstTimeout = '';
+  /// Detection timeouts in a row in this scan per detector slot ([detTimeoutStreak]; a hang on one slot is not ended by results on another) and the first one's text; reset by [newScan].
+  static final Map<int, int> _timeouts = {}; static String _firstTimeout = '';
   /// Starts a scan's detection afresh: an earlier scan's timeouts do not skip this one.
   static void newScan() { resetTimeouts(); _tn = 0; _tq = 0; _tBase = 0; _tQuick = 0; _tImg = 0; _tDet = 0; _tPeople = 0; }
-  /// Ends the detection timeout streak only ([detSkip] reads it); [timing] is left as it is.
-  static void resetTimeouts() { _timeouts = 0; _firstTimeout = ''; }
+  /// Ends the detection timeout streak of every slot ([skipping] reads them); [timing] is left as it is.
+  static void resetTimeouts() { _timeouts.clear(); _firstTimeout = ''; }
+  /// One detection on [slot] ended: its streak grows on a timeout, otherwise ends ([detTimeoutStreak]).
+  @visibleForTesting static void noteDetection(int slot, {required bool timedOut}) { _timeouts[slot] = detTimeoutStreak(_timeouts[slot] ?? 0, timedOut: timedOut); }
+  /// The rest of this scan skips detection: some slot reached [kDetTimeoutTrip] timeouts in a row ([detSkip]).
+  @visibleForTesting static bool get skipping => _timeouts.values.any(detSkip);
   static int _tn = 0, _tq = 0, _tBase = 0, _tQuick = 0, _tImg = 0, _tDet = 0, _tPeople = 0;
   /// Time spent by [analyze] since [newScan].
   static ScanTiming get timing => (n: _tn, quickN: _tq, base: _tBase, quick: _tQuick, bigImg: _tImg, bigDet: _tDet, people: _tPeople);
@@ -328,11 +332,11 @@ class Analyzer {
   }
 
   /// Gallery thumbnails and ML Kit on this isolate (plugins); pixel maths through Isolate.run. Pixel statistics on the 640px thumbnail (false when it fails:
-  /// a failed analysis). Faces: first the quick pass on that thumbnail ([quickOk]); when it does not settle the photo, a second thumbnail of [DetCfg.px] short
+  /// a failed analysis). Faces: when [DetCfg.quickPass], first the quick pass on that thumbnail ([quickOk]); when it does not run or does not settle the photo, a second thumbnail of [DetCfg.px] short
   /// side ([capPx]) in accurate mode. Smile and eyes come from the prominent faces only. [Shot.dw] x [Shot.dh] is the image the kept faces were found on.
   /// A detection that fails (no image, an ML Kit error, a hang) leaves the faces not measured and keeps [errText] in [Shot.detErr]: never "0 faces".
   /// With a working [model], also the eligible faces with their embeddings ([Shot.faceRecs]); a failure there leaves the other measurements as they are.
-  /// With several calls in flight, [timing] sums their overlapping per-photo times (throughput must come from the wall clock) and the timeout streak follows completion order.
+  /// With several calls in flight, [timing] sums their overlapping per-photo times (throughput must come from the wall clock) and the timeout streak is kept per slot (any slot at [kDetTimeoutTrip] skips detection for the rest of the scan).
   /// The detection image stays inside this method (the agent gets its own small thumbnails, see _rankThumb in main.dart).
   static Future<bool> analyze(Shot s, {DetCfg cfg = DetCfg.product, int slot = 0, FacesOut? onFaces}) async {
     final sw = Stopwatch()..start(); int lap() { final t = sw.elapsedMilliseconds; sw..reset()..start(); return t; }
@@ -340,10 +344,10 @@ class Analyzer {
     final p = await _stats(data); if (p == null) return false;
     _tn++; _tBase += lap();
     s.sharp = p.sharp; s.expo = p.expo; s.hash = p.hash; s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; s.faceRecs = null; s.dw = 0; s.dh = 0; s.detErr = null;
-    if (detSkip(_timeouts)) { s.detErr = skipText(_firstTimeout); s.score(); return true; } // ML Kit hung in this scan: no image, no call (counts as a failed detection)
+    if (skipping) { s.detErr = skipText(_firstTimeout); s.score(); return true; } // ML Kit hung in this scan: no image, no call (counts as a failed detection)
     (List<RawFace>, int, int, bool)? cb; // the kept detection, reported to onFaces once settled
     Uint8List? src; List<RawFace>? raws; var timedOut = false; // src: the image the kept faces [raws] were found on
-    void fail(Object e) { s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null; timedOut = e is TimeoutException; if (timedOut && _timeouts == 0) _firstTimeout = s.detErr!; }
+    void fail(Object e) { s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null; timedOut = e is TimeoutException; if (timedOut && !_timeouts.values.any((v) => v > 0)) _firstTimeout = s.detErr!; }
     void keep(List<RawFace> r, Uint8List im, int w, int h, bool q) { raws = r; src = im; s.dw = w; s.dh = h; final fs = faceSummary(r, w, h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb; cb = (r, w, h, q); }
     var quick = false;
     if (cfg.quickPass) {
@@ -360,7 +364,7 @@ class Analyzer {
       } catch (e) { fail(e); }
       _tDet += lap();
     }
-    _timeouts = detTimeoutStreak(_timeouts, timedOut: timedOut);
+    noteDetection(slot, timedOut: timedOut);
     final c = cb; if (c != null && onFaces != null) { try { onFaces(c.$1, c.$2, c.$3, c.$4); } catch (_) {} }
     final m = model, r = raws, im = src;
     if (r != null && im != null && m != null && m.ok) { try { s.faceRecs = await _recs(m, im, r, s.dw, s.dh, s.sharp); } catch (_) {} }
