@@ -586,7 +586,7 @@ class AppState extends ChangeNotifier {
               }
               if (fly.isEmpty) break;
               await Future.any(fly.toList());
-              if (saveDue(nowMs(), lastSave)) { lastSave = nowMs(); if (c != null) await c.save(); if (fs != null && peopleReady) unawaited(fs.save(kFaceModelId)); if (own) await jobFile?.save(j); } // faces not awaited: its saves run in order
+              if (saveDue(nowMs(), lastSave)) { lastSave = nowMs(); final snap = own ? ScanJob.fromJson(j.toJson()) : null; if (c != null) await c.save(); if (fs != null && peopleReady) unawaited(fs.save(kFaceModelId)); if (snap != null) await jobFile?.save(snap); } // faces not awaited: its saves run in order; the job as it was before the cache copy was taken (the other analysis may finish during the cache write: d must not count a photo the cache file lacks)
             }
           } finally { try { if (fly.isNotEmpty) await Future.wait(fly.toList()); } finally { try { await Analyzer.closeExtra(); } catch (_) {} await keepAwake(false); } } // a cancel or a throw keeps what was in flight
         }

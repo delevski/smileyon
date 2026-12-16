@@ -69,6 +69,9 @@ Future<ScanState> _st({List<Shot>? g}) async { final st = ScanState()..stage = S
 /// A cache whose save throws once [boom] is set.
 class _Boom extends ScanCache { _Boom(super.path); bool boom = false; @override Future<void> save() async { if (boom) throw const FileSystemException('demo'); return super.save(); } }
 
+/// A cache whose save starts the real write at once (its copy of the records is taken as in the product) but completes only when [gate] is released.
+class _Slow extends ScanCache { _Slow(super.path); Completer<void>? gate; @override Future<void> save() async { final f = super.save(), g = gate; if (g != null) await g.future; await f; } }
+
 /// A DemoState whose confirmation numbers are fixed.
 class _Preview extends DemoState {
   _Preview(this.todo, this.skipped);
@@ -525,6 +528,15 @@ void main() {
         expect(st.job!.d, 30); expect(st.eta, want, reason: '${n - 30} left at 500 ms each');
         await drain(st, run);
       }
+    });
+    test('the 20 s checkpoint saves the job as it was when the cache copy was taken', () async {
+      final st = ScanState(); final sc = _Slow('${st.dir}/scan_cache.json'); st..cache = sc..stage = Stage.years; await st.loadYearsFrom([for (int i = 0; i < 4; i++) demoShot(i, 2024)]);
+      final run = st.startScan('all'); await tick(); final a = [...st.open]; expect(a, hasLength(2));
+      sc.gate = Completer<void>(); st.clock += 20000; st.finish(a[0]); await tick(); // the checkpoint's cache write has its copy (one record) and waits
+      st.finish(a[1]); await tick(); expect(st.job!.d, 2, reason: 'the second photo finished while the cache save was pending');
+      sc.gate!.complete(); sc.gate = null; await tick();
+      final f = (await disk(st))!; expect(f.d, await cacheOnDisk(st), reason: 'd on disk never counts a photo the cache file lacks'); expect(f.d, 1);
+      await drain(st, run); expect(st.cache!.shotIds, hasLength(4));
     });
   });
 }
