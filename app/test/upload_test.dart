@@ -74,4 +74,53 @@ void main() {
     final b = st.uploadPicks(); await b; expect(st.calls, [_id(0)], reason: 'the second call started nothing');
     gate.complete(); await a; expect(st.calls.length, 3);
   });
+
+  group('continuing by itself', () {
+    Future<bool?> flag(String k) async => (await SharedPreferences.getInstance()).getBool(k);
+
+    test('upRun is set while uploading and removed at the end', () async {
+      final st = await _st(); bool? mid; st.during = (id) async { mid ??= await flag('upRun'); };
+      await st.uploadPicks(); expect(mid, isTrue); expect(await flag('upRun'), isNull);
+    });
+
+    test('with upRun, a token and a restored pick without an object name the upload continues by itself and skips saved ones', () async {
+      SharedPreferences.setMockInitialValues({'upRun': true}); final st = await _st(done: 1);
+      expect(await st.resumeUpload(), isTrue); expect(st.calls, [_id(1), _id(2)]); expect(await flag('upRun'), isNull); expect(st.upOk, 3);
+    });
+
+    test('upRun with nothing to continue clears the flag and uploads nothing', () async {
+      SharedPreferences.setMockInitialValues({'upRun': true}); final noToken = await _st()..token = null;
+      expect(await noToken.resumeUpload(), isFalse); expect(noToken.calls, isEmpty); expect(await flag('upRun'), isNull);
+      SharedPreferences.setMockInitialValues({'upRun': true}); final noPicks = await _st()..results.clear(); // nothing restored: no last run, or its photos are gone from the gallery
+      expect(await noPicks.resumeUpload(), isFalse); expect(noPicks.calls, isEmpty); expect(await flag('upRun'), isNull);
+      SharedPreferences.setMockInitialValues({'upRun': true}); final allUp = await _st(done: 3);
+      expect(await allUp.resumeUpload(), isFalse); expect(allUp.calls, isEmpty); expect(await flag('upRun'), isNull);
+    });
+
+    test('upRun and upPending together run one upload', () async {
+      SharedPreferences.setMockInitialValues({'upRun': true, 'upPending': true}); final st = await _st();
+      expect(await st.resumeUpload(), isTrue); expect(st.calls.length, 3); expect(await flag('upRun'), isNull); expect(await flag('upPending'), isNull);
+      expect(await st.resumeUpload(), isFalse); expect(st.calls.length, 3);
+    });
+
+    test('upPending alone keeps its meaning: a sign-in return uploads the picks on screen', () async {
+      SharedPreferences.setMockInitialValues({'upPending': true}); final st = await _st();
+      expect(await st.resumeUpload(), isTrue); expect(st.calls.length, 3);
+    });
+
+    test('logout in mid-upload stops after the photo in flight, records nothing more and clears upRun', () async {
+      final st = await _st(); st.during = (id) async { if (id == _id(1)) await st.logout(); };
+      await st.uploadPicks();
+      expect(st.calls, [_id(0), _id(1)]); expect(await onDisk(st, _path(st)), [null, null, null]);
+      expect(st.results[2024]!.map((p) => p.obj), [null, null, null]); expect(st.cart, isEmpty); expect(st.album, isEmpty);
+      expect(await flag('upRun'), isNull); expect(st.busy, isFalse); expect(st.upOk, 0); expect(st.upMsg, '');
+      SharedPreferences.setMockInitialValues({}); expect(await st.resumeUpload(), isFalse);
+    });
+
+    test('a token that changes in mid-upload ends the loop: nothing is recorded under the other account', () async {
+      final st = await _st(); st.during = (id) async { if (id == _id(1)) st.token = 'other-demo-token'; };
+      await st.uploadPicks();
+      expect(st.calls, [_id(0), _id(1)]); expect(st.results[2024]![1].obj, isNull); expect(st.results[2024]![2].obj, isNull); expect(await flag('upRun'), isNull);
+    });
+  });
 }

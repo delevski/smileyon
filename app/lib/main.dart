@@ -242,12 +242,18 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
   @visibleForTesting Future<void> onLink(Uri u) => _onLink(u);
-  /// With a token and the 'upPending' flag: clears the flag and uploads the picks on screen (if any). True when an upload ran.
+  /// With a token and the 'upPending' flag (the return from a sign-in asked for by an upload): clears the flag and uploads the picks on screen (if any).
+  /// With the 'upRun' flag (an upload that was cut by the process dying, see [uploadPicks]): always clears it, and with a token and a pick on screen
+  /// that has no object name yet, uploads; the picks already saved as uploaded are skipped. One upload for both flags. True when an upload ran.
   Future<bool> _resumeUpload() async {
-    final sp = await SharedPreferences.getInstance(); if (token == null || !(sp.getBool('upPending') ?? false)) return false;
-    await sp.remove('upPending'); if (!results.values.any((l) => l.isNotEmpty)) return false;
+    final sp = await SharedPreferences.getInstance(); final run = sp.getBool('upRun') ?? false, pend = sp.getBool('upPending') ?? false;
+    if (run) await sp.remove('upRun');
+    if (token == null || !(run || pend)) return false;
+    if (pend) await sp.remove('upPending');
+    final ps = results.values.expand((e) => e); if (pend ? ps.isEmpty : !ps.any((x) => x.obj == null)) return false;
     await uploadPicks(); return true;
   }
+  @visibleForTesting Future<bool> resumeUpload() => _resumeUpload();
   /// A plain sign-in (first screen, album, book, cart): drops a pending upload left by a sign-in that never came back, so it cannot upload picks nobody asked for.
   Future<void> login() async { await (await SharedPreferences.getInstance()).remove('upPending'); await openSignin(); }
   /// Opens Google sign-in in the browser.
@@ -259,7 +265,7 @@ class AppState extends ChangeNotifier {
   Future<void> skipLogin() async { stage = Stage.years; await loadYears(); notifyListeners(); }
   /// Drops the account and what came from the server; the stage, the picks and the on-device cache stay. Uploaded objects belong to the account, so every pick forgets its obj (also in the saved last run).
   Future<void> logout() async {
-    await (await SharedPreferences.getInstance()).remove('token'); token = null; album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
+    final sp = await SharedPreferences.getInstance(); await sp.remove('token'); await sp.remove('upRun'); token = null; album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
     for (final p in results.values.expand((e) => e)) { p.obj = null; p.at = null; }
     final c = cache; for (final l in c?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) { l.obj = null; l.at = null; }
     notifyListeners(); await c?.save();
@@ -781,15 +787,21 @@ class AppState extends ChangeNotifier {
   Future<void> uploadPicks() async {
     if (token == null) { upMsg = 'להעלאה צריך להתחבר עם Google'; notifyListeners(); return; }
     if (_uploading) return;
-    _uploading = true; busy = true; final list = results.values.expand((e) => e).toList(); int ok = list.where((p) => p.obj != null).length, fail = 0;
+    // t: the account this upload belongs to. After a logout or another sign-in the loop ends, and a result that arrives after that is dropped (never recorded under the other account).
+    // 'upRun' stays set only when the process dies inside the loop: the next start then continues by itself ([_resumeUpload]).
+    _uploading = true; busy = true; final t = token!, list = results.values.expand((e) => e).toList(); int ok = list.where((p) => p.obj != null).length, fail = 0; SharedPreferences? sp;
     try {
+      sp = await SharedPreferences.getInstance(); await sp.setBool('upRun', true);
       for (int i = 0; i < list.length; i++) {
+        if (token != t) break;
         if (list[i].obj != null) continue;
         upMsg = 'מעלה ${i + 1} מתוך ${list.length}'; notifyListeners();
-        String? o; try { o = await uploadOne(list[i], token!); } catch (_) {}
+        String? o; try { o = await uploadOne(list[i], t); } catch (_) {}
+        if (token != t) break;
         if (o != null) { list[i]..obj = o..at = nowSec(); cart.add(o); imgs[o] = list[i].thumb; if (!album.contains(o)) album.insert(0, o); ok++; await _savePick(list[i]); } else { fail++; }
       }
-    } finally { _uploading = false; busy = false; }
+    } finally { _uploading = false; busy = false; try { await sp?.remove('upRun'); } catch (_) {} }
+    if (token != t) { notifyListeners(); return; }
     upOk = ok; rescorePicks(); upMsg = 'הועלו $ok תמונות' + (fail > 0 ? ', $fail נכשלו. לחצו "העלו שוב" לנסות את אלה שנכשלו' : '') + '. הן ממתינות בענן הפרטי שלכם.'; notifyListeners();
   }
   /// Loads the account's album. Stops cleanly when the account goes away meanwhile (logout): what comes back after that is dropped; albumBusy is always reset.
