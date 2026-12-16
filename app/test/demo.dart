@@ -27,7 +27,7 @@ class DemoState extends AppState {
   @override Future<void> loadYears() async => calls.add('loadYears');
   @override Future<void> scan() async => calls.add('scan');
   @override Future<bool> scanAll() async { calls.add('scanAll'); return true; }
-  @override Future<void> autoRun() async => calls.add('autoRun');
+  @override Future<void> startScan(String m) async => calls.add('startScan:$m');
   @override Future<void> rank() async => calls.add('rank');
   @override Future<void> uploadPicks() async => calls.add('uploadPicks');
   @override Future<void> loadAlbum() async => calls.add('loadAlbum');
@@ -36,6 +36,13 @@ class DemoState extends AppState {
   @override Future<bool> restore() async { calls.add('restore'); return false; }
   @override Future<void> resetCache() async => calls.add('resetCache');
   @override Future<void> scanMore() async => calls.add('scanMore');
+  @override void pauseScan() => calls.add('pauseScan');
+  @override void resumeScan() => calls.add('resumeScan');
+  @override Future<void> continueJob() async => calls.add('continueJob');
+  @override Future<void> cancelScan() async => calls.add('cancelScan');
+  /// Demo: a scan loop is alive (pause and cancel are offered while it is).
+  bool demoLive = true;
+  @override bool get scanLive => demoLive;
   @override void openPeople() { calls.add('openPeople'); super.openPeople(); }
   @override Future<void> setUsePeople(bool v) async { calls.add('setUsePeople'); people.on = v; notifyListeners(); }
   @override Future<void> confirmPeople(Set<int> ids) async { calls.add('confirmPeople'); people..choose(ids)..on = ids.isNotEmpty; notifyListeners(); }

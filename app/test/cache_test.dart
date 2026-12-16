@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smileyon_app/cache.dart';
+import 'demo.dart';
 
 // Demo data only: fictional ids and captions.
 void main() {
@@ -156,5 +157,15 @@ void main() {
   test('missingRanks', () {
     final c = ScanCache(path); c.putRank('a', RankRec(p: 'k', score: 1, faces: 0));
     expect(missingRanks(['a', 'b', 'c'], c, 'k'), [1, 2]); expect(missingRanks(['a', 'b', 'c'], c, 'other'), [0, 1, 2]);
+  });
+
+  test('a cache of 20,000 records saves and loads back; prints the time of one save', () async {
+    final c = ScanCache(path);
+    for (int i = 0; i < 20000; i++) { c.putShot('demo-$i', demoShot(i, 2010 + i % 15).toRec()); } // fictional demo records
+    final sw = Stopwatch()..start(); final data = jsonEncode({'shots': {for (final id in c.shotIds) id: c.shot(id, 0)!.toJson()}}); sw.stop(); // the encoding part of a save, as ScanCache._write builds it
+    final sv = Stopwatch()..start(); await c.save(); sv.stop();
+    // ignore: avoid_print
+    print('20,000 records: JSON encoding ${sw.elapsedMilliseconds} ms (${data.length} chars), whole save (encode + write + rename) ${sv.elapsedMilliseconds} ms');
+    final back = ScanCache(path); await back.load(); expect(back.shotCount, 20000);
   });
 }

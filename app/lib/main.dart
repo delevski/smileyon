@@ -13,8 +13,11 @@ import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import 'analyzer.dart';
 import 'api.dart';
+import 'bench.dart';
+import 'bench_ui.dart';
 import 'book.dart';
 import 'cache.dart';
 import 'face_model.dart';
@@ -22,6 +25,7 @@ import 'pages.dart';
 import 'layouts_data.dart';
 import 'people.dart';
 import 'prompt.dart';
+import 'scan_ui.dart';
 import 'score.dart';
 import 'ui.dart';
 import 'layout_fit.dart';
@@ -130,14 +134,14 @@ String sceneHe(String scene) { final k = scene.trim().toLowerCase(); final he = 
 /// The scan's one line about photos whose face detection failed ('' when none).
 String detFailLine(int n) => n <= 0 ? '' : n == 1 ? 'זיהוי הפנים נכשל בתמונה אחת' : 'זיהוי הפנים נכשל ב-$n תמונות';
 
-/// The scan's lines about how long the analysis took ('' when no photo was analysed): the total and the mean per photo, then where the mean went
-/// and how many photos the quick pass settled. Seconds with one decimal.
-String scanTimeLine(ScanTiming t) {
+/// The scan's lines about how long the analysis took ('' when no photo was analysed): the total (the wall clock [wallMs] when given and positive, else the summed
+/// parts) and the mean per photo, then where the work per photo went; the quick pass appears only when it ran. Seconds with one decimal.
+String scanTimeLine(ScanTiming t, {int? wallMs}) {
   if (t.n <= 0) return '';
   String s(int ms) => (ms / 1000 / t.n).toStringAsFixed(1);
-  final all = t.base + t.quick + t.bigImg + t.bigDet + t.people, sec = (all / 1000).round();
+  final all = (wallMs != null && wallMs > 0) ? wallMs : t.base + t.quick + t.bigImg + t.bigDet + t.people, sec = (all / 1000).round(), q = t.quick > 0 || t.quickN > 0;
   return 'ניתוח ${t.n} תמונות ארך ${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')} דקות, ${s(all)} שניות לתמונה\n'
-      'מתוכן: הכנה ${s(t.base)}, זיהוי מהיר ${s(t.quick)}, תמונה גדולה ${s(t.bigImg)}, זיהוי מדויק ${s(t.bigDet)}, אנשים ${s(t.people)}. ${t.quickN} תמונות זוהו בשלב המהיר';
+      'זמן עבודה לתמונה: הכנה ${s(t.base)}, ${q ? 'זיהוי מהיר ${s(t.quick)}, ' : ''}תמונה גדולה ${s(t.bigImg)}, זיהוי מדויק ${s(t.bigDet)}, אנשים ${s(t.people)}${q ? '. ${t.quickN} תמונות זוהו בשלב המהיר' : ''}';
 }
 
 /// The footnote lines of the reason screen about faces: found by the device (not measured when detection failed) and by the agent, the size of the
@@ -176,7 +180,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> init() async {
     try { await prepare(); } catch (_) {} // a failing step must not leave the shell on the wordmark: the stage is still decided below (first screen without token/welcomed, else the years)
-    _life ??= AppLifecycleListener(onResume: onResume);
+    _life ??= AppLifecycleListener(onResume: onResume, onStateChange: onLifecycle); // every state goes to the scan's hold ([onLifecycle]); onResume keeps its own work
     // the first screen only on a first open without an account; a stored token counts as welcomed. The process may have died while the browser was open: a pending upload of restored picks goes on.
     final go = stage == Stage.login && welcomed; if (go) stage = Stage.years;
     ready = true; notifyListeners();
@@ -187,10 +191,25 @@ class AppState extends ChangeNotifier {
   @visibleForTesting Future<void> prepare() async {
     try { final sp = await SharedPreferences.getInstance(); token = sp.getString('token'); welcomed = token != null || (sp.getBool('welcomed') ?? false); picksPerYear = sp.getInt('picksPerYear') ?? 10; } catch (_) {}
     try { await book.load(); } catch (_) {}
-    try { cache = ScanCache('${(await getApplicationDocumentsDirectory()).path}/scan_cache.json'); await cache!.load(); } catch (_) { cache = null; }
+    // a job in the file is a scan that did not finish (paused, or the process was killed while it ran): it is offered on the years screen ([jobLeftover]), nothing starts by itself
+    try { final d = await docsDir(); cache = ScanCache('$d/scan_cache.json'); await cache!.load(); jobFile = ScanJobFile('$d/scan_job.json'); job = await jobFile!.load(); if (job?.st == 'run') job!.st = 'pause'; } catch (_) { cache = null; }
+    if (Bench.enabled) { try { useBench(Bench(priv: Directory(await docsDir()), pub: await _extDir())); } catch (_) {} } // dev builds only: the scan benchmark (nothing of it runs until its screen is opened)
     try { final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first); links.uriLinkStream.listen(_onLink); } catch (_) {}
-    _peopleLoad ??= _loadPeople(); // not awaited: the first screen never waits for the model; a scan waits for it (see [_peopleUp])
+    _peopleLoad ??= loadPeople(); // not awaited: the first screen never waits for the model; a scan waits for it (see [_peopleUp])
   }
+  /// The scan-speed benchmark of a dev build ([Bench.enabled]); always null in a release build. Opened by a long press on the version label.
+  Bench? bench; bool _benchOn = false;
+  /// Uses [b] as the benchmark and keeps the screen on while one of its runs is in progress ([keepAwake]).
+  void useBench(Bench b) { if (!Bench.enabled) return; bench = b..addListener(_benchAwake); }
+  void _benchAwake() { if (!Bench.enabled) return; final r = bench?.running ?? false; if (r == _benchOn) return; _benchOn = r; keepAwake(r); }
+  /// The benchmark screen may open: nothing busy, no gallery listing, no scan or ranking alive (a paused scan holds the guard too).
+  bool get benchOk => !busy && !_listing && !_job.on && !scanLive;
+  /// The app's external files directory (the benchmark's export and hold file), or null.
+  static Future<Directory?> _extDir() async { try { return await getExternalStorageDirectory(); } catch (_) { return null; } }
+  /// The app documents directory (scan cache, job file). A seam for tests.
+  @visibleForTesting Future<String> docsDir() async => (await getApplicationDocumentsDirectory()).path;
+  /// Starts the people load ([_loadPeople]). A seam for tests (no model there).
+  @visibleForTesting Future<void> loadPeople() => _loadPeople();
   Future<void>? _peopleLoad; bool _peopleLate = false, _peopleDone = false; // _peopleLate: the app stopped waiting for the load, which then changes nothing when it ends; _peopleDone: the load ended (either way)
   /// Loads the face model once, then faces.json. Never throws; any failure leaves [peopleReady] false (the app behaves as without people).
   /// The model goes to [Analyzer.model] together with the store, so embeddings are measured in every scan from then on (filter on or off), and never when they could not be kept.
@@ -207,8 +226,8 @@ class AppState extends ChangeNotifier {
   /// Waits for the people load started by [prepare], at most 20 seconds (with a line in [msg] meanwhile); after that the session goes on without people.
   Future<void> _peopleUp() async {
     final f = _peopleLoad; if (f == null || _peopleDone || _peopleLate) return;
-    final m0 = msg; msg = 'מכין זיהוי אנשים...'; notifyListeners();
-    try { await f.timeout(const Duration(seconds: 20)); } catch (_) {}
+    final m0 = msg; msg = 'מכין זיהוי אנשים...'; prepPeople = true; notifyListeners();
+    try { await f.timeout(const Duration(seconds: 20)); } catch (_) {} finally { prepPeople = false; }
     if (!_peopleDone) _peopleLate = true;
     msg = m0; notifyListeners();
   }
@@ -223,12 +242,19 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
   @visibleForTesting Future<void> onLink(Uri u) => _onLink(u);
-  /// With a token and the 'upPending' flag: clears the flag and uploads the picks on screen (if any). True when an upload ran.
+  /// With a token and the 'upPending' flag (the return from a sign-in asked for by an upload): clears the flag and uploads the picks on screen (if any).
+  /// With the 'upRun' flag (an upload that was cut by the process dying, see [uploadPicks]): always clears it, and with a token and a pick on screen
+  /// that has no object name yet, uploads; the picks already saved as uploaded are skipped. One upload for both flags. True when an upload ran.
   Future<bool> _resumeUpload() async {
-    final sp = await SharedPreferences.getInstance(); if (token == null || !(sp.getBool('upPending') ?? false)) return false;
-    await sp.remove('upPending'); if (!results.values.any((l) => l.isNotEmpty)) return false;
+    if (_uploading) return true; // an upload runs: its own 'upRun' stays (a sign-in link arriving meanwhile must not clear it)
+    final sp = await SharedPreferences.getInstance(); final run = sp.getBool('upRun') ?? false, pend = sp.getBool('upPending') ?? false;
+    if (run) await sp.remove('upRun');
+    if (token == null || !(run || pend)) return false;
+    if (pend) await sp.remove('upPending');
+    final ps = results.values.expand((e) => e); if (pend ? ps.isEmpty : !ps.any((x) => x.obj == null)) return false;
     await uploadPicks(); return true;
   }
+  @visibleForTesting Future<bool> resumeUpload() => _resumeUpload();
   /// A plain sign-in (first screen, album, book, cart): drops a pending upload left by a sign-in that never came back, so it cannot upload picks nobody asked for.
   Future<void> login() async { await (await SharedPreferences.getInstance()).remove('upPending'); await openSignin(); }
   /// Opens Google sign-in in the browser.
@@ -240,34 +266,41 @@ class AppState extends ChangeNotifier {
   Future<void> skipLogin() async { stage = Stage.years; await loadYears(); notifyListeners(); }
   /// Drops the account and what came from the server; the stage, the picks and the on-device cache stay. Uploaded objects belong to the account, so every pick forgets its obj (also in the saved last run).
   Future<void> logout() async {
-    await (await SharedPreferences.getInstance()).remove('token'); token = null; album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
+    token = null; // before the first wait: a running upload sees it at once and starts no further photo under this account
+    final sp = await SharedPreferences.getInstance(); await sp.remove('token'); await sp.remove('upRun'); album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
     for (final p in results.values.expand((e) => e)) { p.obj = null; p.at = null; }
     final c = cache; for (final l in c?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) { l.obj = null; l.at = null; }
     notifyListeners(); await c?.save();
   }
 
   Future<void> loadYears() async {
-    msg = ''; final ps = await PhotoManager.requestPermissionExtend(requestOption: const PermissionRequestOption(androidPermission: AndroidPermission(type: RequestType.image, mediaLocation: false))); _full = ps.isAuth; // limited access lists only the photos the user shared: nothing may be pruned then
-    // images only: the default (images and videos) needs READ_MEDIA_VIDEO, which the app does not declare; photo_manager then reports denied on Android 13 and limited on 14+ even with full access
-    if (!ps.hasAccess) { msg = 'אין הרשאה לגלריה. אפשרו גישה לתמונות בהגדרות.'; notifyListeners(); return; }
-    busy = true; notifyListeners(); all = await Analyzer.list(); _applyCache(); yearCounts = {};
+    msg = ''; final ps = await askGallery(); _full = ps.full; // limited access lists only the photos the user shared: nothing may be pruned then
+    if (!ps.access) { msg = 'אין הרשאה לגלריה. אפשרו גישה לתמונות בהגדרות.'; notifyListeners(); return; }
+    busy = true; notifyListeners(); all = await listGallery(); _applyCache(); yearCounts = {};
     for (final s in all) { yearCounts[s.year] = (yearCounts[s.year] ?? 0) + 1; }
     chosenYears..clear()..addAll((yearCounts.keys.toList()..sort((a, b) => b.compareTo(a))).take(6));
-    bool back = false; if (results.isEmpty) { try { back = await restore(); } catch (_) { back = false; } } // the last picks first: when they come back, no auto run
-    busy = false; rescorePicks(); notifyListeners(); if (back) return; // a rescore held back by busy (the people loaded during the restore) runs now
-    final sp = await SharedPreferences.getInstance();
-    if (all.isNotEmpty && results.isEmpty && !(sp.getBool('autoDone') ?? false)) { _autoRun(); } // the gallery was just listed: no re-list
+    if (results.isEmpty) { try { await restore(); } catch (_) {} } // the last picks come back first (stage results)
+    busy = false; rescorePicks(); notifyListeners(); // a rescore held back by busy (the people loaded during the restore) runs now; no scan starts by itself: the customer asks for it on the years screen
   }
+  /// The gallery permission, images only: the default (images and videos) needs READ_MEDIA_VIDEO, which the app does not declare; photo_manager then reports denied on Android 13 and limited on 14+ even with full access.
+  /// [full] = full access (limited access lists only the photos the user shared). A seam for tests.
+  @visibleForTesting Future<({bool access, bool full})> askGallery() async { final ps = await PhotoManager.requestPermissionExtend(requestOption: const PermissionRequestOption(androidPermission: AndroidPermission(type: RequestType.image, mediaLocation: false))); return (access: ps.hasAccess, full: ps.isAuth); }
+  /// The gallery listing, newest first. A seam for tests.
+  @visibleForTesting Future<List<Shot>> listGallery() => Analyzer.list();
 
   /// Re-reads the gallery, so photos taken while the app is open are seen. Known photos keep their Shot objects (picks stay valid); new ones get their cache record. The chosen years stay. A listing that comes back empty changes nothing.
   Future<void> _relist() async {
     if (_listing) return; _listing = true;
     try {
-      final fresh = await Analyzer.list(); if (fresh.isEmpty) return;
-      final m = mergeGallery(fresh, all); all = m.all; final c = cache;
-      _prune(); if (c != null) { for (final s in m.added) { final r = c.shot(s.a.id, s.a.modifiedDateSecond ?? 0); if (r != null) { s.apply(r); _done.add(s.a.id); } } }
-      yearCounts = {}; for (final s in all) { yearCounts[s.year] = (yearCounts[s.year] ?? 0) + 1; }
+      final fresh = await listGallery(); if (fresh.isEmpty) return;
+      _merge(fresh);
     } catch (_) {} finally { _listing = false; }
+  }
+  /// [fresh] (not empty) merged into [all] ([mergeGallery]): new photos get their cache record, the year counts are redone.
+  void _merge(List<Shot> fresh) {
+    final m = mergeGallery(fresh, all); all = m.all; final c = cache;
+    _prune(); if (c != null) { for (final s in m.added) { final r = c.shot(s.a.id, s.a.modifiedDateSecond ?? 0); if (r != null) { s.apply(r); _done.add(s.a.id); } } }
+    yearCounts = {}; for (final s in all) { yearCounts[s.year] = (yearCounts[s.year] ?? 0) + 1; }
   }
   /// [_relist] for a scan the user started: busy with a message meanwhile, so the scan buttons show as disabled; busy is reset whatever happens.
   Future<void> _relistShown() async {
@@ -275,7 +308,8 @@ class AppState extends ChangeNotifier {
     try { await _relist(); } finally { busy = false; msg = ''; rescorePicks(); notifyListeners(); }
   }
   /// Back in the foreground on the results: re-list the gallery and recount the new photos (no restore, no scan).
-  Future<void> onResume() async { if (stage != Stage.results || busy || _listing) return; await _relist(); newCount = _countNew(); notifyListeners(); }
+  Future<void> onResume() async { if (stage != Stage.results || busy || _listing) return; if (Bench.enabled && bench?.running == true) return; // no re-list or prune inside a benchmark measurement
+    await _relist(); newCount = _countNew(); notifyListeners(); }
 
   /// Brings back the last picks (years, picks with their uploaded obj) from the cache. True when something came back; the stage is then results.
   Future<bool> restore() async {
@@ -310,12 +344,13 @@ class AppState extends ChangeNotifier {
   /// A people load still running is waited for first (bounded); without a store (no model, or the load was given up on), faces.json is cleared through a store of its own.
   /// Runs under the run guard, so no scan or ranking can start while the files are deleted; refused while one runs or while busy.
   /// Holds busy with a line for its whole run (it may wait for the people load), so the scan buttons and the toggle show as disabled; both are released on every exit.
+  /// A scan that did not finish goes too (job and job file); a paused scan holds the guard, so the reset is refused then.
   Future<void> resetCache() async {
     if (busy) return;
     await _job.run(() async { busy = true; msg = 'מאפס את הסריקה...'; notifyListeners(); try { await _resetCache(); } finally { busy = false; msg = ''; notifyListeners(); } });
   }
   Future<void> _resetCache() async {
-    await cache?.clear(); _done.clear(); _tried.clear(); _failed.clear(); analyzed = []; facesSeen = 0; newCount = 0; _crops.clear();
+    job = null; await jobFile?.clear(); await cache?.clear(); _done.clear(); _tried.clear(); _failed.clear(); analyzed = []; facesSeen = 0; newCount = 0; _crops.clear();
     await _peopleUp();
     try {
       await (() async {
@@ -375,7 +410,9 @@ class AppState extends ChangeNotifier {
   void _recount() { analyzed = all.where((s) => chosenYears.contains(s.year) && _done.contains(s.a.id)).toList(); facesSeen = analyzed.where((s) => s.faces > 0).length; }
 
   final OneRun _job = OneRun(); // the scan or ranking running now, if any
-  int perYear = 120; bool autoMode = false; int picksPerYear = 10;
+  int picksPerYear = 10;
+  /// The scan the customer asked for: set while it runs, while paused, and when it did not finish (see [jobLeftover]); saved in [jobFile] (null without a path, as in widget tests).
+  ScanJobFile? jobFile; ScanJob? job;
   final BookCfg book = BookCfg(); bool pdfBusy = false; String pdfMsg = '';
   Future<void> exportPdf(List<String> objs) async {
     if (pdfBusy) return; pdfBusy = true; pdfMsg = 'מכין PDF, זה יכול לקחת דקה...'; notifyListeners();
@@ -390,72 +427,201 @@ class AppState extends ChangeNotifier {
   /// Stores the customer's caption for [o]; null goes back to the agent's caption.
   Future<void> setCaption(String o, String? text) async { if (text == null) { book.caps.remove(o); } else { book.caps[o] = text.trim(); } notifyListeners(); await book.save(); }
 
-  /// Entry point of "start analysis". Re-lists the gallery first (photos taken since it was listed), then scans the chosen years.
-  Future<void> scan() async {
-    if (_listing || busy || _job.on) return; await _relistShown();
-    await scanAll();
+  /// The photos of [years] a scan would analyse now: per year the new ones first, then a sample ([planScan]); up to 300 a year with the people filter ([f]), otherwise 120.
+  List<String> _planYears(Iterable<int> years, bool f) {
+    final plan = _plan(), out = <String>[];
+    for (final y in years) { final refs = _refs(y); out.addAll(planScan(year: refs, analyzed: plan, since: yearSince(refs, plan), perYear: f ? 300 : 120)); }
+    return out;
   }
-  /// "סרקו עוד": another scan of the chosen years (the next photos not analysed yet), then ranking.
-  Future<void> scanMore() => scan();
+  List<JobPhoto> get _gallery => [for (final s in all) (id: s.a.id, year: s.year, created: s.a.createDateSecond ?? 0)];
+  /// What a scan of [mode] ('all' | 'years') would do now: photos to analyse, and photos of its scope (the whole gallery, or the chosen years) that are already scanned and are not analysed again. Changes nothing.
+  ({int todo, int skipped}) scanPreview(String mode) {
+    final plan = _plan(), yrs = mode == 'all' ? yearCounts.keys.toSet() : chosenYears.toSet();
+    final todo = mode == 'all' ? jobTodo(ScanJob(m: 'all', y: const [], f: false, n: 0, t: 0), gallery: _gallery, scanned: plan).length : _planYears(chosenYears, usePeople).length;
+    return (todo: todo, skipped: all.where((s) => yrs.contains(s.year) && plan.contains(s.a.id)).length);
+  }
+  /// Starts a confirmed scan of [mode]: 'years' = the chosen years (the planned photos are stored in the job), 'all' = every year (the job stores none: its to-do list is the gallery's unscanned photos, newest first).
+  /// Refused while busy, listing, another run holds the guard (a paused scan holds it too), or a job exists (a leftover is continued or cancelled, never replaced).
+  /// The guard is taken before anything changes: the re-list (photos taken since), the chosen years ('all': every year) and the job all happen inside it, so a refused start changes nothing.
+  Future<void> startScan(String mode) async {
+    if (_listing || busy || _job.on || job != null) return;
+    if (Bench.enabled && bench?.running == true) return; // a benchmark run measures the analyser alone
+    await _job.run(() async {
+      await _relistShown();
+      if (mode == 'all') { chosenYears..clear()..addAll(yearCounts.keys); }
+      final f = usePeople, y = chosenYears.toList()..sort(), plan = _plan();
+      final j = mode == 'all' ? ScanJob(m: 'all', y: y, f: f, n: 0, t: nowSec()) : ScanJob(m: 'years', y: y, f: f, ids: _planYears(y, f), n: 0, t: nowSec());
+      j.n = jobTodo(j, gallery: _gallery, scanned: plan).length;
+      job = j; await jobFile?.save(j);
+      await _scanAll(own: true); // a throw inside keeps the job (paused) for the card; a cancel or a normal end deletes it
+    });
+  }
+  /// Entry point of "start analysis" and "סרקו עוד": a scan of the chosen years, started without a question.
+  Future<void> scan() => startScan('years');
+  Future<void> scanMore() => startScan('years');
 
-  /// People filter applies to this run: the toggle is on and this is not the automatic run (which stays unfiltered).
-  bool get _filtering => usePeople && !autoMode;
+  /// A leftover job ([jobLeftover]): re-lists the gallery, then runs the loop on what is left of it, with the job's own years and people filter.
+  /// Refused while busy, listing or a run holds the guard. When the gallery cannot be read (no access, or an empty listing) the job stays and [msg] says so.
+  Future<void> continueJob() async {
+    if (job == null || busy || _listing || _job.on) return;
+    if (Bench.enabled && bench?.running == true) return; // also while a stopped run finishes its photo in flight
+    await _job.run(() async {
+      final j = job; if (j == null) return;
+      var fresh = <Shot>[]; busy = true; _listing = true; msg = 'בודק תמונות חדשות בגלריה...'; notifyListeners();
+      try { final ps = await askGallery(); _full = ps.full; if (ps.access) fresh = await listGallery(); } catch (_) {} finally { busy = false; _listing = false; msg = ''; }
+      if (fresh.isEmpty) { msg = 'אין גישה לתמונות כרגע. הסריקה שלא הסתיימה נשמרה.'; notifyListeners(); return; }
+      _merge(fresh);
+      chosenYears..clear()..addAll(j.y.where(yearCounts.containsKey)); j.st = 'run'; await jobFile?.save(j);
+      await _scanAll(own: true);
+    });
+  }
 
-  /// Analyses the planned photos of the chosen years (300 a year with the people filter), groups their faces, then ranks.
-  /// With the filter on and nobody chosen yet: the people screen opens (ranking waits for [confirmPeople]), or, when no person is shown, ranking runs unfiltered with a note.
-  /// False when refused (another scan or ranking runs) or when the scan failed before ranking (see [_scanAll]).
+  /// People filter of this run: the one its job started with (also through its ranking step), otherwise the toggle now. A leftover job does not count: it is not running.
+  bool get _filtering => _runF ?? usePeople;
+  bool? _runF; // the filter flag of the scan running now, until its ranking step ended
+
+  /// The customer paused the scan / the app is in the background ([onLifecycle]). Two flags: the loop waits while either is set; releasing one never clears the other.
+  bool paused = false, held = false;
+  /// The scan waits for the people model ([_peopleUp]): the scan screen shows [msg] ("מכין זיהוי אנשים...") instead of the count.
+  bool prepPeople = false;
+  /// [etaLine] of the running scan; '' when paused or held, and before 20 photos of this run.
+  String eta = '';
+  bool _loopOn = false, _cancel = false; // _loopOn: a scan is alive from its start to the end of its analysis loop (pause and cancel act only then); _cancel: the customer cancelled it
+  Completer<void>? _gate; // what a paused or held loop waits on; completed by resume, a released hold or cancel ([_open]), never twice
+  int _holdN = 0; // raised when a hold begins: a photo whose analysis spanned a hold is thrown away and analysed again
+  ScanJob? _cur; // the job of the running scan (persisted, or the transient one of a scan without a job)
+  /// Photos of the job finished (analysed or failed): of the running scan, else of the leftover job; 0 without a job.
+  int get scanDone => (_cur ?? job)?.d ?? 0;
+  /// Photos of the job still to analyse (the to-do length when it was last built, minus those finished since).
+  int get scanLeft { final j = _cur ?? job; return j == null ? 0 : (j.n - j.d).clamp(0, j.n); }
+  /// A scan loop is alive (from its start to the end of its analysis loop): the only time pause and cancel act, so the scan screen offers them only then.
+  bool get scanLive => _loopOn;
+  /// A scan that did not finish and is not running (paused before the app was closed, killed, or ended by a throw): the card on the years screen offers to continue or cancel it.
+  bool get jobLeftover => job != null && !_job.on;
+  /// Pauses the running scan after the photo in work. Nothing without a live loop, when already paused, or once cancelled.
+  void pauseScan() { if (!_loopOn || paused || _cancel) return; paused = true; eta = ''; notifyListeners(); }
+  /// Continues a paused scan (a hold, if any, still holds it). Nothing without a live loop or when not paused.
+  void resumeScan() { if (!_loopOn || !paused) return; paused = false; _open(); notifyListeners(); }
+  /// Cancels the running scan (after the photo in work; what was analysed is kept, no ranking) or deletes a leftover job. Nothing otherwise (also not while a scan groups or ranks).
+  Future<void> cancelScan() async {
+    if (_loopOn) { if (_cancel) return; _cancel = true; _open(); notifyListeners(); return; }
+    if (job == null || _job.on) return;
+    job = null; await jobFile?.clear(); notifyListeners();
+  }
+  /// The app's lifecycle: paused, hidden or detached hold the scan (the system may stop the process at any moment); resumed releases the hold.
+  /// inactive changes nothing (a permission dialog or the notification shade must not hold the scan).
+  void onLifecycle(AppLifecycleState s) {
+    // dev builds: the benchmark is told whether the app is in front; a run measured partly in the background would be wrong, so it is discarded and the
+    // queue runs it again from its first photo once the app is back (after a full cool-down)
+    if (Bench.enabled) bench?.setForeground(s == AppLifecycleState.resumed || s == AppLifecycleState.inactive);
+    if (s == AppLifecycleState.paused || s == AppLifecycleState.hidden || s == AppLifecycleState.detached) { if (!held) { held = true; _holdN++; eta = ''; notifyListeners(); } }
+    else if (s == AppLifecycleState.resumed && held) { held = false; _open(); notifyListeners(); }
+  }
+  void _open() { final g = _gate; _gate = null; if (g != null && !g.isCompleted) g.complete(); }
+  /// One photo's analysis (gallery and ML Kit plugins) on detector [slot] (each analysis running at the same time has a slot of its own). A seam for tests.
+  @visibleForTesting Future<bool> analyzeShot(Shot s, {int slot = 0}) => Analyzer.analyze(s, slot: slot);
+  /// Photos the scan loop analyses at once ([DetCfg.product]); tests set 1 for the one-at-a-time order.
+  @visibleForTesting int scanPar = DetCfg.product.par;
+  /// Keeps the screen on while photos are analysed (wakelock_plus); errors are swallowed (no plugin in tests).
+  @visibleForTesting Future<void> keepAwake(bool on) async { try { if (on) { await WakelockPlus.enable(); } else { await WakelockPlus.disable(); } } catch (_) {} }
+  @visibleForTesting int nowMs() => DateTime.now().millisecondsSinceEpoch;
+  /// Detection timeouts of an earlier run (or before a pause or hold) do not skip this one. A seam for tests.
+  @visibleForTesting void newScan() => Analyzer.newScan();
+  /// Ends the detection timeout streak only (timing kept): after a pause or hold, and when a result is thrown away because a hold happened during it. A seam for tests.
+  @visibleForTesting void resetTimeouts() => Analyzer.resetTimeouts();
+  /// The ranking step of a scan. A seam for tests.
+  @visibleForTesting Future<void> rankStep() => _rank();
+  /// Stores one analysed photo ([_store]). A seam for tests.
+  @visibleForTesting void storeShot(Shot s) => _store(s);
+  /// Photos whose analysis failed this session. For tests.
+  @visibleForTesting Set<String> get failedIds => Set.unmodifiable(_failed);
+
+  /// A scan without a stored job (tests, and the same path as the people screen's rescan); never touches a leftover job. False when refused (another scan or ranking runs), when the scan failed, or when it was cancelled.
   Future<bool> scanAll() async { var ok = false; final ran = await _job.run(() async { ok = await _scanAll(); }); return ran && ok; }
-  /// A throw before ranking (a cache save, planning) ends on the picks if there are any, otherwise on the years, with an error line; never on the scan screen, which has no way out.
-  /// False only for that failure.
-  Future<bool> _scanAll() async {
-    stage = Stage.scanning; fYear = null; prog = 0; _rescore = false; _detNote = ''; notifyListeners();
+  /// Analyses the to-do list of the job, groups the faces, then ranks. [own]: the run of [job] (only [startScan] and [continueJob] pass it), whose progress and state go to [jobFile];
+  /// otherwise a transient job of the chosen years (300 a year with the people filter), and a leftover [job] stays as it is.
+  /// With the filter of the run on and nobody chosen yet: the people screen opens (ranking waits for [confirmPeople]), or, when no person is shown, ranking runs unfiltered with a note.
+  /// Up to [scanPar] photos are analysed at once, each on a detector slot of its own; a photo counts as done (job.d) only when its own analysis has finished, and everything after an
+  /// analysis returns runs in one synchronous block. Before a photo starts: cancelled, the loop ends; paused or held, the photos in work finish first, then cache, faces and job are saved
+  /// and the screen may sleep until resume, a released hold or cancel. A photo whose analysis spanned a hold is thrown away and analysed again first (the system may have stopped the
+  /// plugins meanwhile). Cache and job are saved every 20 s ([saveDue]). Time left ([eta]) and the time line use the wall time between finished photos (pause and hold waits not counted).
+  /// Cancel: what was analysed is kept (also the photos in work, which are awaited) and saved as at a normal end, the job is deleted, no ranking; back to the picks if any, otherwise the years. False.
+  /// A throw (a cache save, planning) ends on the picks if there are any, otherwise on the years, with an error line, never on the scan screen; the job is kept (paused) so it can be continued. False.
+  Future<bool> _scanAll({bool own = false}) async {
+    stage = Stage.scanning; fYear = null; prog = 0; _rescore = false; _detNote = ''; _loopOn = true; _cancel = false; eta = ''; notifyListeners();
+    final c = cache, fs = faceStore, failed = <Shot>[]; var detFailed = 0, wall = 0; // wall: active wall time of the analysis loop (waits not counted)
     try {
-      _recount(); await _peopleUp(); Analyzer.newScan(); // timeouts of an earlier scan do not skip this one
-      final c = cache, fs = faceStore, todo = <Shot>[], per = _filtering ? 300 : perYear, plan = _plan(), failed = <Shot>[]; var detFailed = 0;
-      for (final y in chosenYears) {
-        final ys = {for (final s in all) if (s.year == y) s.a.id: s}, refs = _refs(y);
-        for (final id in planScan(year: refs, analyzed: plan, since: yearSince(refs, plan), perYear: per)) { todo.add(ys[id]!); }
-      }
-      for (int i = 0; i < todo.length; i++) {
-        msg = 'מנתח תמונה ${i + 1} מתוך ${todo.length}'; prog = (i + 1) / todo.length; notifyListeners();
-        // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [_fail], [isScanned])
-        try { if (await Analyzer.analyze(todo[i])) { final had = _done.contains(todo[i].a.id); _store(todo[i]); if (todo[i].detErr != null) detFailed++; if (!had) { analyzed.add(todo[i]); if (todo[i].faces > 0) facesSeen++; } } else { _failed.add(todo[i].a.id); failed.add(todo[i]); } } catch (_) { _failed.add(todo[i].a.id); failed.add(todo[i]); }
-        if (c != null && (i + 1) % 50 == 0) await c.save();
-        if (fs != null && peopleReady && (i + 1) % 200 == 0) unawaited(fs.save(kFaceModelId)); // faces of a long scan survive a killed process; not awaited (saves run in order), so the loop does not wait for the file
-      }
-      _detNote = [detFailLine(detFailed), scanTimeLine(Analyzer.timing)].where((x) => x.isNotEmpty).join('\n'); // shown under the picks after the ranking (the photos themselves are analysed and can be picked; their faces are not measured)
+      try {
+        _recount(); await _peopleUp(); newScan(); // timeouts of an earlier scan do not skip this one
+        final plan = _plan(), j = own ? job! : ScanJob(m: 'years', y: chosenYears.toList(), f: usePeople, ids: _planYears(chosenYears, usePeople), n: 0, t: nowSec());
+        _cur = j; _runF = j.f;
+        final byId = {for (final s in all) s.a.id: s}, todo = [for (final id in jobTodo(j, gallery: _gallery, scanned: plan)) if (byId[id] != null) byId[id]!];
+        j.n = j.d + todo.length; msg = countLine(j.d, j.n); prog = j.n == 0 ? 0 : j.d / j.n; notifyListeners();
+        var lastSave = nowMs(), lastNote = lastSave - 250, lastDone = lastSave, done = 0; final pace = <int>[];
+        if (todo.isNotEmpty) {
+          await keepAwake(true);
+          final par = scanPar < 1 ? 1 : scanPar, free = [for (var k = par - 1; k >= 0; k--) k], redo = <Shot>[], fly = <Future<void>>{}; var next = 0;
+          // one photo on [slot]: its analysis, then everything after it in one synchronous block (two completions never interleave)
+          Future<void> one(Shot s, int slot) async {
+            final h = _holdN; var ok = false;
+            try { ok = await analyzeShot(s, slot: slot); } catch (_) {} // a throw counts as a failed analysis
+            free.add(slot);
+            // the app went to the background meanwhile: the result is not trusted, the same photo again (first); a timeout it caused must not count towards the skip streak
+            if (_holdN != h) { resetTimeouts(); redo.add(s); return; } // Analyzer.timing keeps the discarded photo's time (not subtracted)
+            // a photo whose analysis fails (false or a throw) counts as tried for the session and is retried on at most 2 later scans (see [isScanned])
+            // a throw while storing (the record, the people) counts as a failed analysis of that photo, so a continued job does not start with it again
+            if (ok) { final had = _done.contains(s.a.id), hadT = _tried.contains(s.a.id); try { storeShot(s); } catch (_) { ok = false; if (!had) _done.remove(s.a.id); if (!hadT) _tried.remove(s.a.id); }
+              if (ok) { if (s.detErr != null) detFailed++; if (!had) { analyzed.add(s); if (s.faces > 0) facesSeen++; } } }
+            if (!ok) { _failed.add(s.a.id); failed.add(s); }
+            final t = nowMs(); done++; j.d++; pace.add(t - lastDone); wall += t - lastDone; lastDone = t; if (pace.length > 30) pace.removeAt(0); // pace: wall time between finished photos
+            eta = paused || held ? '' : etaLine(pace, todo.length - done, done); msg = countLine(j.d, j.n); prog = j.d / j.n;
+            if (done == todo.length || t - lastNote >= 250) { lastNote = t; notifyListeners(); }
+          }
+          try {
+            while (true) {
+              if (_cancel) break;
+              if (paused || held) {
+                if (fly.isNotEmpty) { await Future.wait(fly.toList()); continue; } // the photos in work finish first (kept, or thrown away after a hold)
+                if (c != null) await c.save(); if (fs != null && peopleReady) unawaited(fs.save(kFaceModelId));
+                if (own) { j.st = paused ? 'pause' : 'run'; await jobFile?.save(j); }
+                lastSave = nowMs(); await keepAwake(false); eta = ''; notifyListeners();
+                while ((paused || held) && !_cancel) { final g = _gate = Completer<void>(); await g.future; } // checked again after every wake: a released hold does not end a pause
+                if (_cancel) break;
+                await keepAwake(true); resetTimeouts(); j.st = 'run'; lastDone = nowMs(); continue; // the plugins may have been stopped meanwhile: no timeout streak carries over (the run's timing goes on); the wait is not a slow photo
+              }
+              while (fly.length < par && (redo.isNotEmpty || next < todo.length)) {
+                final s = redo.isNotEmpty ? redo.removeAt(0) : todo[next++]; late final Future<void> f; f = one(s, free.removeLast()).whenComplete(() => fly.remove(f)); fly.add(f);
+              }
+              if (fly.isEmpty) break;
+              await Future.any(fly.toList());
+              if (saveDue(nowMs(), lastSave)) { lastSave = nowMs(); final snap = own ? ScanJob.fromJson(j.toJson()) : null; if (c != null) await c.save(); if (fs != null && peopleReady) unawaited(fs.save(kFaceModelId)); if (snap != null) await jobFile?.save(snap); } // faces not awaited: its saves run in order; the job as it was before the cache copy was taken (the other analysis may finish during the cache write: d must not count a photo the cache file lacks)
+            }
+          } finally { try { if (fly.isNotEmpty) await Future.wait(fly.toList()); } finally { try { await Analyzer.closeExtra().timeout(const Duration(seconds: 5)); } catch (_) {} await keepAwake(false); } } // a cancel or a throw keeps what was in flight; a close that never answers (a hung native task) does not hold the scan's end
+        }
+      } finally { _loopOn = false; paused = false; eta = ''; _open(); }
+      final cancelled = _cancel; _cancel = false;
+      _detNote = cancelled ? '' : [detFailLine(detFailed), scanTimeLine(Analyzer.timing, wallMs: wall)].where((x) => x.isNotEmpty).join('\n'); // shown under the picks after the ranking (the photos themselves are analysed and can be picked; their faces are not measured)
       if (c != null && keepFailures(_tried.length)) { for (final s in failed) { c.putFail(s.a.id, s.a.modifiedDateSecond ?? 0); } } // counted towards giving up only when this session analysed something (_tried: successes only, see _store)
       if (c != null) { c.since = DateTime.now().millisecondsSinceEpoch ~/ 1000; await c.save(); }
       if (fs != null && peopleReady) { msg = 'מקבץ את האנשים שזוהו...'; notifyListeners(); try { fs.people = await peopleOff(fs.people, 0); } catch (_) {} await fs.save(kFaceModelId); }
+      if (own) { job = null; await jobFile?.clear(); } // analysed and saved: the job is done (also when cancelled)
       newCount = _countNew();
       _markDups(); msg = '';
+      if (cancelled) { stage = results.isNotEmpty ? Stage.results : Stage.years; prog = 0; notifyListeners(); return false; }
       if (_filtering && people.chosenIds().isEmpty) {
         if (people.shown().isNotEmpty) { peopleFrom = null; stage = Stage.faces; notifyListeners(); return true; }
         _note = 'לא נמצאו אנשים שמופיעים בכמה תמונות. הבחירה תיעשה מכל התמונות.';
       }
-    } catch (_) { msg = 'הסריקה נכשלה, נסו שוב'; stage = results.isNotEmpty ? Stage.results : Stage.years; prog = 0; notifyListeners(); return false; }
-    stage = Stage.ranking; notifyListeners();
-    await _rank();
-    return true;
+      stage = Stage.ranking; notifyListeners();
+      await rankStep();
+      return true;
+    } catch (_) {
+      _cancel = false; final k = own ? job : null; if (k != null) { k.st = 'pause'; await jobFile?.save(k); } // kept: the card offers to continue it
+      msg = 'הסריקה נכשלה, נסו שוב'; stage = results.isNotEmpty ? Stage.results : Stage.years; prog = 0; notifyListeners(); return false;
+    } finally { _cur = null; _runF = null; }
   }
 
-  /// One tap: whole gallery, every year, no person filter. Samples up to 300 photos per year, ranks, uploads the picks and drops them into the book.
   Future<void> setPicks(int n) async { picksPerYear = n; (await SharedPreferences.getInstance()).setInt('picksPerYear', n); notifyListeners(); }
-
-  Future<void> autoRun() async { if (busy || all.isEmpty || _listing || _job.on) return; await _relistShown(); await _autoRun(); }
-  Future<void> _autoRun() async {
-    if (busy || all.isEmpty || _job.on) return;
-    (await SharedPreferences.getInstance()).setBool('autoDone', true);
-    if (busy || _job.on) return; // something started meanwhile: its settings are not touched
-    autoMode = true; perYear = 300; chosenYears..clear()..addAll(yearCounts.keys);
-    try {
-      if (!await scanAll()) return; // refused or failed: nothing of this run to upload, the book is left alone
-      if (results.values.any((l) => l.isNotEmpty)) {
-        if (token != null) { await uploadPicks(); if (cart.isNotEmpty) { book.pageLayouts = []; tab = 2; } }
-        else { upMsg = 'הבחירה הושלמה. להעלאה ולספר צריך להתחבר עם Google.'; }
-      }
-    } finally { autoMode = false; perYear = 120; notifyListeners(); }
-  }
 
   /// The screen the people screen was opened from (years or results), for its back action; null when it opened as a step of a scan.
   Stage? peopleFrom;
@@ -484,10 +650,11 @@ class AppState extends ChangeNotifier {
   /// Refused while a scan or ranking runs, so a second tap cannot start a second ranking.
   Future<void> confirmPeople(Set<int> ids) async {
     final fs = faceStore; if (fs == null || busy || _job.on) return;
+    if (Bench.enabled && bench?.running == true) return; // its rescan would analyse beside a benchmark run
     await _job.run(() async {
       fs.people..choose(ids)..on = ids.isNotEmpty; unawaited(fs.save(kFaceModelId)); // saves run in order; the ranking need not wait for the file
       _recount();
-      if (needsScan(chosenYears, analyzed)) { await _relistShown(); await _scanAll(); return; }
+      if (needsScan(chosenYears, analyzed)) { await _relistShown(); await _scanAll(); return; } // a transient scan: a leftover job is not touched (only startScan and continueJob run it)
       _markDups(); await _rank();
     });
   }
@@ -594,32 +761,50 @@ class AppState extends ChangeNotifier {
     finally { stage = Stage.results; prog = 1; notifyListeners(); }
   }
 
+  bool _uploading = false; // an upload loop runs: a second [uploadPicks] returns at once
+  /// One pick's upload: the original when it is a known image type of at most 24 MB, otherwise (or when that fails) a copy re-encoded on the device, once. The object name, or null.
+  @visibleForTesting Future<String?> uploadOne(Pick p, String token) async {
+    final okExt = RegExp(r'\.(jpe?g|png|webp|heic|heif)$', caseSensitive: false); String? o; final a = p.s.a;
+    try {
+      final f = await a.originFile; var name = (await a.titleAsync).trim(); if (name.isEmpty) name = 'photo.jpg';
+      if (f != null && okExt.hasMatch(name) && await f.length() <= 24 * 1024 * 1024) { o = await Api.upload(f, name, token, (_) {}); }
+      if (o == null) {
+        // fallback: re-encode on device (large, odd-format or extension-less originals) and retry once
+        final b = await a.thumbnailDataWithSize(const ThumbnailSize(3000, 3000), quality: 90);
+        if (b != null) {
+          final base = name.replaceAll(RegExp(r'\.[A-Za-z0-9]{1,5}$'), '');
+          final tmp = File('${Directory.systemTemp.path}/up_${DateTime.now().microsecondsSinceEpoch}.jpg'); await tmp.writeAsBytes(b);
+          try { o = await Api.upload(tmp, '${base.isEmpty ? 'photo' : base}.jpg', token, (_) {}); } finally { try { await tmp.delete(); } catch (_) {} }
+        }
+      }
+    } catch (_) {}
+    return o;
+  }
+  /// Writes [p]'s object name into the saved last run and saves the cache, so an upload cut after this photo does not send it again. A failing save is swallowed: the upload goes on.
+  Future<void> _savePick(Pick p) async {
+    final cc = cache; if (cc == null) return;
+    for (final l in cc.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) { if (l.id == p.s.a.id) { l.obj = p.obj; l.at = p.at; } }
+    try { await cc.save(); } catch (_) {}
+  }
   Future<void> uploadPicks() async {
     if (token == null) { upMsg = 'להעלאה צריך להתחבר עם Google'; notifyListeners(); return; }
-    final list = results.values.expand((e) => e).toList(); int ok = list.where((p) => p.obj != null).length, fail = 0; busy = true;
-    final okExt = RegExp(r'\.(jpe?g|png|webp|heic|heif)$', caseSensitive: false);
-    for (int i = 0; i < list.length; i++) {
-      if (list[i].obj != null) continue;
-      upMsg = 'מעלה ${i + 1} מתוך ${list.length}'; notifyListeners();
-      String? o; final a = list[i].s.a;
-      try {
-        final f = await a.originFile; var name = (await a.titleAsync).trim(); if (name.isEmpty) name = 'photo.jpg';
-        if (f != null && okExt.hasMatch(name) && await f.length() <= 24 * 1024 * 1024) { o = await Api.upload(f, name, token!, (_) {}); }
-        if (o == null) {
-          // fallback: re-encode on device (large, odd-format or extension-less originals) and retry once
-          final b = await a.thumbnailDataWithSize(const ThumbnailSize(3000, 3000), quality: 90);
-          if (b != null) {
-            final base = name.replaceAll(RegExp(r'\.[A-Za-z0-9]{1,5}$'), '');
-            final tmp = File('${Directory.systemTemp.path}/up_${DateTime.now().microsecondsSinceEpoch}.jpg'); await tmp.writeAsBytes(b);
-            try { o = await Api.upload(tmp, '${base.isEmpty ? 'photo' : base}.jpg', token!, (_) {}); } finally { try { await tmp.delete(); } catch (_) {} }
-          }
-        }
-      } catch (_) {}
-      if (o != null) { list[i]..obj = o..at = nowSec(); cart.add(o); imgs[o] = list[i].thumb; if (!album.contains(o)) album.insert(0, o); ok++; } else { fail++; }
-    }
-    final cc = cache, last = cc?.last;
-    if (cc != null && last != null) { for (final e in results.entries) { for (final p in e.value) { for (final l in last.picks[e.key] ?? const <LastPick>[]) { if (l.id == p.s.a.id && p.obj != null) { l.obj = p.obj; l.at = p.at; } } } } await cc.save(); }
-    upOk = ok; busy = false; rescorePicks(); upMsg = 'הועלו $ok תמונות' + (fail > 0 ? ', $fail נכשלו. לחצו "העלו שוב" לנסות את אלה שנכשלו' : '') + '. הן ממתינות בענן הפרטי שלכם.'; notifyListeners();
+    if (_uploading) return;
+    // t: the account this upload belongs to. After a logout or another sign-in the loop ends, and a result that arrives after that is dropped (never recorded under the other account).
+    // 'upRun' stays set only when the process dies inside the loop: the next start then continues by itself ([_resumeUpload]).
+    _uploading = true; busy = true; final t = token!, list = results.values.expand((e) => e).toList(); int ok = list.where((p) => p.obj != null).length, fail = 0; SharedPreferences? sp;
+    try {
+      sp = await SharedPreferences.getInstance(); await sp.setBool('upRun', true);
+      for (int i = 0; i < list.length; i++) {
+        if (token != t) break;
+        if (list[i].obj != null) continue;
+        upMsg = 'מעלה ${i + 1} מתוך ${list.length}'; notifyListeners();
+        String? o; try { o = await uploadOne(list[i], t); } catch (_) {}
+        if (token != t) break;
+        if (o != null) { list[i]..obj = o..at = nowSec(); cart.add(o); imgs[o] = list[i].thumb; if (!album.contains(o)) album.insert(0, o); ok++; await _savePick(list[i]); } else { fail++; }
+      }
+    } finally { _uploading = false; busy = false; try { await sp?.remove('upRun'); } catch (_) {} }
+    if (token != t) { notifyListeners(); return; }
+    upOk = ok; rescorePicks(); upMsg = 'הועלו $ok תמונות' + (fail > 0 ? ', $fail נכשלו. לחצו "העלו שוב" לנסות את אלה שנכשלו' : '') + '. הן ממתינות בענן הפרטי שלכם.'; notifyListeners();
   }
   /// Loads the account's album. Stops cleanly when the account goes away meanwhile (logout): what comes back after that is dropped; albumBusy is always reset.
   Future<void> loadAlbum() async {
@@ -732,10 +917,14 @@ class _HomeState extends State<Home> {
   Widget _header(BuildContext c) { final fg = fgOf(c); return Padding(padding: const EdgeInsets.fromLTRB(20, 4, 12, 0), child: Row(children: [
         const Wordmark(size: 20),
         const SizedBox(width: 10),
-        Text('v0.11.4 (18)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
+        if (Bench.enabled) GestureDetector(key: const ValueKey('bench-open'), behavior: HitTestBehavior.opaque, onLongPress: _openBench, child: Text('v0.12.1 (20)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))))
+        else Text('v0.12.1 (20)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
         const Spacer(),
         if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), child: Text('יציאה', style: tx(14, w: 600, color: fg.withValues(alpha: 0.72))))),
       ])); }
+
+  /// Dev builds only: the benchmark screen, when nothing scans, ranks or lists.
+  void _openBench() { if (!Bench.enabled) return; final b = st.bench; if (b == null || !st.benchOk) return; Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => BenchScreen(bench: b, people: BenchPeople(st, () => st.peopleDone, () => st.peopleReady)))); }
 
   // Gallery tile: square photo, radius 6. Selected: 3px sun border inside the tile and a tick that springs in. No bytes yet: faint sun surface (spinner unless reduced motion). Undecodable bytes: icon placeholder.
   Widget _tile(String o, {bool sel = false, VoidCallback? onTap, int i = 0}) => Builder(builder: (c) {
@@ -951,6 +1140,7 @@ class _HomeState extends State<Home> {
     // A short ink fade above the pinned block lets the list run out softly instead of being cut; the list's end padding clears the fade.
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Expanded(child: Stack(children: [Positioned.fill(child: ListView(padding: const EdgeInsets.only(top: 4, bottom: 36), children: [
+      if (st.jobLeftover) _jobCard(),
       Stack(children: [_title('בחרו שנים', sub: st.all.isEmpty ? null : 'בגלריה ${Analyzer.total} תמונות, ${st.all.length} מתאימות לניתוח' + (Analyzer.skipSmall + Analyzer.skipShot > 0 ? ' (דולגו ${Analyzer.skipSmall} קטנות מדי ו-${Analyzer.skipShot} צילומי מסך)' : '') + '. סרטונים לא נכללים.'),
         PositionedDirectional(end: 0, top: 2, child: Pressable(onTap: () { st.chosenYears.clear(); st.notifyListeners(); }, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), child: Text('נקה', style: tx(14, w: 700, color: kSun))))),
       ]),
@@ -980,7 +1170,7 @@ class _HomeState extends State<Home> {
               Text('סינון לפי אנשים', style: tx(15, w: 700)),
               if (line != null) ...[const SizedBox(height: 2), Text(line, style: tx(12.5, color: mut))],
             ])),
-            Switch(value: st.usePeople, onChanged: st.peopleReady && !st.busy ? st.setUsePeople : null),
+            Switch(value: st.usePeople, onChanged: st.peopleReady && !st.busy && st.job == null ? st.setUsePeople : null),
           ]),
           if (ch.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Row(children: [
             Expanded(child: Align(alignment: AlignmentDirectional.centerStart, child: _faceRow(ch, _countPeople(ch.length), key: const ValueKey('people-row')))),
@@ -995,10 +1185,47 @@ class _HomeState extends State<Home> {
         Positioned(left: 0, right: 0, bottom: 0, height: 28, child: _pinFade('years-fade')),
       ])),
       const SizedBox(height: 6),
-      Padding(padding: const EdgeInsets.only(bottom: 8), child: BrandButton('סריקה אוטומטית של כל הגלריה', icon: Icons.bolt_rounded, onTap: st.busy || st.all.isEmpty ? null : st.autoRun)),
-      BrandButton('התחל ניתוח ידני', ghost: true, icon: Icons.tune_rounded, onTap: st.chosenYears.isEmpty || st.busy ? null : st.scan),
+      Padding(padding: const EdgeInsets.only(bottom: 8), child: BrandButton('סריקת כל הגלריה', key: const ValueKey('scan-all'), icon: Icons.bolt_rounded, onTap: st.busy || st.all.isEmpty || st.job != null ? null : () => _askScan('all'))),
+      BrandButton('סריקת השנים שנבחרו', key: const ValueKey('scan-years'), ghost: true, icon: Icons.tune_rounded, onTap: st.chosenYears.isEmpty || st.busy || st.all.isEmpty || st.job != null ? null : () => _askScan('years')),
+      if (st.jobLeftover) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_jobNote, key: const ValueKey('job-note'), style: tx(12.5, h: 1.4, color: mut))),
       if (st.all.isEmpty && !st.busy) TextButton(onPressed: st.loadYears, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('טען שוב / בקשת הרשאה', style: tx(14, w: 600))),
     ]);
+  }
+
+  static const _jobNote = 'יש סריקה שלא הסתיימה. המשיכו או בטלו אותה כדי להתחיל סריקה אחרת.';
+  /// The card at the top of the years screen (and on the picks) for a scan that did not finish: what was done, "המשיכו" continues it, "בטלו" asks (same dialog as the scan screen) and then deletes the job. Reads the job and cached counters only.
+  Widget _jobCard() { final j = st.job; if (j == null) return const SizedBox.shrink();
+    return Padding(padding: const EdgeInsets.only(bottom: 16), child: Panel(key: const ValueKey('job-card'), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text('סריקה שלא הסתיימה', style: dx(22, w: 600, h: 1.2)),
+      const SizedBox(height: 4),
+      Text(countLine(j.d, j.n), style: tx(14.5, h: 1.5, color: kPaper.withValues(alpha: 0.78))),
+      const SizedBox(height: 14),
+      Row(children: [
+        Expanded(child: BrandButton('המשיכו', key: const ValueKey('job-resume'), icon: Icons.play_arrow_rounded, onTap: st.busy ? null : st.continueJob)),
+        const SizedBox(width: 10),
+        Expanded(child: BrandButton('בטלו', key: const ValueKey('job-drop'), ghost: true, onTap: st.busy ? null : _confirmCancel)),
+      ]),
+    ])));
+  }
+
+  /// Asks before a scan is cancelled (scan screen "ביטול" and the card's "בטלו" share it): "ביטול הסריקה" calls cancelScan, "המשיכו לסרוק" closes the dialog.
+  void _confirmCancel() => showDialog(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('לבטל את הסריקה? התמונות שכבר נותחו נשמרות.', style: dx(22, color: kInk, h: 1.25)),
+      actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('המשיכו לסרוק', style: dx(16, color: kInk))), TextButton(onPressed: () { Navigator.pop(c); st.cancelScan(); }, child: Text('ביטול הסריקה', style: dx(16, color: kBad)))])));
+
+  /// The confirmation before a scan of [mode] ('all' | 'years'): what will be analysed and what is skipped; "התחילו" starts it, "ביטול" closes the sheet.
+  void _askScan(String mode) {
+    final all = mode == 'all', p = st.scanPreview(mode), title = all ? 'סריקת כל הגלריה' : 'סריקת השנים שנבחרו';
+    showModalBottomSheet(context: context, isScrollControlled: true, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: Padding(padding: const EdgeInsets.fromLTRB(20, 4, 20, 20), child: SafeArea(top: false, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text(title, style: dx(24, w: 600, h: 1.2)),
+      const SizedBox(height: 10),
+      Text(p.todo == 0 ? 'כל התמונות כבר נותחו. הבחירה תיעשה מהן.' : 'ינותחו ${p.todo} תמונות', style: tx(16, w: 600, h: 1.5)),
+      if (p.skipped > 0) Text('${p.skipped} תמונות כבר נותחו ולא ינותחו שוב', style: tx(14.5, h: 1.55)),
+      if (all) Text('סריקה של כל הגלריה יכולה לקחת זמן רב. אפשר להשהות ולהמשיך בכל רגע.', style: tx(14.5, h: 1.55)),
+      const SizedBox(height: 18),
+      BrandButton('התחילו', key: const ValueKey('scan-go'), icon: Icons.play_arrow_rounded, onTap: () { Navigator.pop(ctx); st.startScan(mode); }),
+      const SizedBox(height: 4),
+      TextButton(onPressed: () => Navigator.pop(ctx), child: Text('ביטול', style: dx(16))),
+    ]))))));
   }
 
   /// Escape hatch for a misleading cache: asks first, then deletes every saved scan result and returns to the years screen.
@@ -1040,6 +1267,8 @@ class _HomeState extends State<Home> {
     var cov = [for (final y in ys) if (_covers[y] != null) MapEntry(y, _covers[y]!)];
     if (cov.isEmpty) cov = [for (final e in _covers.entries) if (e.value != null) MapEntry(e.key, e.value!)];
     final w = kPaper.withValues(alpha: 0.72);
+    // Scanning: the counts of the running scan (or of the transient one without a stored job); with none known yet, the loop's own prog and msg. Ranking keeps prog.
+    final tot = st.scanDone + st.scanLeft, pc = scanning && tot > 0 ? pct(st.scanDone, tot) : (st.prog * 100).round();
     Widget step(String t, bool done, bool cur, int i, bool sm) => Reveal(i: i + 3, dy: 0.03, child: Padding(padding: EdgeInsets.symmetric(vertical: sm ? 4 : 7), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
       AnimatedSwitcher(duration: reduceMotion(context) ? Duration.zero : const Duration(milliseconds: 250), child: done ? Container(key: const ValueKey('d'), width: 22, height: 22, decoration: const BoxDecoration(color: kSun, shape: BoxShape.circle), child: const Icon(Icons.check_rounded, size: 15, color: kInk))
           : Container(key: ValueKey(cur ? 'c' : 'p'), width: 22, height: 22, alignment: Alignment.center, decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: cur ? kSun : kPaper.withValues(alpha: 0.3), width: cur ? 2.5 : 1.5)),
@@ -1066,11 +1295,28 @@ class _HomeState extends State<Home> {
           Reveal(child: ClipRRect(borderRadius: BorderRadius.circular(99), child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10), child: Container(padding: const EdgeInsets.fromLTRB(11, 6, 11, 6), color: kPaper.withValues(alpha: 0.16),
               child: Text(scanning ? 'שלב 1 מתוך 2 · ניתוח במכשיר' : 'שלב 2 מתוך 2 · בחירת הסוכן', style: tx(12, w: 600, color: kPaper, h: 1)))))),
           const SizedBox(height: 6),
-          Text.rich(TextSpan(children: [TextSpan(text: '${(st.prog * 100).round()}', style: dx(sm ? 68 : 88, color: kPaper, h: 1)), TextSpan(text: '%', style: dx(sm ? 34 : 44, color: kSun, h: 1))]), textDirection: TextDirection.ltr),
+          Text.rich(TextSpan(children: [TextSpan(text: '$pc', style: dx(sm ? 68 : 88, color: kPaper, h: 1)), TextSpan(text: '%', style: dx(sm ? 34 : 44, color: kSun, h: 1))]), key: scanning ? const ValueKey('scan-pct') : null, textDirection: TextDirection.ltr),
+          if (scanning) ...[
+            Padding(padding: const EdgeInsets.only(top: 6, bottom: 10), child: ClipRRect(borderRadius: BorderRadius.circular(99), child: LinearProgressIndicator(key: const ValueKey('scan-bar'), value: pc / 100, minHeight: 6, color: kSun, backgroundColor: kPaper.withValues(alpha: 0.18)))),
+            Rise(st.paused ? 'הסריקה מושהית' : st.scanLive ? 'סורקים את הגלריה' : 'מסיימים את הסריקה', i: 1, style: dx(sm ? 20 : 24, w: 600, color: kPaper, h: 1.2)),
+            const SizedBox(height: 6),
+            if (tot > 0 && !st.prepPeople && (st.scanLive || st.msg.isEmpty)) Text(countLine(st.scanDone, tot), style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))) else Text(st.msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))),
+            if (st.eta.isNotEmpty && st.scanLive && !st.paused) Padding(padding: const EdgeInsets.only(top: 3), child: Text(st.eta, key: const ValueKey('scan-eta'), style: tx(13.5, w: 600, color: kSun))),
+            if (st.scanLive) ...[
+              SizedBox(height: sm ? 12 : 16),
+              Row(children: [
+                Expanded(child: st.paused ? BrandButton('המשך', key: const ValueKey('scan-resume'), icon: Icons.play_arrow_rounded, onTap: st.resumeScan) : BrandButton('השהיה', key: const ValueKey('scan-pause'), icon: Icons.pause_rounded, onTap: st.pauseScan)),
+                const SizedBox(width: 10),
+                Expanded(child: BrandButton('ביטול', key: const ValueKey('scan-cancel'), ghost: true, onTap: _confirmCancel)),
+              ]),
+              if (!st.paused) Padding(padding: const EdgeInsets.only(top: 8), child: Text('המסך נשאר דולק בזמן הסריקה', style: tx(12.5, color: kPaper.withValues(alpha: 0.6)))),
+            ],
+          ] else ...[
           Rise('הסוכן עובד על המכשיר שלכם', i: 1, style: dx(sm ? 20 : 24, w: 600, color: kPaper, h: 1.2)),
           const SizedBox(height: 6),
           Text(st.msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(14.5, w: 500, color: kPaper.withValues(alpha: 0.9))),
           if (st.analyzed.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 3), child: Text('נותחו ${st.analyzed.length} תמונות, ב-${st.facesSeen} מהן זוהו פנים', style: tx(13, color: kPaper.withValues(alpha: 0.6)))),
+          ],
           SizedBox(height: sm ? 12 : 18),
           Panel(padding: EdgeInsets.fromLTRB(16, sm ? 6 : 9, 16, sm ? 6 : 9), child: Column(children: [
             step('חדות וחשיפה בכל תמונה (על המכשיר)', !scanning, scanning, 0, sm),
@@ -1295,10 +1541,12 @@ class _HomeState extends State<Home> {
       final hs = [for (int i = 0; i < ys.length; i++) (i == 0 ? top : 0.0) + (st.results[ys[i]]!.isEmpty ? 190.0 : heroH - _kOver + _kRail + _kGap)];
       final head = Padding(padding: EdgeInsets.fromLTRB(16, top, 16, 0), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _personRow(),
-        if (st.usePeople && !st.busy && st.scannedCount < st.scanTotal) _scanMoreRow(),
-        if (st.newCount > 0 && !st.busy) Padding(padding: const EdgeInsets.only(top: 8), child: Container(key: const ValueKey('new-row'), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), constraints: const BoxConstraints(minHeight: 46), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
+        if (st.usePeople && !st.busy && st.job == null && st.scannedCount < st.scanTotal) _scanMoreRow(),
+        if (st.newCount > 0 && !st.busy && st.job == null) Padding(padding: const EdgeInsets.only(top: 8), child: Container(key: const ValueKey('new-row'), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), constraints: const BoxConstraints(minHeight: 46), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
             child: Row(children: [const Icon(Icons.add_photo_alternate_rounded, size: 18, color: kSun), const SizedBox(width: 8), Expanded(child: Text('נוספו ${st.newCount} תמונות חדשות', maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13.5, w: 600, color: kPaper))),
               TextButton(onPressed: st.scan, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('עדכנו', style: tx(13, w: 700)))]))),
+        // a scan that did not finish: "עדכנו" and "סרקו עוד" would be refused while it exists, so its card (continue or cancel) and the years screen's note stand in for them
+        if (st.jobLeftover) ...[const SizedBox(height: 8), _jobCard(), Padding(padding: const EdgeInsets.only(bottom: 8), child: Text(_jobNote, key: const ValueKey('job-note'), style: tx(12.5, h: 1.4, color: kPaper.withValues(alpha: 0.78))))],
         if (st.msg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Container(padding: const EdgeInsets.fromLTRB(14, 10, 14, 10), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
             child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [const Icon(Icons.error_outline_rounded, size: 18, color: kBad), const SizedBox(width: 8), Expanded(child: Text(st.msg, style: tx(13.5, w: 600, color: kPaper)))]))),
       ]));
@@ -1343,7 +1591,7 @@ class _HomeState extends State<Home> {
         if (st.peopleReady && (ch.isNotEmpty || st.people.shown().length >= 2)) TextButton(onPressed: st.busy ? null : st.openPeople, style: TextButton.styleFrom(foregroundColor: kSun), child: Text(ch.isNotEmpty ? 'החליפו' : 'בחרו אנשים', style: tx(13, w: 700))),
       ]); }))));
 
-  /// With the people filter on and photos of the chosen years not analysed yet: how many were, and "סרקו עוד". Hidden while busy.
+  /// With the people filter on and photos of the chosen years not analysed yet: how many were, and "סרקו עוד". Hidden while busy or while a job exists ([AppState.startScan] would refuse).
   Widget _scanMoreRow() => Padding(padding: const EdgeInsets.only(top: 8), child: Container(key: const ValueKey('more-row'), padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 4), constraints: const BoxConstraints(minHeight: 46), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(16)),
       child: Row(children: [const Icon(Icons.image_search_rounded, size: 18, color: kSun), const SizedBox(width: 8), Expanded(child: Text('נסרקו ${st.scannedCount} מתוך ${st.scanTotal} תמונות', maxLines: 2, overflow: TextOverflow.ellipsis, style: tx(13.5, w: 600, color: kPaper))),
         TextButton(onPressed: st.scanMore, style: TextButton.styleFrom(foregroundColor: kSun), child: Text('סרקו עוד', style: tx(13, w: 700)))])));

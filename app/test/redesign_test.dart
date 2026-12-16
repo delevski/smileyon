@@ -25,6 +25,7 @@ import 'demo.dart';
 Finder badge() => find.descendant(of: find.byType(ScoreBadge).first, matching: find.byType(Text));
 
 void main() {
+  setUp(Analyzer.resetTmpDir); // the temp directory is looked up once per process: a lookup begun in an earlier test's fake-async zone must not be waited on
   setUpAll(loadFonts);
 
   testWidgets('every stage builds in the new system', (t) async {
@@ -45,7 +46,7 @@ void main() {
 
   testWidgets('header shows the new version label', (t) async {
     await t.pumpWidget(host(demo(Stage.years), reduce: true)); await t.pumpAndSettle();
-    expect(find.text('v0.11.4 (18)'), findsOneWidget);
+    expect(find.text('v0.12.1 (20)'), findsOneWidget);
   });
 
   testWidgets('StoryBars fills earlier bars and the active one to value', (t) async {
@@ -205,7 +206,7 @@ void main() {
     await t.tap(find.text('כל השנים')); await t.pump(); expect(st.chosenYears, {2024, 2023, 2022});
     await t.tap(find.text('נקה')); await t.pump(); expect(st.chosenYears, isEmpty);
     await t.ensureVisible(find.text('6')); await t.pumpAndSettle(); await t.tap(find.text('6')); expect(st.picksPerYear, 6);
-    await t.ensureVisible(find.text('סריקה אוטומטית של כל הגלריה')); await t.tap(find.text('סריקה אוטומטית של כל הגלריה')); expect(st.calls, contains('autoRun'));
+    await t.ensureVisible(find.byKey(const ValueKey('scan-all'))); await t.tap(find.byKey(const ValueKey('scan-all'))); await t.pumpAndSettle(); expect(st.calls, isNot(contains('startScan:all'))); await t.tap(find.byKey(const ValueKey('scan-go'))); await t.pumpAndSettle(); expect(st.calls, contains('startScan:all'));
   });
 
   testWidgets('years: selected rows get the sun outline, the row numerals are white', (t) async {
@@ -230,7 +231,7 @@ void main() {
     await t.tap(find.text('החליפו')); expect(st.calls, contains('openPeople'));
     st..stage = Stage.years..peopleReady = false..notifyListeners(); await t.pumpAndSettle();
     expect(find.text('זיהוי אנשים לא זמין במכשיר הזה'), findsOneWidget); expect(t.widget<Switch>(find.byType(Switch)).onChanged, isNull); expect(t.widget<Switch>(find.byType(Switch)).value, isFalse);
-    await t.tap(find.text('התחל ניתוח ידני')); expect(st.calls, contains('scan'));
+    await t.tap(find.byKey(const ValueKey('scan-years'))); await t.pumpAndSettle(); await t.tap(find.byKey(const ValueKey('scan-go'))); await t.pumpAndSettle(); expect(st.calls, contains('startScan:years'));
     st..all = []..notifyListeners(); await t.pumpAndSettle(); await t.tap(find.text('טען שוב / בקשת הרשאה')); expect(st.calls, contains('loadYears'));
   });
 
@@ -467,22 +468,8 @@ void main() {
     st.people..on = true..choose({st.people.shown().first.id}); // demo people are in demo-100.., the analysed photos are demo-0..: none of them has a chosen face
     await st.rank();
     expect(st.stage, Stage.results); expect(st.results.values.expand((l) => l), isEmpty); expect(st.picksFiltered, isTrue); expect(st.msg, 'לא נמצאו תמונות של האנשים שנבחרו בשנים האלה');
-    st..autoMode = true..analyzed = []; await st.rank(); st.autoMode = false; // unfiltered, nothing analysed: no agent call either
+    st..people.on = false..analyzed = []; await st.rank(); // unfiltered, nothing analysed: no agent call either
     expect(st.picksFiltered, isFalse); expect(st.msg, '');
-  });
-
-  testWidgets('the automatic run stops when its scan is refused: nothing is uploaded and its settings are reset', (t) async {
-    SharedPreferences.setMockInitialValues({}); failingGallery(); // the re-list before the run finds nothing new
-    final st = _AutoRefused(); final d = demo(Stage.results); st..all = d.all..yearCounts = d.yearCounts..token = 'demo-token'..stage = Stage.results; st.results.addAll(d.results);
-    await st.autoRun();
-    expect(st.calls, ['scanAll']); expect(st.autoMode, isFalse); expect(st.perYear, 120);
-  });
-
-  testWidgets('an automatic run whose scan fails uploads nothing and leaves the book and tab alone', (t) async {
-    SharedPreferences.setMockInitialValues({}); failingGallery(); // the re-list finds nothing; every analysis fails
-    final st = _AutoUpload()..cache = _BadSave(); final d = demo(Stage.results); st..all = d.all..yearCounts = d.yearCounts..token = 'demo-token'..stage = Stage.years..tab = 0; st.results.addAll(d.results); st.book.pageLayouts = ['demo-layout'];
-    await st.autoRun();
-    expect(st.calls, isEmpty, reason: 'no upload of the old picks'); expect(st.book.pageLayouts, ['demo-layout']); expect(st.tab, 0); expect(st.msg, 'הסריקה נכשלה, נסו שוב'); expect(st.autoMode, isFalse); expect(st.perYear, 120);
   });
 
   testWidgets('continue without filter decides first: back leaves the people screen before the save; ranking holds busy until it starts', (t) async {
@@ -909,7 +896,7 @@ void main() {
     phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
     final f = find.byKey(const ValueKey('years-fade')); expect(f, findsOneWidget);
     final g = (t.widget<DecoratedBox>(f).decoration as BoxDecoration).gradient as LinearGradient; expect(g.colors.first.a, 0); expect(g.colors.last, kInk);
-    expect(t.getRect(f).bottom, lessThanOrEqualTo(t.getRect(find.text('סריקה אוטומטית של כל הגלריה')).top));
+    expect(t.getRect(f).bottom, lessThanOrEqualTo(t.getRect(find.text('סריקת כל הגלריה')).top));
     await t.drag(find.text('2023'), const Offset(0, -3000)); await t.pumpAndSettle();
     expect(t.getRect(find.ancestor(of: find.text('סינון לפי אנשים'), matching: find.byType(Panel))).bottom, lessThanOrEqualTo(t.getRect(f).top));
   });
@@ -954,7 +941,7 @@ void main() {
   });
 
   test('no English UI strings were added', () {
-    const allow = ['ML Kit', 'Cloud Storage', 'v0.11.4 (18)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
+    const allow = ['ML Kit', 'Cloud Storage', 'v0.12.1 (20)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
     final ctx = RegExp(r'''\b(Text|TextSpan|text|label|tooltip|hintText|labelText|helperText|semanticsLabel|semanticLabel|barrierLabel|title)\s*[:(]\s*(const\s+)?(?=['"])''');
     // The literal starting at [i] with every interpolation (${...} and $name) removed.
     String lit(String s, int i) {
@@ -997,13 +984,6 @@ class _Signin extends AppState {
 /// Real personCovers over demo crops: the crop of a cover is one byte, the number of its photo (demo-N).
 class _Crops extends AppState { int crops = 0; @override Future<Uint8List?> coverCrop(Shot s, List<double> b) async { crops++; return Uint8List.fromList([int.parse(s.a.id.substring(5))]); } }
 
-/// The real automatic run whose scan is refused (another run holds the guard); upload recorded, never run.
-class _AutoRefused extends AppState {
-  final List<String> calls = [];
-  @override Future<bool> scanAll() async { calls.add('scanAll'); return false; }
-  @override Future<void> uploadPicks() async => calls.add('uploadPicks');
-}
-
 /// The real skipPeople, with a toggle save that waits for [gate]; ranking recorded, never run.
 class _SlowToggle extends AppState {
   final List<String> calls = []; final Completer<void> gate = Completer();
@@ -1011,8 +991,6 @@ class _SlowToggle extends AppState {
   @override Future<void> rank() async => calls.add('rank');
 }
 
-/// The real automatic run; uploads recorded, never run.
-class _AutoUpload extends AppState { final List<String> calls = []; @override Future<void> uploadPicks() async => calls.add('uploadPicks'); }
 
 /// A scan cache whose save fails (demo: as a full disk would).
 class _BadSave extends ScanCache { _BadSave() : super(''); @override Future<void> save() async => throw const FileSystemException('demo: disk full'); }

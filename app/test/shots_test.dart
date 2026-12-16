@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
+import 'package:smileyon_app/cache.dart';
 import 'package:smileyon_app/main.dart';
 import 'package:smileyon_app/ui.dart';
 import 'demo.dart';
@@ -89,6 +90,9 @@ void main() {
   s('01_login', () => painted(Stage.login));
   s('02_years', () => painted(Stage.years));
   s('03_scanning', () => painted(Stage.scanning)..msg = 'מנתח תמונה 137 מתוך 326', from: Stage.years);
+  s('03a_scanning_job', () => painted(Stage.scanning)..job = ScanJob(m: 'all', y: [2024], f: false, n: 5200, d: 1768, t: 1)..eta = 'נשארו בערך 48 דקות'..msg = '', from: Stage.years);
+  s('03b_scanning_paused', () => painted(Stage.scanning)..job = ScanJob(m: 'all', y: [2024], f: false, n: 5200, d: 1768, t: 1)..paused = true..msg = '', from: Stage.years);
+  s('02c_years_leftover', () => painted(Stage.years)..job = ScanJob(m: 'all', y: [2024], f: false, n: 5200, d: 1768, st: 'pause', t: 1));
   s('04_people', () => painted(Stage.faces), act: (t) async { await t.tap(find.byKey(const ValueKey('person-0'))); await t.tap(find.byKey(const ValueKey('person-2'))); });
   s('05_ranking', () => painted(Stage.ranking)..msg = 'הסוכן בוחר את הטובות ביותר ל-2024', from: Stage.years);
   s('06_prompt_sheet', () => painted(Stage.scanning), act: (t) async { await t.tap(find.text('הנחיית הסוכן')); });

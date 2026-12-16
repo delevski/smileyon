@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' show Rect;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
@@ -129,7 +130,7 @@ String errText(Object e) {
   return t.length > kErrChars ? t.substring(0, kErrChars) : t;
 }
 
-/// Detections that timed out in a row after which the rest of the scan skips detection ([detSkip]): ML Kit's task keeps running after a Dart timeout,
+/// Detections that timed out in a row on one detector slot after which the rest of the scan skips detection ([detSkip], [Analyzer.skipping]): ML Kit's task keeps running after a Dart timeout,
 /// so every later call queues behind it (30 s each) and holds its own decoded bitmap.
 const int kDetTimeoutTrip = 2;
 /// Timeouts in a row after one detection: a timeout adds one, anything else (a result or another error) ends the row.
@@ -207,6 +208,18 @@ List<FaceRec>? faceRecsOf(List<RawFace> el, List<int> idx, List<Float32List?> vs
 
 double? _eyesOf(double? l, double? r) => (l != null && r != null) ? math.min(l, r) : (l ?? r);
 
+/// Detection settings of [Analyzer.analyze] (dev benchmark): [px] short side of the large image, [accurate] ML Kit mode and [minFace] of the large-image pass,
+/// [quickPass] whether the quick pass runs. [par] is not read by [Analyzer.analyze]; callers use it as the number of photos analysed at once. The constructor defaults are the 0.12.0 product (the benchmark's reference); [product] is the 0.12.1 one: no quick pass, two photos at once.
+class DetCfg {
+  final int px; final bool accurate; final double minFace; final bool quickPass; final int par;
+  const DetCfg({this.px = kDetectPx, this.accurate = true, this.minFace = kDetectMinFace, this.quickPass = true, this.par = 1});
+  static const product = DetCfg(quickPass: false, par: 2);
+  Map<String, dynamic> toJson() => {'px': px, 'accurate': accurate, 'minFace': minFace, 'quickPass': quickPass, 'par': par};
+  static DetCfg fromJson(Map<String, dynamic> j) => DetCfg(px: (j['px'] as num?)?.toInt() ?? kDetectPx, accurate: j['accurate'] as bool? ?? true, minFace: (j['minFace'] as num?)?.toDouble() ?? kDetectMinFace, quickPass: j['quickPass'] as bool? ?? true, par: (j['par'] as num?)?.toInt() ?? 1);
+}
+/// Called once per analysed photo whose detection ran: the faces kept and the size of the image they were found on ([quick]: found by the quick pass).
+typedef FacesOut = void Function(List<RawFace> raws, int w, int h, bool quick);
+
 class Analyzer {
   /// The face embedding model, set once by the app. Null or not ok: no embeddings (faceRecs stays null).
   static FaceModel? model;
@@ -214,13 +227,29 @@ class Analyzer {
   static final FaceDetector _det = FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.accurate, minFaceSize: kDetectMinFace));
   /// The quick pass of [analyze] and the book layout focus ([faceUnion]): the 0.11.1 settings, fast.
   static final FaceDetector _detFast = FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08));
+  /// Large-image detectors by (accurate, minFace, slot), created on first use; the product's key holds [_det]. Quick-pass detectors by slot (0 is [_detFast]).
+  static final Map<String, FaceDetector> _dets = {_dk(true, kDetectMinFace, 0): _det};
+  static final Map<int, FaceDetector> _quicks = {0: _detFast};
+  static String _dk(bool acc, double minFace, int slot) => '$acc|$minFace|$slot';
+  static FaceDetector _bigDet(DetCfg c, int slot) => _dets.putIfAbsent(_dk(c.accurate, c.minFace, slot), () => FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: c.accurate ? FaceDetectorMode.accurate : FaceDetectorMode.fast, minFaceSize: c.minFace)));
+  static FaceDetector _quickDet(int slot) => _quicks.putIfAbsent(slot, () => FaceDetector(options: FaceDetectorOptions(enableClassification: true, enableLandmarks: true, performanceMode: FaceDetectorMode.fast, minFaceSize: 0.08)));
   /// Longest wait for one detection; a hang then counts as a failed detection, not as "no faces".
   static const Duration _detTimeout = Duration(seconds: 30);
-  static Directory? _tmp;
-  /// Detection timeouts in a row in this scan ([detTimeoutStreak]) and the first one's text; reset by [newScan].
-  static int _timeouts = 0; static String _firstTimeout = '';
+  static Future<Directory>? _tmpF;
+  /// Test seam: where the temp directory comes from.
+  @visibleForTesting static Future<Directory> Function() tmpLookup = getTemporaryDirectory;
+  @visibleForTesting static void resetTmpDir() => _tmpF = null;
+  @visibleForTesting static Future<Directory> tmpDirForTest() => _tmpDir();
+  /// Detection timeouts in a row in this scan per detector slot ([detTimeoutStreak]; a hang on one slot is not ended by results on another) and the first one's text; reset by [newScan].
+  static final Map<int, int> _timeouts = {}; static String _firstTimeout = '';
   /// Starts a scan's detection afresh: an earlier scan's timeouts do not skip this one.
-  static void newScan() { _timeouts = 0; _firstTimeout = ''; _tn = 0; _tq = 0; _tBase = 0; _tQuick = 0; _tImg = 0; _tDet = 0; _tPeople = 0; }
+  static void newScan() { resetTimeouts(); _tn = 0; _tq = 0; _tBase = 0; _tQuick = 0; _tImg = 0; _tDet = 0; _tPeople = 0; }
+  /// Ends the detection timeout streak of every slot ([skipping] reads them); [timing] is left as it is.
+  static void resetTimeouts() { _timeouts.clear(); _firstTimeout = ''; }
+  /// One detection on [slot] ended: its streak grows on a timeout, otherwise ends ([detTimeoutStreak]).
+  @visibleForTesting static void noteDetection(int slot, {required bool timedOut}) { _timeouts[slot] = detTimeoutStreak(_timeouts[slot] ?? 0, timedOut: timedOut); }
+  /// The rest of this scan skips detection: some slot reached [kDetTimeoutTrip] timeouts in a row ([detSkip]).
+  @visibleForTesting static bool get skipping => _timeouts.values.any(detSkip);
   static int _tn = 0, _tq = 0, _tBase = 0, _tQuick = 0, _tImg = 0, _tDet = 0, _tPeople = 0;
   /// Time spent by [analyze] since [newScan].
   static ScanTiming get timing => (n: _tn, quickN: _tq, base: _tBase, quick: _tQuick, bigImg: _tImg, bigDet: _tDet, people: _tPeople);
@@ -232,11 +261,18 @@ class Analyzer {
   }
   static int _seq = 0;
   /// The temp directory, emptied of detection files left by an earlier process (killed between writing and deleting one) on first use.
-  static Future<Directory> _tmpDir() async {
-    final t = _tmp; if (t != null) return t;
-    final d = await getTemporaryDirectory();
-    try { for (final f in d.listSync()) { if (f is File && f.path.split('/').last.startsWith('smy_det_')) { try { f.deleteSync(); } catch (_) {} } } } catch (_) {}
-    return _tmp = d;
+  static Future<Directory> _tmpDir() => _tmpF ??= _tmpInit();
+  static Future<Directory> _tmpInit() async {
+    try {
+      final d = await tmpLookup();
+      try { for (final f in d.listSync()) { if (f is File && f.path.split('/').last.startsWith('smy_det_')) { try { f.deleteSync(); } catch (_) {} } } } catch (_) {}
+      return d;
+    } catch (_) { _tmpF = null; rethrow; } // a failed lookup is not kept: the next call asks again
+  }
+  /// Closes and forgets every detector except the two product ones ([_det], [_detFast]); close errors are ignored. For benchmark runs, between settings.
+  static Future<void> closeExtra() async {
+    final x = <FaceDetector>[]; _dets.removeWhere((k, v) { if (identical(v, _det)) return false; x.add(v); return true; }); _quicks.removeWhere((k, v) { if (identical(v, _detFast)) return false; x.add(v); return true; });
+    for (final d in x) { try { await d.close(); } catch (_) {} }
   }
 
   /// Metadata only: all gallery photos newest first (screenshots and tiny images skipped).
@@ -296,35 +332,40 @@ class Analyzer {
   }
 
   /// Gallery thumbnails and ML Kit on this isolate (plugins); pixel maths through Isolate.run. Pixel statistics on the 640px thumbnail (false when it fails:
-  /// a failed analysis). Faces: first the quick pass on that thumbnail ([quickOk]); when it does not settle the photo, a second thumbnail of [kDetectPx] short
+  /// a failed analysis). Faces: when [DetCfg.quickPass], first the quick pass on that thumbnail ([quickOk]); when it does not run or does not settle the photo, a second thumbnail of [DetCfg.px] short
   /// side ([capPx]) in accurate mode. Smile and eyes come from the prominent faces only. [Shot.dw] x [Shot.dh] is the image the kept faces were found on.
   /// A detection that fails (no image, an ML Kit error, a hang) leaves the faces not measured and keeps [errText] in [Shot.detErr]: never "0 faces".
   /// With a working [model], also the eligible faces with their embeddings ([Shot.faceRecs]); a failure there leaves the other measurements as they are.
+  /// With several calls in flight, [timing] sums their overlapping per-photo times (throughput must come from the wall clock) and the timeout streak is kept per slot (any slot at [kDetTimeoutTrip] skips detection for the rest of the scan).
   /// The detection image stays inside this method (the agent gets its own small thumbnails, see _rankThumb in main.dart).
-  static Future<bool> analyze(Shot s) async {
+  static Future<bool> analyze(Shot s, {DetCfg cfg = DetCfg.product, int slot = 0, FacesOut? onFaces}) async {
     final sw = Stopwatch()..start(); int lap() { final t = sw.elapsedMilliseconds; sw..reset()..start(); return t; }
     final data = await thumb(s.a, 640); if (data == null) return false;
     final p = await _stats(data); if (p == null) return false;
     _tn++; _tBase += lap();
     s.sharp = p.sharp; s.expo = p.expo; s.hash = p.hash; s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; s.faceRecs = null; s.dw = 0; s.dh = 0; s.detErr = null;
-    if (detSkip(_timeouts)) { s.detErr = skipText(_firstTimeout); s.score(); return true; } // ML Kit hung in this scan: no image, no call (counts as a failed detection)
+    if (skipping) { s.detErr = skipText(_firstTimeout); s.score(); return true; } // ML Kit hung in this scan: no image, no call (counts as a failed detection)
+    (List<RawFace>, int, int, bool)? cb; // the kept detection, reported to onFaces once settled
     Uint8List? src; List<RawFace>? raws; var timedOut = false; // src: the image the kept faces [raws] were found on
-    void fail(Object e) { s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null; timedOut = e is TimeoutException; if (timedOut && _timeouts == 0) _firstTimeout = s.detErr!; }
-    void keep(List<RawFace> r, Uint8List im, int w, int h) { raws = r; src = im; s.dw = w; s.dh = h; final fs = faceSummary(r, w, h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb; }
+    void fail(Object e) { s.detErr = errText(e); s.faces = 0; s.smile = null; s.eyes = null; s.faceArea = 0; s.fb = null; raws = null; timedOut = e is TimeoutException; if (timedOut && !_timeouts.values.any((v) => v > 0)) _firstTimeout = s.detErr!; }
+    void keep(List<RawFace> r, Uint8List im, int w, int h, bool q) { raws = r; src = im; s.dw = w; s.dh = h; final fs = faceSummary(r, w, h); s.faces = fs.faces; s.smile = fs.smile; s.eyes = fs.eyes; s.faceArea = fs.faceArea; s.fb = fs.fb; cb = (r, w, h, q); }
     var quick = false;
-    try { final q = await _detect(_detFast, data); if (quickOk(q)) { final z = jpegSize(data); keep(q, data, z?.w ?? p.w, z?.h ?? p.h); quick = true; _tq++; } }
-    catch (e) { if (e is TimeoutException) fail(e); } // a hang ends detection for this photo; any other quick-pass error leaves the photo to the large image
-    _tQuick += lap();
+    if (cfg.quickPass) {
+      try { final q = await _detect(_quickDet(slot), data); if (quickOk(q)) { final z = jpegSize(data); keep(q, data, z?.w ?? p.w, z?.h ?? p.h, true); quick = true; _tq++; } }
+      catch (e) { if (e is TimeoutException) fail(e); } // a hang ends detection for this photo; any other quick-pass error leaves the photo to the large image
+      _tQuick += lap();
+    }
     if (!quick && !timedOut) {
       try {
-        final big = await thumb(s.a, capPx(kDetectPx, s.a.width, s.a.height), q: kDetectQ); if (big == null) throw StateError('no detection image from the gallery');
+        final big = await thumb(s.a, capPx(cfg.px, s.a.width, s.a.height), q: kDetectQ); if (big == null) throw StateError('no detection image from the gallery');
         final sz = jpegSize(big); if (sz == null) throw StateError('detection image is not a readable JPEG (${big.length} bytes)');
         s.dw = sz.w; s.dh = sz.h; _tImg += lap();
-        keep(await _detect(_det, big), big, sz.w, sz.h);
+        keep(await _detect(_bigDet(cfg, slot), big), big, sz.w, sz.h, false);
       } catch (e) { fail(e); }
       _tDet += lap();
     }
-    _timeouts = detTimeoutStreak(_timeouts, timedOut: timedOut);
+    noteDetection(slot, timedOut: timedOut);
+    final c = cb; if (c != null && onFaces != null) { try { onFaces(c.$1, c.$2, c.$3, c.$4); } catch (_) {} }
     final m = model, r = raws, im = src;
     if (r != null && im != null && m != null && m.ok) { try { s.faceRecs = await _recs(m, im, r, s.dw, s.dh, s.sharp); } catch (_) {} }
     _tPeople += lap();
@@ -350,7 +391,7 @@ class Analyzer {
 
   /// Union of all faces in an image (PNG bytes, [w] x [h] pixels) as a normalised rect, or null.
   static Future<Rect?> faceUnion(Uint8List png, int w, int h) async {
-    _tmp ??= await getTemporaryDirectory(); final f = File('${_tmp!.path}/f.png'); await f.writeAsBytes(png, flush: true);
+    final f = File('${(await _tmpDir()).path}/f.png'); await f.writeAsBytes(png, flush: true);
     final faces = await _detFast.processImage(InputImage.fromFilePath(f.path)); if (faces.isEmpty) return null;
     double l = 1e9, t = 1e9, r = -1, b = -1;
     for (final fc in faces) { final bb = fc.boundingBox; l = math.min(l, bb.left); t = math.min(t, bb.top); r = math.max(r, bb.right); b = math.max(b, bb.bottom); }
