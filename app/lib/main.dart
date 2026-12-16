@@ -134,14 +134,14 @@ String sceneHe(String scene) { final k = scene.trim().toLowerCase(); final he = 
 /// The scan's one line about photos whose face detection failed ('' when none).
 String detFailLine(int n) => n <= 0 ? '' : n == 1 ? 'זיהוי הפנים נכשל בתמונה אחת' : 'זיהוי הפנים נכשל ב-$n תמונות';
 
-/// The scan's lines about how long the analysis took ('' when no photo was analysed): the total and the mean per photo, then where the mean went
-/// and how many photos the quick pass settled. Seconds with one decimal.
-String scanTimeLine(ScanTiming t) {
+/// The scan's lines about how long the analysis took ('' when no photo was analysed): the total (the wall clock [wallMs] when given and positive, else the summed
+/// parts) and the mean per photo, then where the work per photo went; the quick pass appears only when it ran. Seconds with one decimal.
+String scanTimeLine(ScanTiming t, {int? wallMs}) {
   if (t.n <= 0) return '';
   String s(int ms) => (ms / 1000 / t.n).toStringAsFixed(1);
-  final all = t.base + t.quick + t.bigImg + t.bigDet + t.people, sec = (all / 1000).round();
+  final all = (wallMs != null && wallMs > 0) ? wallMs : t.base + t.quick + t.bigImg + t.bigDet + t.people, sec = (all / 1000).round(), q = t.quick > 0 || t.quickN > 0;
   return 'ניתוח ${t.n} תמונות ארך ${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')} דקות, ${s(all)} שניות לתמונה\n'
-      'מתוכן: הכנה ${s(t.base)}, זיהוי מהיר ${s(t.quick)}, תמונה גדולה ${s(t.bigImg)}, זיהוי מדויק ${s(t.bigDet)}, אנשים ${s(t.people)}. ${t.quickN} תמונות זוהו בשלב המהיר';
+      'זמן עבודה לתמונה: הכנה ${s(t.base)}, ${q ? 'זיהוי מהיר ${s(t.quick)}, ' : ''}תמונה גדולה ${s(t.bigImg)}, זיהוי מדויק ${s(t.bigDet)}, אנשים ${s(t.people)}${q ? '. ${t.quickN} תמונות זוהו בשלב המהיר' : ''}';
 }
 
 /// The footnote lines of the reason screen about faces: found by the device (not measured when detection failed) and by the agent, the size of the
@@ -876,8 +876,8 @@ class _HomeState extends State<Home> {
   Widget _header(BuildContext c) { final fg = fgOf(c); return Padding(padding: const EdgeInsets.fromLTRB(20, 4, 12, 0), child: Row(children: [
         const Wordmark(size: 20),
         const SizedBox(width: 10),
-        if (Bench.enabled) GestureDetector(key: const ValueKey('bench-open'), behavior: HitTestBehavior.opaque, onLongPress: _openBench, child: Text('v0.12.0 (19)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))))
-        else Text('v0.12.0 (19)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
+        if (Bench.enabled) GestureDetector(key: const ValueKey('bench-open'), behavior: HitTestBehavior.opaque, onLongPress: _openBench, child: Text('v0.12.1 (20)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))))
+        else Text('v0.12.1 (20)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
         const Spacer(),
         if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), child: Text('יציאה', style: tx(14, w: 600, color: fg.withValues(alpha: 0.72))))),
       ])); }

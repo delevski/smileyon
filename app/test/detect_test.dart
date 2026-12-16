@@ -133,8 +133,17 @@ void main() {
   test('scanTimeLine: nothing when no photo was analysed; total, mean per photo, the parts and the quick-pass count in Hebrew', () {
     expect(scanTimeLine((n: 0, quickN: 0, base: 0, quick: 0, bigImg: 0, bigDet: 0, people: 0)), '');
     final l = scanTimeLine((n: 100, quickN: 40, base: 20000, quick: 5000, bigImg: 30000, bigDet: 60000, people: 10000));
-    expect(l, 'ניתוח 100 תמונות ארך 2:05 דקות, 1.3 שניות לתמונה\nמתוכן: הכנה 0.2, זיהוי מהיר 0.1, תמונה גדולה 0.3, זיהוי מדויק 0.6, אנשים 0.1. 40 תמונות זוהו בשלב המהיר');
+    expect(l, 'ניתוח 100 תמונות ארך 2:05 דקות, 1.3 שניות לתמונה\nזמן עבודה לתמונה: הכנה 0.2, זיהוי מהיר 0.1, תמונה גדולה 0.3, זיהוי מדויק 0.6, אנשים 0.1. 40 תמונות זוהו בשלב המהיר');
     expect(RegExp('[A-Za-z]').hasMatch(l), false);
+  });
+  test('scanTimeLine takes the total from the wall clock and leaves the quick pass out when it did not run', () {
+    const t = (n: 200, quickN: 0, base: 20000, quick: 0, bigImg: 34000, bigDet: 298000, people: 54000);
+    expect(scanTimeLine(t, wallMs: 203000), 'ניתוח 200 תמונות ארך 3:23 דקות, 1.0 שניות לתמונה\nזמן עבודה לתמונה: הכנה 0.1, תמונה גדולה 0.2, זיהוי מדויק 1.5, אנשים 0.3');
+  });
+  test('scanTimeLine keeps the quick pass when it ran, and falls back to the summed parts without a wall time', () {
+    const t = (n: 100, quickN: 25, base: 10000, quick: 10000, bigImg: 20000, bigDet: 60000, people: 20000);
+    expect(scanTimeLine(t), 'ניתוח 100 תמונות ארך 2:00 דקות, 1.2 שניות לתמונה\nזמן עבודה לתמונה: הכנה 0.1, זיהוי מהיר 0.1, תמונה גדולה 0.2, זיהוי מדויק 0.6, אנשים 0.2. 25 תמונות זוהו בשלב המהיר');
+    expect(scanTimeLine((n: 0, quickN: 0, base: 0, quick: 0, bigImg: 0, bigDet: 0, people: 0), wallMs: 5000), '');
   });
 
   test('detFailLine: nothing for 0, Hebrew for one and for many', () {

@@ -4,9 +4,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:smileyon_app/analyzer.dart';
 
 void main() {
-  test('product settings are today\'s constants', () {
-    const c = DetCfg.product;
-    expect([c.px, c.accurate, c.minFace, c.quickPass, c.par], [2048, true, 0.02, true, 1]);
+  test('the product analyses two photos at once without the quick pass', () {
+    expect(DetCfg.product.quickPass, false); expect(DetCfg.product.par, 2);
+    expect(DetCfg.product.px, 2048); expect(DetCfg.product.accurate, true); expect(DetCfg.product.minFace, 0.02);
+    expect(const DetCfg().quickPass, true); expect(const DetCfg().par, 1); // the benchmark's reference stays the 0.12.0 product
   });
   test('json round trip', () {
     const c = DetCfg(px: 1280, accurate: false, minFace: 0.04, quickPass: false, par: 3);

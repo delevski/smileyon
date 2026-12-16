@@ -209,11 +209,11 @@ List<FaceRec>? faceRecsOf(List<RawFace> el, List<int> idx, List<Float32List?> vs
 double? _eyesOf(double? l, double? r) => (l != null && r != null) ? math.min(l, r) : (l ?? r);
 
 /// Detection settings of [Analyzer.analyze] (dev benchmark): [px] short side of the large image, [accurate] ML Kit mode and [minFace] of the large-image pass,
-/// [quickPass] whether the quick pass runs. [par] is not read by [Analyzer.analyze]; callers use it as the number of photos analysed at once. The default is the product.
+/// [quickPass] whether the quick pass runs. [par] is not read by [Analyzer.analyze]; callers use it as the number of photos analysed at once. The constructor defaults are the 0.12.0 product (the benchmark's reference); [product] is the 0.12.1 one: no quick pass, two photos at once.
 class DetCfg {
   final int px; final bool accurate; final double minFace; final bool quickPass; final int par;
   const DetCfg({this.px = kDetectPx, this.accurate = true, this.minFace = kDetectMinFace, this.quickPass = true, this.par = 1});
-  static const product = DetCfg();
+  static const product = DetCfg(quickPass: false, par: 2);
   Map<String, dynamic> toJson() => {'px': px, 'accurate': accurate, 'minFace': minFace, 'quickPass': quickPass, 'par': par};
   static DetCfg fromJson(Map<String, dynamic> j) => DetCfg(px: (j['px'] as num?)?.toInt() ?? kDetectPx, accurate: j['accurate'] as bool? ?? true, minFace: (j['minFace'] as num?)?.toDouble() ?? kDetectMinFace, quickPass: j['quickPass'] as bool? ?? true, par: (j['par'] as num?)?.toInt() ?? 1);
 }
