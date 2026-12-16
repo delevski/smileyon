@@ -8,5 +8,6 @@ FROM node:22-slim
 WORKDIR /app
 COPY --from=build /app/out ./out
 COPY server.js ./
+COPY pay.js ./
 ENV NODE_ENV=production
 CMD ["node","server.js"]

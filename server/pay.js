@@ -94,8 +94,10 @@ function mkPay({ fetch, store, key, price, zcBase, now, rnd, log }) {
         if (r === false) return { code: 502 };
         if (r === null) return { code: 200, st: 'pending', docId };
         await store.put(path, { ...doc, st: r.st, ref: r.ref }, g.ut); // true or false, read again and go on from the stored state
+        last.delete(id);
         continue;
       }
+      last.delete(id);
       if (!doc.ow) {
         const why = await append(id, doc.st, doc);
         if (why) { log('pay order not written', why); return { code: 200, st: doc.st, docId }; }
@@ -107,4 +109,84 @@ function mkPay({ fetch, store, key, price, zcBase, now, rnd, log }) {
   }
   return { info, start, verify };
 }
-module.exports = { mkPay, okId, parseCb, memStore };
+
+function fsStore({ fetch, tok, fsb }) {
+  const isPay = (p) => p.startsWith('/pay/');
+  return {
+    async get(p) {
+      const r = await fetch(fsb + p, { headers: { authorization: 'Bearer ' + await tok() } });
+      if (r.status === 404) return null;
+      if (!r.ok) throw new Error('fs ' + r.status);
+      const d = await r.json(), f = d.fields || {};
+      if (isPay(p)) return { data: JSON.parse(f.d.stringValue), ut: d.updateTime };
+      return { data: { email: f.email ? f.email.stringValue : '', o: (f.data ? JSON.parse(f.data.stringValue).o : null) || {} }, ut: d.updateTime };
+    },
+    async put(p, data, ut) {
+      const fields = isPay(p) ? { d: { stringValue: JSON.stringify(data) } } : { data: { stringValue: JSON.stringify({ v: 1, o: data.o }) }, ts: { integerValue: String(Date.now()) }, email: { stringValue: String(data.email || '') } };
+      const q = ut === null ? 'currentDocument.exists=false' : 'currentDocument.updateTime=' + encodeURIComponent(ut);
+      const r = await fetch(fsb + p + '?' + q, { method: 'PATCH', headers: { authorization: 'Bearer ' + await tok(), 'content-type': 'application/json' }, body: JSON.stringify({ fields }) });
+      if (r.ok) return true;
+      if (r.status === 400 || r.status === 409 || r.status === 412) return false;
+      throw new Error('fs ' + r.status);
+    },
+  };
+}
+const PAGE = (h, body, script) => '<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>SmileyON</title></head><body dir="rtl" style="font-family:sans-serif;text-align:center;padding:40px"><h2>' + h + '</h2>' + body + (script || '') + '</body></html>';
+const DAY = 86400000, HTML = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' };
+function routes({ pay, now, readBody, json, ownsPhoto, docIdOf, audit }) {
+  const day = () => Math.floor(now() / DAY);
+  let sd = -1, sTotal = 0, sUser = new Map(), pd = -1, pTotal = 0;
+  const link = (id, extra) => 'smileyon://auth/pay' + (okId(id) ? '?o=' + id + (extra ? '&' + extra : '') : (extra ? '?' + extra : ''));
+  const btn = (href) => '<p><a style="font-size:22px" href="' + href + '">חזרה לאפליקציה</a></p>';
+  const html = (res, code, text) => { res.writeHead(code, HTML); res.end(text); };
+  const publicOk = () => { if (pd !== day()) { pd = day(); pTotal = 0; } return ++pTotal <= 2000; };
+  return async (req, res, U, s) => {
+    const p = U.pathname, m = req.method;
+    if (m === 'GET' && p === '/api/pay/info') { json(res, 200, pay.info()); return true; }
+    if (m === 'POST' && p === '/api/pay/start') {
+      if (!s) { json(res, 401, {}); return true; }
+      let b; try { b = JSON.parse(await readBody(req, 65536)); } catch (e) { json(res, 400, {}); return true; }
+      const ph = b && b.photos;
+      if (!Array.isArray(ph) || !ph.every((x) => ownsPhoto(s.email, x))) { json(res, 400, {}); return true; }
+      if (sd !== day()) { sd = day(); sTotal = 0; sUser = new Map(); }
+      const n = (sUser.get(s.email) || 0) + 1;
+      if (n > 10 || sTotal >= 200) { json(res, 429, {}); return true; }
+      sUser.set(s.email, n); sTotal++;
+      let r; try { r = await pay.start({ email: s.email, docId: docIdOf(s.email), photos: ph, base: 'https://' + req.headers.host }); } catch (e) { r = { code: 502 }; }
+      json(res, r.code, r.code === 200 ? { id: r.id, url: r.url } : {}); return true;
+    }
+    if (m === 'GET' && p === '/api/pay/status') {
+      if (!s) { json(res, 401, {}); return true; }
+      const id = U.searchParams.get('o');
+      if (!okId(id)) { json(res, 404, {}); return true; }
+      let r; try { r = await pay.verify(id); } catch (e) { json(res, 502, {}); return true; }
+      if (r.code !== 200 || r.docId !== docIdOf(s.email)) json(res, r.code === 502 ? 502 : 404, {}); else json(res, 200, { st: r.st, id });
+      return true;
+    }
+    if (m === 'POST' && p === '/pay/cb') {
+      if (!publicOk()) { json(res, 429, {}); return true; }
+      let t; try { t = await readBody(req, 16384); } catch (e) { json(res, 413, {}); return true; }
+      const id = parseCb(t);
+      if (!okId(id)) { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); return true; }
+      let r; try { r = await pay.verify(id); } catch (e) { r = { code: 502 }; }
+      if (r.code === 502) { res.writeHead(500, { 'content-type': 'text/plain' }); res.end('retry'); return true; }
+      if (r.st === 'paid' || r.st === 'review') await audit('zcredit', 'system', 'pay ' + r.st + ' ' + id);
+      res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); return true;
+    }
+    if (m === 'GET' && p === '/pay/done') {
+      if (!publicOk()) { json(res, 429, {}); return true; }
+      const id = U.searchParams.get('o'); let r = null;
+      if (okId(id)) { try { r = await pay.verify(id); } catch (e) { r = null; } }
+      const href = link(id);
+      if (r && r.code === 200 && (r.st === 'paid' || r.st === 'review')) { await audit('zcredit', 'system', 'pay ' + r.st + ' ' + id); html(res, 200, PAGE('התשלום התקבל', btn(href), '<script>location.href=' + JSON.stringify(href) + '</script>')); }
+      else html(res, 200, PAGE('התשלום עדיין בבדיקה', '<p>אפשר לחזור לאפליקציה, הסטטוס יתעדכן שם.</p>' + btn(href)));
+      return true;
+    }
+    if (m === 'GET' && p === '/pay/cancel') {
+      if (!publicOk()) { json(res, 429, {}); return true; }
+      html(res, 200, PAGE('התשלום לא הושלם', btn(link(U.searchParams.get('o'), 'c=1')))); return true;
+    }
+    return false;
+  };
+}
+module.exports = { mkPay, okId, parseCb, memStore, fsStore, routes };

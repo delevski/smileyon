@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { mkPay, okId, parseCb, memStore } = require('./pay.js');
+const { mkPay, okId, parseCb, memStore, fsStore, routes } = require('./pay.js');
 
 const ID = 'abababababababababab', DOC = 'd'.repeat(40), SEQ = 'S1';
 // fake fetch: replies keyed by the URL's last path segment; a value is a body object, an Error (thrown), or {_st: n, ...} for a non-2xx status
@@ -184,4 +184,157 @@ test('memStore preconditions', async () => {
   assert.equal(await s.put('/a', { x: 4 }, g.ut), false);
   assert.equal(await s.put('/b', { x: 1 }, 'zz'), false);
   assert.equal((await s.get('/a')).data.x, 3);
+});
+
+test('verify: two at once race the order append and still write one order', async () => {
+  const store = memStore(), get = store.get;
+  store.get = async (p) => { const r = await get(p); await new Promise(setImmediate); return r; };
+  const m = mk({}, { store }); await seedPay(store, { st: 'paid', ref: 'R1' });
+  await Promise.all([m.pay.verify(ID), m.pay.verify(ID)]);
+  assert.equal(userOrders(store).length, 1); assert.equal(store.docs.get('/pay/' + ID).data.ow, 1);
+});
+test('verify: an order that left pending is never asked about again, whatever the clock says', async () => {
+  const m = mk({ GetSessionStatus: PAID }); await seedPay(m.store);
+  m.at(0); await m.pay.verify(ID); m.at(1); await m.pay.verify(ID); // paid at once, then the entry must not delay anything
+  assert.equal(m.fetch.calls.length, 1);
+  const p = mk({ GetSessionStatus: (n) => (n === 1 ? PENDING : PAID) }); await seedPay(p.store);
+  p.at(0); await p.pay.verify(ID); p.at(5000); assert.equal((await p.pay.verify(ID)).st, 'paid');
+  p.at(5001); await p.pay.verify(ID); assert.equal(p.fetch.calls.length, 2);
+});
+
+// ---- routes
+const OWN = (e, n) => typeof n === 'string' && n.startsWith('u/demo/'), DIDF = () => DOC;
+const jsonOut = (res, c, o) => { res.writeHead(c, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+const SES = { email: 'demo@example.com', name: 'Demo' };
+function rt(replies, o = {}) {
+  const m = mk(replies, o), audits = [], clk = { t: Date.parse('2026-12-16T10:00:00Z') };
+  const h = routes({ pay: o.pay || m.pay, now: () => clk.t, readBody: async (req) => { if (req.body instanceof Error) throw req.body; return req.body; }, json: jsonOut, ownsPhoto: OWN, docIdOf: DIDF, audit: async (...a) => { audits.push(a); } });
+  return { ...m, h, audits, clk };
+}
+async function call(r, { method = 'GET', path, body, s = null }) {
+  const req = { method, url: path, headers: { host: 'app.test' }, body }, res = { code: 0, headers: {}, text: '', writeHead(c, hd) { this.code = c; this.headers = hd || {}; }, end(t) { this.text = t || ''; } };
+  const handled = await r.h(req, res, new URL(path, 'http://x'), s);
+  return { handled, res };
+}
+const stub = () => ({ info: () => ({ on: true, price: 149 }), start: async () => ({ code: 200, id: ID, url: 'https://pay.test/s/S1' }), verify: async () => ({ code: 404 }) });
+const startBody = JSON.stringify({ photos: ['u/demo/a.jpg'] });
+
+test('routes: unrelated paths are not handled', async () => {
+  const r = rt({});
+  for (const [method, path] of [['GET', '/api/me'], ['GET', '/'], ['POST', '/api/rank'], ['GET', '/api/pay/other'], ['GET', '/pay/other']]) {
+    const x = await call(r, { method, path, s: SES }); assert.equal(x.handled, false); assert.equal(x.res.code, 0);
+  }
+  const w = await call(r, { method: 'POST', path: '/api/pay/info', s: SES }); assert.equal(w.handled, false);
+});
+test('routes: info needs no session', async () => {
+  const x = await call(rt({}), { path: '/api/pay/info' });
+  assert.equal(x.handled, true); assert.equal(x.res.code, 200); assert.deepEqual(JSON.parse(x.res.text), { on: true, price: 149 });
+});
+test('routes: start needs a session and owned photos', async () => {
+  const r = rt({ CreateSession: CREATE });
+  assert.equal((await call(r, { method: 'POST', path: '/api/pay/start', body: startBody })).res.code, 401);
+  assert.equal((await call(r, { method: 'POST', path: '/api/pay/start', body: JSON.stringify({ photos: ['u/other/a.jpg'] }), s: SES })).res.code, 400);
+  assert.equal((await call(r, { method: 'POST', path: '/api/pay/start', body: 'x', s: SES })).res.code, 400);
+  assert.equal((await call(r, { method: 'POST', path: '/api/pay/start', body: JSON.stringify({ photos: 'u/demo/a.jpg' }), s: SES })).res.code, 400);
+  assert.equal((await call(r, { method: 'POST', path: '/api/pay/start', body: new Error('big'), s: SES })).res.code, 400);
+  assert.equal(r.fetch.calls.length, 0);
+  const x = await call(r, { method: 'POST', path: '/api/pay/start', body: startBody, s: SES });
+  assert.equal(x.res.code, 200); assert.deepEqual(JSON.parse(x.res.text), { id: ID, url: 'https://pay.test/s/S1' });
+  assert.ok(r.fetch.calls[0].body.SuccessUrl.startsWith('https://app.test/'));
+  assert.equal(r.store.docs.get('/pay/' + ID).data.docId, DOC);
+});
+test('routes: start answers 503 when off, 502 when Z-Credit or the store fails', async () => {
+  assert.equal((await call(rt({}, { key: '' }), { method: 'POST', path: '/api/pay/start', body: startBody, s: SES })).res.code, 503);
+  assert.equal((await call(rt({ CreateSession: { _st: 500 } }), { method: 'POST', path: '/api/pay/start', body: startBody, s: SES })).res.code, 502);
+  const store = memStore(); store.put = async () => { throw new Error('fs down'); };
+  assert.equal((await call(rt({ CreateSession: CREATE }, { store }), { method: 'POST', path: '/api/pay/start', body: startBody, s: SES })).res.code, 502);
+  const p = stub(); p.start = async () => { throw new Error('boom'); };
+  assert.equal((await call(rt({}, { pay: p }), { method: 'POST', path: '/api/pay/start', body: startBody, s: SES })).res.code, 502);
+});
+test('routes: start limits', async () => {
+  const r = rt({}, { pay: stub() }), go = (email) => call(r, { method: 'POST', path: '/api/pay/start', body: startBody, s: { email } });
+  for (let i = 0; i < 10; i++) assert.equal((await go('a@example.com')).res.code, 200);
+  assert.equal((await go('a@example.com')).res.code, 429);
+  assert.equal((await go('b@example.com')).res.code, 200);
+  r.clk.t += 86400000; assert.equal((await go('a@example.com')).res.code, 200);
+  const q = rt({}, { pay: stub() }), g2 = (email) => call(q, { method: 'POST', path: '/api/pay/start', body: startBody, s: { email } });
+  for (let i = 0; i < 200; i++) assert.equal((await g2('u' + i + '@example.com')).res.code, 200);
+  assert.equal((await g2('late@example.com')).res.code, 429);
+});
+test('routes: status is owner-only', async () => {
+  const r = rt({ GetSessionStatus: PENDING }); await seedPay(r.store);
+  const x = await call(r, { path: '/api/pay/status?o=' + ID, s: SES }); assert.equal(x.res.code, 200); assert.deepEqual(JSON.parse(x.res.text), { st: 'pending', id: ID });
+  assert.equal((await call(r, { path: '/api/pay/status?o=' + ID })).res.code, 401);
+  assert.equal((await call(r, { path: '/api/pay/status?o=zz', s: SES })).res.code, 404);
+  assert.equal((await call(r, { path: '/api/pay/status', s: SES })).res.code, 404);
+  const o = rt({ GetSessionStatus: PENDING }); await seedPay(o.store, { docId: 'e'.repeat(40) });
+  assert.equal((await call(o, { path: '/api/pay/status?o=' + ID, s: SES })).res.code, 404);
+  const n = rt({}); assert.equal((await call(n, { path: '/api/pay/status?o=' + ID, s: SES })).res.code, 404);
+  const d = rt({ GetSessionStatus: new Error('down') }); await seedPay(d.store);
+  assert.equal((await call(d, { path: '/api/pay/status?o=' + ID, s: SES })).res.code, 502);
+  const st = memStore(), g = st.get; const e = rt({}, { store: st }); await seedPay(st); st.get = async () => { throw new Error('fs down'); };
+  assert.equal((await call(e, { path: '/api/pay/status?o=' + ID, s: SES })).res.code, 502); st.get = g;
+});
+test('routes: callback verifies by the stored session only', async () => {
+  const r = rt({ GetSessionStatus: PAID }); await seedPay(r.store);
+  const x = await call(r, { method: 'POST', path: '/pay/cb', body: JSON.stringify({ UniqueID: ID, SessionId: 'FORGED', Total: '1' }) });
+  assert.equal(x.res.code, 200); assert.equal(x.res.text, 'ok');
+  assert.equal(r.fetch.calls.length, 1); assert.equal(r.fetch.calls[0].body.SessionId, 'S1');
+  assert.equal(userOrders(r.store)[0].total, 149);
+  assert.ok(r.audits.some((a) => a[0] === 'zcredit' && a[1] === 'system' && a[2] === 'pay paid ' + ID));
+  const g = rt({}); const y = await call(g, { method: 'POST', path: '/pay/cb', body: 'garbage' }); assert.equal(y.res.code, 200); assert.equal(g.fetch.calls.length, 0);
+  const u = await call(g, { method: 'POST', path: '/pay/cb', body: JSON.stringify({ UniqueID: ID }) }); assert.equal(u.res.code, 200); assert.equal(g.fetch.calls.length, 0);
+  const d = rt({ GetSessionStatus: new Error('down') }); await seedPay(d.store);
+  assert.equal((await call(d, { method: 'POST', path: '/pay/cb', body: JSON.stringify({ UniqueID: ID }) })).res.code, 500);
+  const big = await call(g, { method: 'POST', path: '/pay/cb', body: new Error('big') }); assert.equal(big.res.code, 413);
+  const st = memStore(), e = rt({}, { store: st }); st.get = async () => { throw new Error('fs down'); };
+  assert.equal((await call(e, { method: 'POST', path: '/pay/cb', body: JSON.stringify({ UniqueID: ID }) })).res.code, 500);
+});
+test('routes: done and cancel pages', async () => {
+  const r = rt({ GetSessionStatus: PAID }); await seedPay(r.store);
+  const a = await call(r, { path: '/pay/done?o=' + ID });
+  assert.equal(a.res.code, 200); assert.equal(a.res.headers['cache-control'], 'no-store'); assert.match(a.res.headers['content-type'], /text\/html/);
+  assert.ok(a.res.text.includes('התשלום התקבל') && a.res.text.includes('smileyon://auth/pay?o=' + ID) && a.res.text.includes('dir="rtl"') && a.res.text.includes('<script>'));
+  const p = rt({ GetSessionStatus: PENDING }); await seedPay(p.store);
+  const b = await call(p, { path: '/pay/done?o=' + ID }); assert.ok(b.res.text.includes('התשלום עדיין בבדיקה') && !b.res.text.includes('התשלום התקבל'));
+  const bad = await call(p, { path: '/pay/done?o=' + encodeURIComponent('<script>alert(1)</script>') });
+  assert.equal(bad.res.code, 200); assert.ok(bad.res.text.includes('התשלום עדיין בבדיקה')); assert.equal(bad.res.text.includes('<script>alert'), false); assert.equal(bad.res.text.includes('alert'), false);
+  assert.ok(bad.res.text.includes('smileyon://auth/pay"') && !bad.res.text.includes('?o='));
+  const st = memStore(), e = rt({}, { store: st }); st.get = async () => { throw new Error('fs down'); };
+  const f = await call(e, { path: '/pay/done?o=' + ID }); assert.equal(f.res.code, 200); assert.ok(f.res.text.includes('התשלום עדיין בבדיקה'));
+  const n0 = r.fetch.calls.length;
+  const c = await call(r, { path: '/pay/cancel?o=' + ID });
+  assert.equal(c.res.code, 200); assert.equal(c.res.headers['cache-control'], 'no-store'); assert.ok(c.res.text.includes('התשלום לא הושלם') && c.res.text.includes('smileyon://auth/pay?o=' + ID + '&c=1'));
+  assert.equal(r.fetch.calls.length, n0);
+  const c2 = await call(r, { path: '/pay/cancel?o=%3Cb%3E' }); assert.equal(c2.res.text.includes('<b>'), false);
+});
+test('routes: the public pay routes stop at 2000 a day', async () => {
+  const r = rt({});
+  for (let i = 0; i < 2000; i++) assert.equal((await call(r, { path: '/pay/cancel?o=' + ID })).res.code, 200);
+  assert.equal((await call(r, { path: '/pay/cancel?o=' + ID })).res.code, 429);
+  assert.equal((await call(r, { method: 'POST', path: '/pay/cb', body: '{}' })).res.code, 429);
+  assert.equal((await call(r, { path: '/pay/done?o=' + ID })).res.code, 429);
+  r.clk.t += 86400000; assert.equal((await call(r, { path: '/pay/cancel?o=' + ID })).res.code, 200);
+});
+test('fsStore: paths, formats and preconditions', async () => {
+  const calls = []; let reply = { status: 200, body: {} };
+  const fetch = async (url, o) => { calls.push({ url, o }); return { ok: reply.status >= 200 && reply.status < 300, status: reply.status, json: async () => reply.body }; };
+  const st = fsStore({ fetch, tok: async () => 'T', fsb: 'https://fs.test/docs' });
+  assert.equal(await st.put('/pay/x', { a: 1 }, null), true);
+  assert.equal(calls[0].url, 'https://fs.test/docs/pay/x?currentDocument.exists=false'); assert.equal(calls[0].o.method, 'PATCH');
+  assert.equal(calls[0].o.headers.authorization, 'Bearer T'); assert.equal(JSON.parse(calls[0].o.body).fields.d.stringValue, '{"a":1}');
+  await st.put('/users/u', { email: 'demo@example.com', o: { orders: [] } }, 'T1');
+  const f = JSON.parse(calls[1].o.body).fields;
+  assert.ok(calls[1].url.endsWith('/users/u?currentDocument.updateTime=T1'));
+  assert.equal(f.data.stringValue, '{"v":1,"o":{"orders":[]}}'); assert.equal(f.email.stringValue, 'demo@example.com'); assert.ok(/^\d+$/.test(f.ts.integerValue));
+  await st.put('/users/u', { email: 'demo@example.com', o: {} }, '2026-12-16T10:00:00.123456Z');
+  assert.ok(calls[2].url.endsWith('updateTime=' + encodeURIComponent('2026-12-16T10:00:00.123456Z')));
+  reply = { status: 200, body: { fields: { data: { stringValue: '{"v":1,"o":{"orders":[1]}}' }, email: { stringValue: 'demo@example.com' } }, updateTime: 'T1' } };
+  assert.deepEqual(await st.get('/users/u'), { data: { email: 'demo@example.com', o: { orders: [1] } }, ut: 'T1' });
+  assert.equal(calls[3].url, 'https://fs.test/docs/users/u'); assert.equal(calls[3].o.headers.authorization, 'Bearer T');
+  reply = { status: 200, body: { fields: { d: { stringValue: '{"st":"pending"}' } }, updateTime: 'T2' } };
+  assert.deepEqual(await st.get('/pay/x'), { data: { st: 'pending' }, ut: 'T2' });
+  reply = { status: 404, body: {} }; assert.equal(await st.get('/users/u'), null);
+  for (const c of [409, 400, 412]) { reply = { status: c, body: {} }; assert.equal(await st.put('/pay/x', {}, 'T'), false); }
+  reply = { status: 500, body: {} }; await assert.rejects(() => st.put('/pay/x', {}, 'T')); await assert.rejects(() => st.get('/pay/x'));
 });
