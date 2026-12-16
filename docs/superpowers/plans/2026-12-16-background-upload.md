@@ -34,6 +34,7 @@
 3. `upRun` set at start but nothing to continue (no restored picks, photos gone from the gallery, every pick already uploaded, no token): the flag is cleared and no upload starts. Test in Task 2.
 4. `upRun` and `upPending` both set at start: exactly one upload runs. Test in Task 2.
 5. A second `uploadPicks` call while one runs (the button during an automatic continue): the second returns at once and one loop runs. Test in Task 1.
+6. Cancel tapped twice, or after the last photo ended: one final line, no error, `busy` released. Test in Task 3.
 
 ---
 
@@ -115,7 +116,7 @@ test('logout in mid-upload stops after the photo in flight, saves nothing more a
 
 ---
 
-### Task 3: The stage E service around the upload, 0.13.1+22, device checks
+### Task 3: The stage E service around the upload, cancel, 0.13.1+22, device checks
 
 **Files:**
 - Modify: `app/lib/main.dart` (`uploadPicks`, the header version label)
@@ -125,6 +126,8 @@ test('logout in mid-upload stops after the photo in flight, saves nothing more a
 - Modify: `CLAUDE.md`
 
 **Interfaces:**
+- Consumes: Tasks 1 and 2 as built on branch `bg-upload` (`uploadOne`, `_uploading`, `upRun`, `resumeUpload`); merge that branch first.
+- Produces: `void cancelUpload()` on `AppState`: asks the running loop to end after the photo in flight; a no-op when no upload runs.
 - Consumes: stage E's service wrapper on `AppState` as it exists on the branch (its start, progress-text and stop calls, and its test seam). Read their names from the code; do not add a second wrapper. If stage E exposes no seam that tests can override, add one `@visibleForTesting` method around its calls and use it for both the scan and the upload.
 
 - [ ] **Step 1: Read Android's documentation** on foreground service types for Android 14 to 17: which declared type a user-started network upload needs, whether it may share the type stage E declared for the scan, and the daily time limits. Write the answer, with the page titles and dates read, into the task report. When another type is needed, declare it through `app/patch.py` (added once, as the other entries are) and say in the report why a new debug run is required.
@@ -141,11 +144,20 @@ test('the service stops on every exit: logout in mid-upload, a throw, nothing to
 test('when the service cannot start the upload still runs and the screen says so', () async {
   expect(calls.length, 3); expect(st.upMsg, contains('ההעלאה ממשיכה רק כשהאפליקציה פתוחה'));
 });
+test('cancel ends the loop after the photo in flight, records it, clears upRun and stops the service', () async {
+  // cancelUpload() is called while the 2nd photo uploads
+  expect(calls, ['p1', 'p2']); expect(await objsOnDisk(), ['o1', 'o2', null]);
+  expect(st.upMsg, 'ההעלאה בוטלה. הועלו 2 תמונות'); expect(sp.getBool('upRun'), isNull); expect(svc.last, 'stop'); expect(st.busy, isFalse);
+  expect(await st.resumeUpload(), isFalse); // nothing continues by itself
+});
+test('after a cancel, uploadPicks uploads the rest', () async { expect(calls, ['p1', 'p2', 'p3']); });
+test('cancel twice, and cancel with no upload running, do nothing more', () async { expect(st.upMsg, 'ההעלאה בוטלה. הועלו 2 תמונות'); });
+testWidgets('the picks screen shows ביטול only while an upload runs; the notification action calls cancelUpload', (t) async { /* find.text('ביטול') */ });
 ```
 
 - [ ] **Step 3: Run them and see them fail.**
 
-- [ ] **Step 4: Implement** the calls in `uploadPicks` (start before the loop, progress text with `upMsg`, stop in `finally`, the final notification after the loop) and the fallback line. Bump the version in `pubspec.yaml` and the header label to `v0.13.1 (22)`.
+- [ ] **Step 4: Implement** the calls in `uploadPicks` (start before the loop, progress text with `upMsg`, stop in `finally`, the final notification after the loop) and the fallback line. Cancel: a private flag set by `cancelUpload()` and read before each photo; the `ביטול` button next to the upload progress on the picks screen (shown only while an upload runs) and the `ביטול` action on the service notification both call it. While an upload runs, the `מחדש` action on the picks is disabled (a deferred minor of the Tasks 1-2 review: it cleared the screen under a running upload). Bump the version in `pubspec.yaml` and the header label to `v0.13.1 (22)`.
 
 - [ ] **Step 5: Run the whole suite and the analyzer.** Expected: all pass, no new analyzer issue.
 
@@ -154,6 +166,7 @@ test('when the service cannot start the upload still runs and the screen says so
   2. App swiped away in mid-upload, opened again: the upload continues by itself; the account's listing holds each pick once.
   3. Notification permission refused: the upload works with the app open and shows the line.
   4. Logout in mid-upload: it stops; nothing continues at the next start.
+  5. Cancel from the screen, and in another run from the notification: it stops after the current photo and shows the count; nothing continues at the next start; `העלו שוב` uploads the rest.
   A check that could not be done is written down as not done, never as passed.
 
 - [ ] **Step 7: Update `CLAUDE.md`**: the upload section of "Flutter app" (seam, save per photo, `upRun`, the service, the strings), "Repo state" (0.13.1+22, where it lives, not built), and what stays untested.
