@@ -176,7 +176,7 @@ class AppState extends ChangeNotifier {
   bool ready = false; // false until init has decided the first stage: the shell then shows only the wordmark, no buttons
   bool _full = false, _listing = false; // _full: gallery access is full (not limited), so photos missing from a listing are really gone; _listing: a gallery re-list runs
   AppLifecycleListener? _life;
-  final Map<int, List<Pick>> results = {}; bool picksFiltered = false; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool albumBusy = false; String albumMsg = ''; // picksFiltered: the picks on screen were ranked from a chosen set of people (the people row says so only then)
+  final Map<int, List<Pick>> results = {}; bool picksFiltered = false; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool payOn = false; num payPrice = 0; String? payId; String paySt = ''; bool payBusy = false; String payMsg = ''; bool albumBusy = false; String albumMsg = ''; // picksFiltered: the picks on screen were ranked from a chosen set of people (the people row says so only then)
 
   Future<void> init() async {
     try { await prepare(); } catch (_) {} // a failing step must not leave the shell on the wordmark: the stage is still decided below (first screen without token/welcomed, else the years)
@@ -195,6 +195,8 @@ class AppState extends ChangeNotifier {
     try { final d = await docsDir(); cache = ScanCache('$d/scan_cache.json'); await cache!.load(); jobFile = ScanJobFile('$d/scan_job.json'); job = await jobFile!.load(); if (job?.st == 'run') job!.st = 'pause'; } catch (_) { cache = null; }
     if (Bench.enabled) { try { useBench(Bench(priv: Directory(await docsDir()), pub: await _extDir())); } catch (_) {} } // dev builds only: the scan benchmark (nothing of it runs until its screen is opened)
     try { final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first); links.uriLinkStream.listen(_onLink); } catch (_) {}
+    try { final sp = await SharedPreferences.getInstance(); payId = sp.getString('payId'); paySt = sp.getString('paySt') ?? ''; } catch (_) {}
+    loadPay(); if (payId != null && token != null && paySt != 'paid' && paySt != 'review') checkPay(); // not awaited: the first screen never waits for the payment server
     _peopleLoad ??= loadPeople(); // not awaited: the first screen never waits for the model; a scan waits for it (see [_peopleUp])
   }
   /// The scan-speed benchmark of a dev build ([Bench.enabled]); always null in a release build. Opened by a long press on the version label.
@@ -233,6 +235,7 @@ class AppState extends ChangeNotifier {
   }
   /// Return from Google sign-in: stores the token and stays on the same stage and tab (the first screen goes on to the years). The gallery loads only if it is not loaded yet; a pending upload goes on.
   Future<void> _onLink(Uri u) async {
+    if (u.scheme == 'smileyon' && u.host == 'auth' && u.path == '/pay') { tab = 3; notifyListeners(); await checkPay(cancelled: u.queryParameters['c'] == '1'); return; } // back from the payment page: only the saved order id counts, never the one in the link
     if (u.scheme != 'smileyon' || u.host != 'auth') return; final t = u.queryParameters['t']; if (t == null || t.isEmpty) return;
     token = t; welcomed = true; final sp = await SharedPreferences.getInstance(); await sp.setString('token', t); await sp.setBool('welcomed', true);
     if (stage == Stage.login) stage = Stage.years; ready = true; notifyListeners();
@@ -266,8 +269,8 @@ class AppState extends ChangeNotifier {
   Future<void> skipLogin() async { stage = Stage.years; await loadYears(); notifyListeners(); }
   /// Drops the account and what came from the server; the stage, the picks and the on-device cache stay. Uploaded objects belong to the account, so every pick forgets its obj (also in the saved last run).
   Future<void> logout() async {
-    token = null; // before the first wait: a running upload sees it at once and starts no further photo under this account
-    final sp = await SharedPreferences.getInstance(); await sp.remove('token'); await sp.remove('upRun'); album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
+    token = null; payId = null; paySt = ''; payMsg = ''; // before the first wait: a running upload sees it at once and starts no further photo under this account (a payment check too)
+    final sp = await SharedPreferences.getInstance(); await sp.remove('token'); await sp.remove('upRun'); await sp.remove('payId'); await sp.remove('paySt'); album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
     for (final p in results.values.expand((e) => e)) { p.obj = null; p.at = null; }
     final c = cache; for (final l in c?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) { l.obj = null; l.at = null; }
     notifyListeners(); await c?.save();
@@ -516,6 +519,45 @@ class AppState extends ChangeNotifier {
     if (Bench.enabled) bench?.setForeground(s == AppLifecycleState.resumed || s == AppLifecycleState.inactive);
     if (s == AppLifecycleState.paused || s == AppLifecycleState.hidden || s == AppLifecycleState.detached) { if (!held) { held = true; _holdN++; eta = ''; notifyListeners(); } }
     else if (s == AppLifecycleState.resumed && held) { held = false; _open(); notifyListeners(); }
+    if (s == AppLifecycleState.resumed && payId != null && paySt == 'pending') checkPay(); // not awaited: back from the payment page without the return link
+  }
+  // ---- payment (Z-Credit hosted page in the phone's browser; the server prices the order from the cart's object names) ----
+  @visibleForTesting Future<({bool on, num price})?> payInfoCall() => Api.payInfo();
+  @visibleForTesting Future<({int code, String? id, String? url})> payStartCall(String t, List<String> photos) => Api.payStart(t, photos);
+  @visibleForTesting Future<({int code, String? st})> payStatusCall(String t, String id) => Api.payStatus(t, id);
+  @visibleForTesting Future<bool> openUrl(Uri u) => launchUrl(u, mode: LaunchMode.externalApplication);
+  @visibleForTesting Duration payWait = const Duration(seconds: 3);
+  bool _payChecking = false;
+  String get payPriceText => payPrice == payPrice.truncate() ? '${payPrice.truncate()}' : payPrice.toStringAsFixed(2);
+  String payNo(String id) => id.substring(0, 8).toUpperCase();
+  Future<void> loadPay() async { final r = await payInfoCall(); payOn = r?.on ?? false; payPrice = r?.price ?? payPrice; notifyListeners(); }
+  Future<void> startPay() async {
+    final t = token; if (payBusy || t == null || cart.isEmpty || !payOn) return;
+    payBusy = true; payMsg = ''; notifyListeners();
+    try {
+      final r = await payStartCall(t, cart.toList());
+      if (r.code == 200 && r.id != null && r.url != null) {
+        payId = r.id; paySt = 'pending'; final sp = await SharedPreferences.getInstance(); await sp.setString('payId', r.id!); await sp.remove('paySt');
+        bool ok = false; try { ok = await openUrl(Uri.parse(r.url!)); } catch (_) {}
+        if (!ok) payMsg = 'לא הצלחנו לפתוח את דף התשלום, נסו שוב';
+      } else if (r.code == 503) { payOn = false; }
+      else if (r.code == 429) { payMsg = 'יותר מדי ניסיונות היום, נסו שוב מחר'; }
+      else { payMsg = 'לא הצלחנו לפתוח את דף התשלום, נסו שוב'; }
+    } finally { payBusy = false; notifyListeners(); }
+  }
+  /// Asks the server for the saved order's state, up to 4 times [payWait] apart, until it is paid, in review or gone (404, 401). Still pending or no answer: pending (or cancel after a cancel link). A logout or another order during a wait ends it without writing.
+  Future<void> checkPay({bool cancelled = false}) async {
+    final t = token, id = payId; if (id == null || t == null || _payChecking) return;
+    _payChecking = true;
+    try {
+      for (int i = 0; i < 4; i++) {
+        if (i > 0) { await Future.delayed(payWait); if (token != t || payId != id) return; }
+        final r = await payStatusCall(t, id); if (token != t || payId != id) return;
+        if (r.code == 200 && (r.st == 'paid' || r.st == 'review')) { paySt = r.st!; await (await SharedPreferences.getInstance()).setString('paySt', paySt); notifyListeners(); return; }
+        if (r.code == 404 || r.code == 401) { payId = null; paySt = ''; final sp = await SharedPreferences.getInstance(); await sp.remove('payId'); await sp.remove('paySt'); notifyListeners(); return; }
+      }
+      paySt = cancelled ? 'cancel' : 'pending'; notifyListeners();
+    } finally { _payChecking = false; }
   }
   void _open() { final g = _gate; _gate = null; if (g != null && !g.isCompleted) g.complete(); }
   /// One photo's analysis (gallery and ML Kit plugins) on detector [slot] (each analysis running at the same time has a slot of its own). A seam for tests.

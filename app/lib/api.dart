@@ -43,6 +43,17 @@ class Api {
     try { final r = await http.post(Uri.parse('$kBase/api/handoff'), headers: {'authorization': 'Bearer $token'}).timeout(const Duration(seconds: 20)); if (r.statusCode != 200) return null; return jsonDecode(r.body)['url'] as String?; } catch (_) { return null; }
   }
 
+  // Z-Credit hosted checkout. The app never sends an amount: only the cart's object names; the server prices the order. Each call catches every error (code 0 = no answer).
+  static Future<({bool on, num price})?> payInfo() async {
+    try { final r = await http.get(Uri.parse('$kBase/api/pay/info')).timeout(const Duration(seconds: 20)); if (r.statusCode != 200) return null; final j = jsonDecode(r.body); if (j is! Map || j['on'] is! bool || j['price'] is! num) return null; return (on: j['on'] as bool, price: j['price'] as num); } catch (_) { return null; }
+  }
+  static Future<({int code, String? id, String? url})> payStart(String token, List<String> photos) async {
+    try { final r = await http.post(Uri.parse('$kBase/api/pay/start'), headers: {'content-type': 'application/json', 'authorization': 'Bearer $token'}, body: jsonEncode({'photos': photos})).timeout(const Duration(seconds: 20)); if (r.statusCode != 200) return (code: r.statusCode, id: null, url: null); final j = jsonDecode(r.body); return (code: 200, id: j is Map ? j['id'] as String? : null, url: j is Map ? j['url'] as String? : null); } catch (_) { return (code: 0, id: null, url: null); }
+  }
+  static Future<({int code, String? st})> payStatus(String token, String id) async {
+    try { final r = await http.get(Uri.parse('$kBase/api/pay/status?o=${Uri.encodeQueryComponent(id)}'), headers: {'authorization': 'Bearer $token'}).timeout(const Duration(seconds: 20)); if (r.statusCode != 200) return (code: r.statusCode, st: null); final j = jsonDecode(r.body); return (code: 200, st: j is Map ? j['st'] as String? : null); } catch (_) { return (code: 0, st: null); }
+  }
+
   /// Resumable chunked upload of the original to the private bucket (server opens the session). Returns object name or null.
   static Future<String?> upload(File f, String name, String token, void Function(double) onProg) async {
     final hc = HttpClient()..connectionTimeout = const Duration(seconds: 20);
