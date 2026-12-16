@@ -194,9 +194,10 @@ class AppState extends ChangeNotifier {
     // a job in the file is a scan that did not finish (paused, or the process was killed while it ran): it is offered on the years screen ([jobLeftover]), nothing starts by itself
     try { final d = await docsDir(); cache = ScanCache('$d/scan_cache.json'); await cache!.load(); jobFile = ScanJobFile('$d/scan_job.json'); job = await jobFile!.load(); if (job?.st == 'run') job!.st = 'pause'; } catch (_) { cache = null; }
     if (Bench.enabled) { try { useBench(Bench(priv: Directory(await docsDir()), pub: await _extDir())); } catch (_) {} } // dev builds only: the scan benchmark (nothing of it runs until its screen is opened)
-    try { final links = AppLinks(); final first = await links.getInitialLink(); if (first != null) await _onLink(first); links.uriLinkStream.listen(_onLink); } catch (_) {}
-    try { final sp = await SharedPreferences.getInstance(); payId = sp.getString('payId'); paySt = sp.getString('paySt') ?? ''; } catch (_) {}
-    loadPay(); if (payId != null && token != null && paySt != 'paid' && paySt != 'review') checkPay(); // not awaited: the first screen never waits for the payment server
+    try { final sp = await SharedPreferences.getInstance(); payId = sp.getString('payId'); paySt = sp.getString('paySt') ?? ''; } catch (_) {} // before the first link: a cold start through the return link needs the saved order
+    try { final first = await initialLink(); if (first != null) await _onLink(first); } catch (_) {}
+    try { AppLinks().uriLinkStream.listen(_onLink); } catch (_) {}
+    loadPay(); if (payId != null && token != null && (paySt == 'pending' || paySt == '')) checkPay(); // not awaited: the first screen never waits for the payment server
     _peopleLoad ??= loadPeople(); // not awaited: the first screen never waits for the model; a scan waits for it (see [_peopleUp])
   }
   /// The scan-speed benchmark of a dev build ([Bench.enabled]); always null in a release build. Opened by a long press on the version label.
@@ -208,6 +209,8 @@ class AppState extends ChangeNotifier {
   bool get benchOk => !busy && !_listing && !_job.on && !scanLive;
   /// The app's external files directory (the benchmark's export and hold file), or null.
   static Future<Directory?> _extDir() async { try { return await getExternalStorageDirectory(); } catch (_) { return null; } }
+  /// The link the app was started with, or null. A seam for tests.
+  @visibleForTesting Future<Uri?> initialLink() => AppLinks().getInitialLink();
   /// The app documents directory (scan cache, job file). A seam for tests.
   @visibleForTesting Future<String> docsDir() async => (await getApplicationDocumentsDirectory()).path;
   /// Starts the people load ([_loadPeople]). A seam for tests (no model there).
@@ -527,15 +530,16 @@ class AppState extends ChangeNotifier {
   @visibleForTesting Future<({int code, String? st})> payStatusCall(String t, String id) => Api.payStatus(t, id);
   @visibleForTesting Future<bool> openUrl(Uri u) => launchUrl(u, mode: LaunchMode.externalApplication);
   @visibleForTesting Duration payWait = const Duration(seconds: 3);
-  bool _payChecking = false;
+  bool _payChecking = false, _payCancel = false;
   String get payPriceText => payPrice == payPrice.truncate() ? '${payPrice.truncate()}' : payPrice.toStringAsFixed(2);
   String payNo(String id) => id.substring(0, 8).toUpperCase();
-  Future<void> loadPay() async { final r = await payInfoCall(); payOn = r?.on ?? false; payPrice = r?.price ?? payPrice; notifyListeners(); }
+  bool _payLoading = false;
+  Future<void> loadPay() async { if (_payLoading) return; _payLoading = true; try { final r = await payInfoCall(); payOn = r?.on ?? false; payPrice = r?.price ?? payPrice; notifyListeners(); } finally { _payLoading = false; } } // one call at a time: the cart tab asks again while payment is off
   Future<void> startPay() async {
     final t = token; if (payBusy || t == null || cart.isEmpty || !payOn) return;
     payBusy = true; payMsg = ''; notifyListeners();
     try {
-      final r = await payStartCall(t, cart.toList());
+      final r = await payStartCall(t, cart.toList()); if (token != t) return; // logout or another account during the call: nothing is saved, no browser
       if (r.code == 200 && r.id != null && r.url != null) {
         payId = r.id; paySt = 'pending'; final sp = await SharedPreferences.getInstance(); await sp.setString('payId', r.id!); await sp.remove('paySt');
         bool ok = false; try { ok = await openUrl(Uri.parse(r.url!)); } catch (_) {}
@@ -547,7 +551,8 @@ class AppState extends ChangeNotifier {
   }
   /// Asks the server for the saved order's state, up to 4 times [payWait] apart, until it is paid, in review or gone (404, 401). Still pending or no answer: pending (or cancel after a cancel link). A logout or another order during a wait ends it without writing.
   Future<void> checkPay({bool cancelled = false}) async {
-    final t = token, id = payId; if (id == null || t == null || _payChecking) return;
+    final t = token, id = payId; if (id == null || t == null) return;
+    if (_payChecking) { if (cancelled) _payCancel = true; return; } // a cancel link during a running check: that check ends as cancel when still pending
     _payChecking = true;
     try {
       for (int i = 0; i < 4; i++) {
@@ -556,8 +561,8 @@ class AppState extends ChangeNotifier {
         if (r.code == 200 && (r.st == 'paid' || r.st == 'review')) { paySt = r.st!; await (await SharedPreferences.getInstance()).setString('paySt', paySt); notifyListeners(); return; }
         if (r.code == 404 || r.code == 401) { payId = null; paySt = ''; final sp = await SharedPreferences.getInstance(); await sp.remove('payId'); await sp.remove('paySt'); notifyListeners(); return; }
       }
-      paySt = cancelled ? 'cancel' : 'pending'; notifyListeners();
-    } finally { _payChecking = false; }
+      paySt = cancelled || _payCancel ? 'cancel' : 'pending'; notifyListeners();
+    } finally { _payChecking = false; _payCancel = false; }
   }
   void _open() { final g = _gate; _gate = null; if (g != null && !g.isCompleted) g.complete(); }
   /// One photo's analysis (gallery and ML Kit plugins) on detector [slot] (each analysis running at the same time has a slot of its own). A seam for tests.
@@ -859,7 +864,7 @@ class AppState extends ChangeNotifier {
       for (final o in List.of(album)) { if (token != t) break; if (imgs.containsKey(o)) continue; final b = await Api.get(t, o); if (b != null && token == t) { imgs[o] = b; notifyListeners(); } }
     } finally { albumBusy = false; notifyListeners(); }
   }
-  void setTab(int t) { tab = t; if (t >= 1 && token != null && album.isEmpty && !albumBusy) loadAlbum(); notifyListeners(); }
+  void setTab(int t) { tab = t; if (t == 3 && !payOn) loadPay(); if (t >= 1 && token != null && album.isEmpty && !albumBusy) loadAlbum(); notifyListeners(); }
   void restart() { stage = Stage.years; results.clear(); upMsg = ''; notifyListeners(); }
 }
 
@@ -959,8 +964,8 @@ class _HomeState extends State<Home> {
   Widget _header(BuildContext c) { final fg = fgOf(c); return Padding(padding: const EdgeInsets.fromLTRB(20, 4, 12, 0), child: Row(children: [
         const Wordmark(size: 20),
         const SizedBox(width: 10),
-        if (Bench.enabled) GestureDetector(key: const ValueKey('bench-open'), behavior: HitTestBehavior.opaque, onLongPress: _openBench, child: Text('v0.12.1 (20)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))))
-        else Text('v0.12.1 (20)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
+        if (Bench.enabled) GestureDetector(key: const ValueKey('bench-open'), behavior: HitTestBehavior.opaque, onLongPress: _openBench, child: Text('v0.12.2 (21)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))))
+        else Text('v0.12.2 (21)', style: tx(11.5, w: 500, color: fg.withValues(alpha: 0.5))),
         const Spacer(),
         if (st.token != null) Pressable(onTap: st.logout, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), child: Text('יציאה', style: tx(14, w: 600, color: fg.withValues(alpha: 0.72))))),
       ])); }
@@ -1134,11 +1139,30 @@ class _HomeState extends State<Home> {
 
   // Cart (cream): title with a running count, the same 3px grid, the disabled checkout pinned above the nav.
   Widget _cart() => Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 0), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        _title('עגלה', n: st.cart.length, sub: 'הסרה: לחיצה על תמונה. תשלום והדפסה עוד לא מחוברים, ולכן אין חיוב.'),
+        _title('עגלה', n: st.cart.length, sub: 'הסרה: לחיצה על תמונה.'),
         const SizedBox(height: 16),
         Expanded(child: st.token == null ? _signedOut(Icons.shopping_bag_outlined, 'העגלה ריקה', 'בחרו תמונות באלבום והן יופיעו כאן.') : st.cart.isEmpty ? _empty(Icons.shopping_bag_outlined, 'העגלה ריקה', 'בחרו תמונות באלבום והן יופיעו כאן.') : GridView.count(crossAxisCount: 3, mainAxisSpacing: 3, crossAxisSpacing: 3, padding: const EdgeInsets.only(bottom: 12), children: [for (int i = 0; i < st.cart.length; i++) _tile(st.cart.elementAt(i), i: i, onTap: () { st.cart.remove(st.cart.elementAt(i)); st.notifyListeners(); })])),
-        const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: BrandButton('המשך להזמנה (בקרוב)')),
+        if (st.payId != null && st.paySt != '') _payCard(),
+        if (st.payMsg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text(st.payMsg, style: tx(13.5, color: kBad, h: 1.4))),
+        if (!st.payOn && st.token != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text('התשלום לא זמין כרגע', style: tx(13.5, color: kInk.withValues(alpha: 0.62), h: 1.4))),
+        Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: BrandButton(st.payOn ? 'המשך להזמנה · ${st.payPriceText} ₪' : 'המשך להזמנה', key: const ValueKey('pay-go'), onTap: st.token != null && st.cart.isNotEmpty && st.payOn && !st.payBusy ? _payTap : null)),
       ]));
+
+  /// The saved order's state under the grid: paid, in review, still being checked (with "check again") or not completed.
+  Widget _payCard() {
+    final id = st.payId!, no = st.payNo(id), ps = st.paySt;
+    final t = ps == 'paid' ? 'התשלום התקבל. מספר הזמנה: $no' : ps == 'review' ? 'התשלום התקבל ונבדק אצלנו. מספר הזמנה: $no' : ps == 'pending' ? 'התשלום בבדיקה' : 'התשלום לא הושלם';
+    return Padding(padding: const EdgeInsets.only(top: 8), child: DecoratedBox(key: const ValueKey('pay-card'), decoration: BoxDecoration(color: kInk.withValues(alpha: 0.06), borderRadius: BorderRadius.circular(14)),
+        child: Padding(padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10), child: Row(children: [
+          Expanded(child: Text(t, style: tx(14, color: kInk, h: 1.4))),
+          if (ps == 'pending') TextButton(key: const ValueKey('pay-again'), onPressed: () => st.checkPay(), child: Text('בדקו שוב', style: dx(15, color: kInk))),
+        ]))));
+  }
+  void _payTap() {
+    if (st.paySt != 'paid' && st.paySt != 'review') { st.startPay(); return; }
+    showDialog(context: context, builder: (c) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(title: Text('כבר שילמתם על הזמנה. להזמין ספר נוסף?', style: dx(22, color: kInk, h: 1.25)),
+        actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text('ביטול', style: dx(16, color: kInk))), TextButton(onPressed: () { Navigator.pop(c); st.startPay(); }, child: Text('כן', style: dx(16, color: kInk)))])));
+  }
 
   // Login: a painted collage of tilted frames (no photos exist before permission), then an editorial headline, the paragraph and both actions on cream.
   Widget _login() => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [

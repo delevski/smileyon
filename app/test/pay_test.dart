@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'package:flutter/widgets.dart' show AppLifecycleState;
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:smileyon_app/main.dart';
@@ -19,6 +19,7 @@ class PayState extends AppState {
   @override Future<({bool on, num price})?> payInfoCall() async { infoCalls++; return info; }
   @override Future<({int code, String? id, String? url})> payStartCall(String t, List<String> photos) async { startCalls++; sent = photos; final h = hold; if (h != null) await h.future; return startReply; }
   @override Future<({int code, String? st})> payStatusCall(String t, String id) async { statusCalls++; final f = onStatus; if (f != null) await f(); return statusReplies.isEmpty ? (code: 0, st: null) : statusReplies.removeAt(0); }
+  Uri? first; @override Future<Uri?> initialLink() async => first;
   @override Future<bool> openUrl(Uri u) async { if (openThrows) throw Exception('demo'); opened.add(u); return openOk; }
 }
 
@@ -26,7 +27,7 @@ Future<SharedPreferences> _sp() => SharedPreferences.getInstance();
 ({int code, String? st}) _r(int c, [String? s]) => (code: c, st: s);
 
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
+  TestWidgetsFlutterBinding.ensureInitialized(); setUpAll(loadFonts);
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   test('startPay sends the cart, saves the order and opens the page', () async {
@@ -148,5 +149,71 @@ void main() {
   test('payPriceText and payNo', () {
     final st = PayState(); st.payPrice = 149; expect(st.payPriceText, '149'); st.payPrice = 149.0; expect(st.payPriceText, '149'); st.payPrice = 149.9; expect(st.payPriceText, '149.90');
     expect(st.payNo(kId), 'ABABABAB');
+  });
+
+  // ---- fixes from the review of the payment state ----
+  test('cold start through the cancel link ends as cancel', () async {
+    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'payId': kId}); final st = PayState(); st.first = Uri.parse('smileyon://auth/pay?o=$kId&c=1');
+    st.statusReplies.addAll([for (int i = 0; i < 8; i++) _r(200, 'pending')]); await st.prepare(); await Future.delayed(const Duration(milliseconds: 20));
+    expect(st.paySt, 'cancel'); expect(st.payId, kId);
+  });
+
+  test('a cancel link during a running check keeps its flag', () async {
+    final st = PayState()..payId = kId; final h = Completer<void>(); var n = 0; st.onStatus = () async { if (n++ == 0) await h.future; };
+    st.statusReplies.addAll([for (int i = 0; i < 4; i++) _r(200, 'pending')]); final a = st.checkPay(); await Future.delayed(Duration.zero);
+    await st.checkPay(cancelled: true); h.complete(); await a; expect(st.paySt, 'cancel');
+  });
+
+  test('startPay saves nothing and opens nothing when the account changed during the call', () async {
+    final st = PayState(); st.hold = Completer(); final a = st.startPay(); await Future.delayed(Duration.zero); st.token = 'other-token'; st.hold!.complete(); await a;
+    expect(st.payId, isNull); expect(st.opened, isEmpty); expect((await _sp()).getString('payId'), isNull); expect(st.payBusy, isFalse);
+  });
+
+  test('opening the cart tab asks for the payment info again only while it is off', () async {
+    final st = PayState()..payOn = false; st.setTab(3); st.setTab(3); await Future.delayed(Duration.zero); await Future.delayed(Duration.zero);
+    expect(st.infoCalls, 1); expect(st.payOn, isTrue); st.setTab(3); await Future.delayed(Duration.zero); expect(st.infoCalls, 1);
+    final off = PayState()..payOn = false..info = null; off.setTab(3); await Future.delayed(Duration.zero); await Future.delayed(Duration.zero); expect(off.infoCalls, 1);
+  });
+
+  // ---- the cart screen ----
+  Future<void> cartOf(WidgetTester t, PayState st) async { phoneView(t); st..stage = Stage.results..tab = 3; await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle(); }
+
+  testWidgets('cart button shows the price and starts the payment', (t) async {
+    final st = PayState(); await cartOf(t, st); expect(find.text('המשך להזמנה · 149 ₪'), findsOneWidget);
+    expect(find.textContaining('בקרוב'), findsNothing); expect(find.textContaining('עוד לא מחוברים'), findsNothing);
+    await t.tap(find.byKey(const ValueKey('pay-go'))); await t.pumpAndSettle(); expect(st.startCalls, 1);
+  });
+
+  testWidgets('cart button is disabled signed out, with an empty cart, off, or busy', (t) async {
+    for (final f in <void Function(PayState)>[(s) => s.token = null, (s) => s.cart.clear(), (s) => s.payBusy = true]) {
+      final st = PayState(); f(st); await cartOf(t, st); await t.tap(find.byKey(const ValueKey('pay-go')), warnIfMissed: false); await t.pumpAndSettle(); expect(st.startCalls, 0);
+    }
+    final st = PayState()..payOn = false; await cartOf(t, st); expect(find.text('התשלום לא זמין כרגע'), findsOneWidget); expect(find.text('המשך להזמנה'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('pay-go'))); await t.pumpAndSettle(); expect(st.startCalls, 0);
+  });
+
+  testWidgets('status card texts', (t) async {
+    final st = PayState()..payId = kId..paySt = 'paid'; await cartOf(t, st); expect(find.text('התשלום התקבל. מספר הזמנה: ABABABAB'), findsOneWidget);
+    st.paySt = 'review'; st.notifyListeners(); await t.pumpAndSettle(); expect(find.text('התשלום התקבל ונבדק אצלנו. מספר הזמנה: ABABABAB'), findsOneWidget);
+    st.paySt = 'cancel'; st.notifyListeners(); await t.pumpAndSettle(); expect(find.text('התשלום לא הושלם'), findsOneWidget);
+    st.paySt = 'pending'; st.notifyListeners(); await t.pumpAndSettle(); expect(find.text('התשלום בבדיקה'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('pay-again'))); await t.pumpAndSettle(); expect(st.statusCalls, greaterThanOrEqualTo(1));
+    st.paySt = ''; st.notifyListeners(); await t.pumpAndSettle(); expect(find.byKey(const ValueKey('pay-card')), findsNothing);
+  });
+
+  testWidgets('a second order after a paid one asks first', (t) async {
+    final st = PayState()..payId = kId..paySt = 'paid'; await cartOf(t, st);
+    await t.tap(find.byKey(const ValueKey('pay-go'))); await t.pumpAndSettle(); expect(find.text('כבר שילמתם על הזמנה. להזמין ספר נוסף?'), findsOneWidget);
+    await t.tap(find.text('ביטול')); await t.pumpAndSettle(); expect(st.startCalls, 0);
+    await t.tap(find.byKey(const ValueKey('pay-go'))); await t.pumpAndSettle(); await t.tap(find.text('כן')); await t.pumpAndSettle(); expect(st.startCalls, 1);
+  });
+
+  testWidgets('a failure message is shown', (t) async {
+    final st = PayState()..payMsg = kMsg; await cartOf(t, st); expect(find.text(kMsg), findsOneWidget);
+  });
+
+  testWidgets('no overflow at 390 px with the card, the message and the button', (t) async {
+    final st = PayState()..payId = kId..paySt = 'review'..payMsg = kMsg; await cartOf(t, st); expect(t.takeException(), isNull);
+    st.paySt = 'pending'; st.notifyListeners(); await t.pumpAndSettle(); expect(t.takeException(), isNull);
   });
 }

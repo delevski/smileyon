@@ -46,7 +46,7 @@ void main() {
 
   testWidgets('header shows the new version label', (t) async {
     await t.pumpWidget(host(demo(Stage.years), reduce: true)); await t.pumpAndSettle();
-    expect(find.text('v0.12.1 (20)'), findsOneWidget);
+    expect(find.text('v0.12.2 (21)'), findsOneWidget);
   });
 
   testWidgets('StoryBars fills earlier bars and the active one to value', (t) async {
@@ -722,12 +722,12 @@ void main() {
     final sel = t.widget<AnimatedScale>(find.byKey(const ValueKey('tick-demo/photo_0.jpg'))); expect(sel.scale, 1); expect(sel.curve, kSpring);
   });
 
-  testWidgets('cart: tap removes, checkout stays disabled', (t) async {
+  testWidgets('cart: tap removes, checkout stays disabled while payment is off', (t) async {
     phoneView(t); final st = demo(Stage.results, tab: 3); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
     expect(find.byType(CountUp), findsOneWidget);
     await t.tap(find.byType(Image).first); await t.pump(); expect(st.cart.length, 1);
-    expect(t.widget<BrandButton>(find.widgetWithText(BrandButton, 'המשך להזמנה (בקרוב)')).onTap, isNull);
-    expect(t.getBottomLeft(find.text('המשך להזמנה (בקרוב)')).dy, lessThan(t.getTopLeft(find.byType(GlassNav)).dy));
+    expect(t.widget<BrandButton>(find.widgetWithText(BrandButton, 'המשך להזמנה')).onTap, isNull);
+    expect(t.getBottomLeft(find.text('המשך להזמנה')).dy, lessThan(t.getTopLeft(find.byType(GlassNav)).dy));
   });
 
   testWidgets('book: cover editor and layout picker open, export is wired', (t) async {
@@ -941,7 +941,7 @@ void main() {
   });
 
   test('no English UI strings were added', () {
-    const allow = ['ML Kit', 'Cloud Storage', 'v0.12.1 (20)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
+    const allow = ['ML Kit', 'Cloud Storage', 'v0.12.2 (21)', 'SmileyON', 'smiley', 'Google', 'Gemini', 'Heebo', 'Fredoka', 'PDF', 'A4', 'ON'];
     final ctx = RegExp(r'''\b(Text|TextSpan|text|label|tooltip|hintText|labelText|helperText|semanticsLabel|semanticLabel|barrierLabel|title)\s*[:(]\s*(const\s+)?(?=['"])''');
     // The literal starting at [i] with every interpolation (${...} and $name) removed.
     String lit(String s, int i) {
