@@ -93,14 +93,13 @@ function mkPay({ fetch, store, key, price, zcBase, now, rnd, log }) {
         const r = await check(id, doc);
         if (r === false) return { code: 502 };
         if (r === null) return { code: 200, st: 'pending', docId };
-        await store.put(path, { ...doc, st: r.st, ref: r.ref }, g.ut); // true or false, read again and go on from the stored state
-        last.delete(id);
+        if (await store.put(path, { ...doc, st: r.st, ref: r.ref }, g.ut)) last.delete(id); // false: read again and go on from the stored state, the throttle stays
         continue;
       }
       last.delete(id);
       if (!doc.ow) {
         const why = await append(id, doc.st, doc);
-        if (why) { log('pay order not written', why); return { code: 200, st: doc.st, docId }; }
+        if (why) { log('pay order not written', why); return why === 'cap' ? { code: 200, st: doc.st, docId } : { code: 200, st: doc.st, docId, why }; }
         await store.put(path, { ...doc, ow: 1 }, g.ut);
       }
       return { code: 200, st: doc.st, docId };
@@ -135,11 +134,13 @@ const PAGE = (h, body, script) => '<!doctype html><html lang="he" dir="rtl"><hea
 const DAY = 86400000, HTML = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' };
 function routes({ pay, now, readBody, json, ownsPhoto, docIdOf, audit }) {
   const day = () => Math.floor(now() / DAY);
-  let sd = -1, sTotal = 0, sUser = new Map(), pd = -1, pTotal = 0;
+  let sd = -1, sTotal = 0, sUser = new Map(), pd = -1, pTotal = 0, cd = -1, cTotal = 0;
   const link = (id, extra) => 'smileyon://auth/pay' + (okId(id) ? '?o=' + id + (extra ? '&' + extra : '') : (extra ? '?' + extra : ''));
   const btn = (href) => '<p><a style="font-size:22px" href="' + href + '">חזרה לאפליקציה</a></p>';
   const html = (res, code, text) => { res.writeHead(code, HTML); res.end(text); };
-  const publicOk = () => { if (pd !== day()) { pd = day(); pTotal = 0; } return ++pTotal <= 2000; };
+  const publicOk = () => { if (pd !== day()) { pd = day(); pTotal = 0; } return ++pTotal <= 2000; }; // /pay/done and /pay/cancel
+  const cbOk = () => { if (cd !== day()) { cd = day(); cTotal = 0; } return ++cTotal <= 2000; }; // /pay/cb
+  const busy = (res) => html(res, 429, PAGE('יותר מדי בקשות, נסו שוב מאוחר יותר', ''));
   return async (req, res, U, s) => {
     const p = U.pathname, m = req.method;
     if (m === 'GET' && p === '/api/pay/info') { json(res, 200, pay.info()); return true; }
@@ -164,26 +165,26 @@ function routes({ pay, now, readBody, json, ownsPhoto, docIdOf, audit }) {
       return true;
     }
     if (m === 'POST' && p === '/pay/cb') {
-      if (!publicOk()) { json(res, 429, {}); return true; }
+      if (!cbOk()) { json(res, 429, {}); return true; }
       let t; try { t = await readBody(req, 16384); } catch (e) { json(res, 413, {}); return true; }
       const id = parseCb(t);
       if (!okId(id)) { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); return true; }
       let r; try { r = await pay.verify(id); } catch (e) { r = { code: 502 }; }
-      if (r.code === 502) { res.writeHead(500, { 'content-type': 'text/plain' }); res.end('retry'); return true; }
+      if (r.code === 502 || (r.code === 200 && (r.st === 'pending' || r.why))) { res.writeHead(500, { 'content-type': 'text/plain' }); res.end('retry'); return true; } // not paid yet or order not written: Z-Credit retries
       if (r.st === 'paid' || r.st === 'review') await audit('zcredit', 'system', 'pay ' + r.st + ' ' + id);
       res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); return true;
     }
     if (m === 'GET' && p === '/pay/done') {
-      if (!publicOk()) { json(res, 429, {}); return true; }
+      if (!publicOk()) { busy(res); return true; }
       const id = U.searchParams.get('o'); let r = null;
       if (okId(id)) { try { r = await pay.verify(id); } catch (e) { r = null; } }
       const href = link(id);
       if (r && r.code === 200 && (r.st === 'paid' || r.st === 'review')) { await audit('zcredit', 'system', 'pay ' + r.st + ' ' + id); html(res, 200, PAGE('התשלום התקבל', btn(href), '<script>location.href=' + JSON.stringify(href) + '</script>')); }
-      else html(res, 200, PAGE('התשלום עדיין בבדיקה', '<p>אפשר לחזור לאפליקציה, הסטטוס יתעדכן שם.</p>' + btn(href)));
+      else html(res, 200, PAGE('התשלום עדיין בבדיקה', '<p>אפשר לחזור לאפליקציה, הסטטוס יתעדכן שם.</p>' + btn(href), okId(id) ? '<script>location.href=' + JSON.stringify(href) + '</script>' : ''));
       return true;
     }
     if (m === 'GET' && p === '/pay/cancel') {
-      if (!publicOk()) { json(res, 429, {}); return true; }
+      if (!publicOk()) { busy(res); return true; }
       html(res, 200, PAGE('התשלום לא הושלם', btn(link(U.searchParams.get('o'), 'c=1')))); return true;
     }
     return false;

@@ -176,7 +176,7 @@ class AppState extends ChangeNotifier {
   bool ready = false; // false until init has decided the first stage: the shell then shows only the wordmark, no buttons
   bool _full = false, _listing = false; // _full: gallery access is full (not limited), so photos missing from a listing are really gone; _listing: a gallery re-list runs
   AppLifecycleListener? _life;
-  final Map<int, List<Pick>> results = {}; bool picksFiltered = false; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool payOn = false; num payPrice = 0; String? payId; String paySt = ''; bool payBusy = false; String payMsg = ''; bool albumBusy = false; String albumMsg = ''; // picksFiltered: the picks on screen were ranked from a chosen set of people (the people row says so only then)
+  final Map<int, List<Pick>> results = {}; bool picksFiltered = false; String upMsg = ''; bool busy = false; int upOk = 0; int? fYear; int facesSeen = 0; int tab = 0; List<String> album = []; final Map<String, Uint8List> imgs = {}; final Set<String> cart = {}; bool payOn = false; num payPrice = 0; String? payId; int? payAt; String paySt = ''; bool payBusy = false; String payMsg = ''; bool albumBusy = false; String albumMsg = ''; // picksFiltered: the picks on screen were ranked from a chosen set of people (the people row says so only then)
 
   Future<void> init() async {
     try { await prepare(); } catch (_) {} // a failing step must not leave the shell on the wordmark: the stage is still decided below (first screen without token/welcomed, else the years)
@@ -194,8 +194,9 @@ class AppState extends ChangeNotifier {
     // a job in the file is a scan that did not finish (paused, or the process was killed while it ran): it is offered on the years screen ([jobLeftover]), nothing starts by itself
     try { final d = await docsDir(); cache = ScanCache('$d/scan_cache.json'); await cache!.load(); jobFile = ScanJobFile('$d/scan_job.json'); job = await jobFile!.load(); if (job?.st == 'run') job!.st = 'pause'; } catch (_) { cache = null; }
     if (Bench.enabled) { try { useBench(Bench(priv: Directory(await docsDir()), pub: await _extDir())); } catch (_) {} } // dev builds only: the scan benchmark (nothing of it runs until its screen is opened)
-    try { final sp = await SharedPreferences.getInstance(); payId = sp.getString('payId'); paySt = sp.getString('paySt') ?? ''; } catch (_) {} // before the first link: a cold start through the return link needs the saved order
-    try { final first = await initialLink(); if (first != null) await _onLink(first); } catch (_) {}
+    try { final sp = await SharedPreferences.getInstance(); payId = sp.getString('payId'); payAt = sp.getInt('payAt'); paySt = sp.getString('paySt') ?? ''; } catch (_) {} // before the first link: a cold start through the return link needs the saved order
+    try { if (_payExpired()) await _payDrop(); } catch (_) {}
+    try { final first = await initialLink(); if (first != null) { if (_isPayLink(first)) { tab = 3; notifyListeners(); unawaited(checkPay(cancelled: first.queryParameters['c'] == '1')); } else { await _onLink(first); } } } catch (_) {} // a pay link must not hold start-up: the check runs on its own
     try { AppLinks().uriLinkStream.listen(_onLink); } catch (_) {}
     loadPay(); if (payId != null && token != null && (paySt == 'pending' || paySt == '')) checkPay(); // not awaited: the first screen never waits for the payment server
     _peopleLoad ??= loadPeople(); // not awaited: the first screen never waits for the model; a scan waits for it (see [_peopleUp])
@@ -237,6 +238,10 @@ class AppState extends ChangeNotifier {
     msg = m0; notifyListeners();
   }
   /// Return from Google sign-in: stores the token and stays on the same stage and tab (the first screen goes on to the years). The gallery loads only if it is not loaded yet; a pending upload goes on.
+  bool _isPayLink(Uri u) => u.scheme == 'smileyon' && u.host == 'auth' && u.path == '/pay';
+  /// A saved order that is still pending (or unknown) is re-checked at start and on resume only for 24 hours after it was started; a saved one without a start time counts as expired.
+  bool _payExpired() => payId != null && (paySt == 'pending' || paySt == '') && (payAt == null || nowMs() - payAt! > 86400000);
+  Future<void> _payDrop() async { payId = null; payAt = null; paySt = ''; final sp = await SharedPreferences.getInstance(); await sp.remove('payId'); await sp.remove('payAt'); await sp.remove('paySt'); notifyListeners(); }
   Future<void> _onLink(Uri u) async {
     if (u.scheme == 'smileyon' && u.host == 'auth' && u.path == '/pay') { tab = 3; notifyListeners(); await checkPay(cancelled: u.queryParameters['c'] == '1'); return; } // back from the payment page: only the saved order id counts, never the one in the link
     if (u.scheme != 'smileyon' || u.host != 'auth') return; final t = u.queryParameters['t']; if (t == null || t.isEmpty) return;
@@ -272,8 +277,8 @@ class AppState extends ChangeNotifier {
   Future<void> skipLogin() async { stage = Stage.years; await loadYears(); notifyListeners(); }
   /// Drops the account and what came from the server; the stage, the picks and the on-device cache stay. Uploaded objects belong to the account, so every pick forgets its obj (also in the saved last run).
   Future<void> logout() async {
-    token = null; payId = null; paySt = ''; payMsg = ''; // before the first wait: a running upload sees it at once and starts no further photo under this account (a payment check too)
-    final sp = await SharedPreferences.getInstance(); await sp.remove('token'); await sp.remove('upRun'); await sp.remove('payId'); await sp.remove('paySt'); album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
+    token = null; payId = null; payAt = null; paySt = ''; payMsg = ''; // before the first wait: a running upload sees it at once and starts no further photo under this account (a payment check too)
+    final sp = await SharedPreferences.getInstance(); await sp.remove('token'); await sp.remove('upRun'); await sp.remove('payId'); await sp.remove('payAt'); await sp.remove('paySt'); album = []; imgs.clear(); cart.clear(); upMsg = ''; upOk = 0; albumMsg = ''; book.caps.clear(); await book.save();
     for (final p in results.values.expand((e) => e)) { p.obj = null; p.at = null; }
     final c = cache; for (final l in c?.last?.picks.values.expand((e) => e) ?? const <LastPick>[]) { l.obj = null; l.at = null; }
     notifyListeners(); await c?.save();
@@ -522,7 +527,7 @@ class AppState extends ChangeNotifier {
     if (Bench.enabled) bench?.setForeground(s == AppLifecycleState.resumed || s == AppLifecycleState.inactive);
     if (s == AppLifecycleState.paused || s == AppLifecycleState.hidden || s == AppLifecycleState.detached) { if (!held) { held = true; _holdN++; eta = ''; notifyListeners(); } }
     else if (s == AppLifecycleState.resumed && held) { held = false; _open(); notifyListeners(); }
-    if (s == AppLifecycleState.resumed && payId != null && paySt == 'pending') checkPay(); // not awaited: back from the payment page without the return link
+    if (s == AppLifecycleState.resumed && payId != null && paySt == 'pending') { if (_payExpired()) { unawaited(_payDrop()); } else { checkPay(); } } // not awaited: back from the payment page without the return link
   }
   // ---- payment (Z-Credit hosted page in the phone's browser; the server prices the order from the cart's object names) ----
   @visibleForTesting Future<({bool on, num price})?> payInfoCall() => Api.payInfo();
@@ -541,7 +546,7 @@ class AppState extends ChangeNotifier {
     try {
       final r = await payStartCall(t, cart.toList()); if (token != t) return; // logout or another account during the call: nothing is saved, no browser
       if (r.code == 200 && r.id != null && r.url != null) {
-        payId = r.id; paySt = 'pending'; final sp = await SharedPreferences.getInstance(); await sp.setString('payId', r.id!); await sp.remove('paySt');
+        payId = r.id; payAt = nowMs(); paySt = 'pending'; final sp = await SharedPreferences.getInstance(); await sp.setString('payId', r.id!); await sp.setInt('payAt', payAt!); await sp.remove('paySt');
         bool ok = false; try { ok = await openUrl(Uri.parse(r.url!)); } catch (_) {}
         if (!ok) payMsg = 'לא הצלחנו לפתוח את דף התשלום, נסו שוב';
       } else if (r.code == 503) { payOn = false; }
@@ -559,7 +564,7 @@ class AppState extends ChangeNotifier {
         if (i > 0) { await Future.delayed(payWait); if (token != t || payId != id) return; }
         final r = await payStatusCall(t, id); if (token != t || payId != id) return;
         if (r.code == 200 && (r.st == 'paid' || r.st == 'review')) { paySt = r.st!; await (await SharedPreferences.getInstance()).setString('paySt', paySt); notifyListeners(); return; }
-        if (r.code == 404 || r.code == 401) { payId = null; paySt = ''; final sp = await SharedPreferences.getInstance(); await sp.remove('payId'); await sp.remove('paySt'); notifyListeners(); return; }
+        if (r.code == 404 || r.code == 401) { await _payDrop(); return; }
       }
       paySt = cancelled || _payCancel ? 'cancel' : 'pending'; notifyListeners();
     } finally { _payChecking = false; _payCancel = false; }

@@ -143,7 +143,7 @@ test('verify: a failed order write is repaired by the next verify', async () => 
   const store = memStore(), put = store.put; let thrown = false;
   store.put = async (p, d, u) => { if (p.startsWith('/users/') && !thrown) { thrown = true; throw new Error('boom'); } return put(p, d, u); };
   const m = mk({ GetSessionStatus: PAID }, { store }); await seedPay(store);
-  assert.deepEqual(await m.pay.verify(ID), { code: 200, st: 'paid', docId: DOC });
+  assert.deepEqual(await m.pay.verify(ID), { code: 200, st: 'paid', docId: DOC, why: 'boom' });
   assert.equal(store.docs.get('/pay/' + ID).data.ow, undefined);
   assert.ok(m.logs.some((x) => x[0] === 'pay order not written'));
   assert.deepEqual(await m.pay.verify(ID), { code: 200, st: 'paid', docId: DOC });
@@ -308,13 +308,52 @@ test('routes: done and cancel pages', async () => {
   assert.equal(r.fetch.calls.length, n0);
   const c2 = await call(r, { path: '/pay/cancel?o=%3Cb%3E' }); assert.equal(c2.res.text.includes('<b>'), false);
 });
-test('routes: the public pay routes stop at 2000 a day', async () => {
+test('routes: callback and pages have separate 2000 a day counters', async () => {
   const r = rt({});
   for (let i = 0; i < 2000; i++) assert.equal((await call(r, { path: '/pay/cancel?o=' + ID })).res.code, 200);
-  assert.equal((await call(r, { path: '/pay/cancel?o=' + ID })).res.code, 429);
-  assert.equal((await call(r, { method: 'POST', path: '/pay/cb', body: '{}' })).res.code, 429);
-  assert.equal((await call(r, { path: '/pay/done?o=' + ID })).res.code, 429);
+  assert.equal((await call(r, { method: 'POST', path: '/pay/cb', body: '{}' })).res.code, 200);
+  const c = await call(r, { path: '/pay/cancel?o=' + ID });
+  assert.equal(c.res.code, 429); assert.match(c.res.headers['content-type'], /text\/html/); assert.ok(c.res.text.includes('יותר מדי בקשות, נסו שוב מאוחר יותר') && c.res.text.includes('dir="rtl"') && !c.res.text.includes('<a'));
+  const d = await call(r, { path: '/pay/done?o=' + ID }); assert.equal(d.res.code, 429); assert.ok(d.res.text.includes('יותר מדי בקשות'));
   r.clk.t += 86400000; assert.equal((await call(r, { path: '/pay/cancel?o=' + ID })).res.code, 200);
+});
+test('routes: the 2001st callback is 429', async () => {
+  const r = rt({});
+  for (let i = 0; i < 2000; i++) assert.equal((await call(r, { method: 'POST', path: '/pay/cb', body: '{}' })).res.code, 200);
+  assert.equal((await call(r, { method: 'POST', path: '/pay/cb', body: '{}' })).res.code, 429);
+  assert.equal((await call(r, { path: '/pay/cancel?o=' + ID })).res.code, 200);
+  r.clk.t += 86400000; assert.equal((await call(r, { method: 'POST', path: '/pay/cb', body: '{}' })).res.code, 200);
+});
+const CB = JSON.stringify({ UniqueID: ID });
+test('routes: callback answers 500 while the order is pending, also when throttled', async () => {
+  const r = rt({ GetSessionStatus: PENDING }); await seedPay(r.store);
+  assert.equal((await call(r, { method: 'POST', path: '/pay/cb', body: CB })).res.code, 500);
+  assert.equal((await call(r, { method: 'POST', path: '/pay/cb', body: CB })).res.code, 500);
+  assert.equal(r.fetch.calls.length, 1);
+});
+test('routes: callback 500 when the order append failed, repaired later with 200; cap is 200', async () => {
+  const store = memStore(), put = store.put; let thrown = false;
+  store.put = async (p, d, u) => { if (p.startsWith('/users/') && !thrown) { thrown = true; throw new Error('boom'); } return put(p, d, u); };
+  const r = rt({ GetSessionStatus: PAID }, { store }); await seedPay(store);
+  assert.equal((await call(r, { method: 'POST', path: '/pay/cb', body: CB })).res.code, 500);
+  assert.equal((await call(r, { method: 'POST', path: '/pay/cb', body: CB })).res.code, 200);
+  assert.equal(userOrders(store).length, 1);
+  const c = rt({ GetSessionStatus: PAID }); await seedPay(c.store);
+  await c.store.put('/users/' + DOC, { email: 'demo@example.com', o: { big: 'x'.repeat(950000) } }, null);
+  assert.equal((await call(c, { method: 'POST', path: '/pay/cb', body: CB })).res.code, 200);
+});
+test('verify: the throttle entry is kept when the state write did not succeed', async () => {
+  const store = memStore(), put = store.put;
+  store.put = async (p, d, u) => p.startsWith('/pay/') && d.st !== 'pending' ? false : put(p, d, u);
+  const m = mk({ GetSessionStatus: PAID }, { store }); await seedPay(store);
+  const r = await m.pay.verify(ID);
+  assert.deepEqual(r, { code: 200, st: 'pending', docId: DOC }); assert.equal(m.fetch.calls.length, 1);
+});
+test('routes: the pending page also tries the app link once on load', async () => {
+  const p = rt({ GetSessionStatus: PENDING }); await seedPay(p.store);
+  const b = await call(p, { path: '/pay/done?o=' + ID });
+  assert.ok(b.res.text.includes('התשלום עדיין בבדיקה') && b.res.text.includes('<script>location.href=' + JSON.stringify('smileyon://auth/pay?o=' + ID) + '</script>'));
+  const bad = await call(p, { path: '/pay/done?o=zz' }); assert.equal(bad.res.text.includes('<script>'), false);
 });
 test('fsStore: paths, formats and preconditions', async () => {
   const calls = []; let reply = { status: 200, body: {} };

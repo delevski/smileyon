@@ -19,6 +19,7 @@ class PayState extends AppState {
   @override Future<({bool on, num price})?> payInfoCall() async { infoCalls++; return info; }
   @override Future<({int code, String? id, String? url})> payStartCall(String t, List<String> photos) async { startCalls++; sent = photos; final h = hold; if (h != null) await h.future; return startReply; }
   @override Future<({int code, String? st})> payStatusCall(String t, String id) async { statusCalls++; final f = onStatus; if (f != null) await f(); return statusReplies.isEmpty ? (code: 0, st: null) : statusReplies.removeAt(0); }
+  int clock = 1000000; @override int nowMs() => clock;
   Uri? first; @override Future<Uri?> initialLink() async => first;
   @override Future<bool> openUrl(Uri u) async { if (openThrows) throw Exception('demo'); opened.add(u); return openOk; }
 }
@@ -120,7 +121,7 @@ void main() {
   });
 
   test('a saved pending order is checked at start', () async {
-    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'payId': kId}); final st = PayState(); st.statusReplies.add(_r(200, 'paid'));
+    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'payId': kId, 'payAt': 1000000}); final st = PayState(); st.statusReplies.add(_r(200, 'paid'));
     await st.prepare(); await Future.delayed(Duration.zero); await Future.delayed(Duration.zero);
     expect(st.payId, kId); expect(st.statusCalls, greaterThanOrEqualTo(1)); expect(st.infoCalls, 1);
   });
@@ -136,7 +137,7 @@ void main() {
   });
 
   test('resuming with a pending order checks it', () async {
-    final st = PayState()..payId = kId..paySt = 'pending'; st.statusReplies.add(_r(200, 'paid'));
+    final st = PayState()..payId = kId..paySt = 'pending'..payAt = 1000000; st.statusReplies.add(_r(200, 'paid'));
     st.onLifecycle(AppLifecycleState.resumed); await Future.delayed(Duration.zero); await Future.delayed(Duration.zero);
     expect(st.paySt, 'paid'); expect(st.held, isFalse);
   });
@@ -153,9 +154,32 @@ void main() {
 
   // ---- fixes from the review of the payment state ----
   test('cold start through the cancel link ends as cancel', () async {
-    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'payId': kId}); final st = PayState(); st.first = Uri.parse('smileyon://auth/pay?o=$kId&c=1');
+    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'payId': kId, 'payAt': 1000000}); final st = PayState(); st.first = Uri.parse('smileyon://auth/pay?o=$kId&c=1');
     st.statusReplies.addAll([for (int i = 0; i < 8; i++) _r(200, 'pending')]); await st.prepare(); await Future.delayed(const Duration(milliseconds: 20));
     expect(st.paySt, 'cancel'); expect(st.payId, kId);
+  });
+
+  test('cold start with a pay link does not wait for the check', () async {
+    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'payId': kId, 'payAt': 1000000}); final st = PayState(); st.first = Uri.parse('smileyon://auth/pay?o=$kId&c=1');
+    final h = Completer<void>(); st.onStatus = () => h.future; st.statusReplies.addAll([for (int i = 0; i < 8; i++) _r(200, 'pending')]);
+    var done = false; final f = st.prepare().then((_) => done = true); await Future.delayed(const Duration(milliseconds: 20));
+    expect(done, isTrue); expect(st.tab, 3); expect(st.statusCalls, 1); expect(st.paySt, isNot('cancel'));
+    h.complete(); await f; await Future.delayed(const Duration(milliseconds: 20)); expect(st.paySt, 'cancel');
+  });
+
+  test('payAt: saved by startPay, 23 h old is checked, 25 h old is dropped, none is dropped', () async {
+    final s0 = PayState(); await s0.startPay(); expect((await _sp()).getInt('payAt'), 1000000);
+    const h = 3600000;
+    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'payId': kId, 'payAt': 1000000}); var st = PayState()..clock = 1000000 + 23 * h; st.statusReplies.add(_r(200, 'paid'));
+    await st.prepare(); await Future.delayed(Duration.zero); await Future.delayed(Duration.zero); expect(st.statusCalls, 1); expect(st.payId, kId);
+    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'payId': kId, 'payAt': 1000000}); st = PayState()..clock = 1000000 + 25 * h;
+    await st.prepare(); await Future.delayed(Duration.zero); await Future.delayed(Duration.zero);
+    var sp = await _sp(); expect(st.statusCalls, 0); expect(st.payId, isNull); expect(st.paySt, ''); expect(sp.containsKey('payId'), isFalse); expect(sp.containsKey('payAt'), isFalse);
+    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'payId': kId}); st = PayState();
+    await st.prepare(); await Future.delayed(Duration.zero); await Future.delayed(Duration.zero); expect(st.statusCalls, 0); expect(st.payId, isNull);
+    SharedPreferences.setMockInitialValues({'token': 'demo-token', 'payId': kId, 'paySt': 'paid'}); st = PayState()..clock = 1000000 + 99 * h; await st.prepare(); expect(st.payId, kId); expect(st.paySt, 'paid');
+    SharedPreferences.setMockInitialValues({'payId': kId, 'payAt': 1000000}); st = PayState()..payId = kId..paySt = 'pending'..payAt = 1000000..clock = 1000000 + 25 * h;
+    st.onLifecycle(AppLifecycleState.resumed); await Future.delayed(Duration.zero); await Future.delayed(Duration.zero); expect(st.statusCalls, 0); expect(st.payId, isNull);
   });
 
   test('a cancel link during a running check keeps its flag', () async {
