@@ -74,6 +74,16 @@ test('start refuses bad input and Z-Credit errors', async () => {
   const full = mk({ CreateSession: CREATE }); await full.pay.start(a);
   assert.deepEqual(await full.pay.start(a), { code: 502 }); // same id again: document exists
 });
+test('start reads a reply wrapped in Data, as Z-Credit sends it', async () => {
+  const a = { email: 'demo@example.com', docId: DOC, photos: ['u/demo/a.jpg'], base: 'https://app.test' };
+  const wrap = (d) => ({ HasError: d.HasError, Errors: [], ObjectName: 'ZCreditWebCheckoutCreateSessionResponse', Data: d, ResponseType: 0 });
+  const m = mk({ CreateSession: wrap(CREATE) });
+  assert.deepEqual(await m.pay.start(a), { code: 200, id: ID, url: 'https://pay.test/s/S1' });
+  assert.equal(m.store.docs.get('/pay/' + ID).data.sid, SEQ);
+  const k = mk({ CreateSession: wrap({ HasError: true, ReturnCode: -98001, ReturnMessage: 'Key is not valid', SessionId: null, SessionUrl: null }) });
+  assert.deepEqual(await k.pay.start(a), { code: 502 });
+  assert.deepEqual(k.logs[0], ['pay start', -98001, 'Key is not valid']);
+});
 test('verify: malformed or unknown id touches nothing', async () => {
   const m = mk({});
   let gets = 0; const g = m.store.get; m.store.get = async (p) => { gets++; return g(p); };

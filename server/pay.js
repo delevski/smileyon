@@ -33,7 +33,8 @@ function mkPay({ fetch, store, key, price, zcBase, now, rnd, log }) {
       const r = await fetch(zcBase + '/' + name, { method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify(body) });
       if (!r.ok) { log('zc ' + name + ' http', r.status); return null; }
       const j = await r.json();
-      return isObj(j) ? j : null;
+      // CreateSession answers inside Data (seen live, 17 December 2026); GetSessionStatus answers flat
+      return isObj(j) ? (isObj(j.Data) ? j.Data : j) : null;
     } catch (e) { log('zc ' + name + ' err', String(e && e.message || e).slice(0, 80)); return null; }
   }
   async function start({ email, docId, photos, base }) {
