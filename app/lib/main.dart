@@ -1409,18 +1409,20 @@ class _HomeState extends State<Home> {
   Set<String>? _sel;
   /// Face crops of the people by cover key, for every face circle. Each cover is asked for once ([_wantFaces]); one that fails stays a neutral circle.
   final Map<String, Uint8List> _fc = {}; final Set<String> _fcAsked = {}; final List<Person> _fcQ = []; bool _fcBusy = false; final ValueNotifier<int> _fcRev = ValueNotifier(0);
+  /// Covers that failed, with the gallery list's length at that moment: asked again once the list has changed (a cover asked for before the gallery was listed, as the chosen people's row on the first screens is, has no photo to cut from yet).
+  final Map<String, int> _fcFail = {};
   /// Queues the covers of [ps] not asked for yet and loads them after this frame, in [AppState.personCovers] calls of at most 6, each followed by a rebuild of the circles. Safe to call from build.
   void _wantFaces(Iterable<Person> ps) {
-    for (final p in ps) { if (_fcAsked.add(p.cover)) _fcQ.add(p); }
+    for (final p in ps) { final f = _fcFail[p.cover]; if (_fcAsked.add(p.cover)) { _fcQ.add(p); } else if (f != null && f != st.all.length) { _fcFail.remove(p.cover); _fcQ.add(p); } }
     if (_fcQ.isEmpty || _fcBusy) return; _fcBusy = true;
     WidgetsBinding.instance.addPostFrameCallback((_) => _pumpFaces());
   }
   Future<void> _pumpFaces() async {
     try {
       while (_fcQ.isNotEmpty && mounted) {
-        final b = _fcQ.take(6).toList(); _fcQ.removeRange(0, b.length); Map<String, Uint8List> m = const {};
+        final b = _fcQ.take(6).toList(), n = st.all.length; _fcQ.removeRange(0, b.length); Map<String, Uint8List> m = const {};
         try { m = await st.personCovers(b); } catch (_) {}
-        for (final p in b) { final x = m[p.cover]; if (x != null) _fc[p.cover] = x; }
+        for (final p in b) { final x = m[p.cover]; if (x != null) { _fc[p.cover] = x; } else { _fcFail[p.cover] = n; } }
         if (mounted) _fcRev.value++;
       }
     } finally { _fcBusy = false; }

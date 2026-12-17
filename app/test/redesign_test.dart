@@ -376,6 +376,16 @@ void main() {
     await tapText(t, 'המשיכו בלי סינון'); expect(st.calls, contains('setUsePeople')); expect(st.calls, isNot(contains('rank'))); expect(st.stage, Stage.years); expect(st.usePeople, isFalse);
   });
 
+  testWidgets('a face circle asked for before the gallery was listed is loaded once the list is there', (t) async {
+    phoneView(t); final st = _LateCovers()..stage = Stage.years..token = 'demo-token'..faceStore = demoPeople()..peopleReady = true; st.people..on = true..choose({for (final p in st.people.shown()) p.id});
+    await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
+    final row = find.byKey(const ValueKey('people-row')); expect(find.descendant(of: row, matching: find.byKey(const ValueKey('face-img'))), findsNothing); expect(st.asked, 1);
+    st.notifyListeners(); await t.pumpAndSettle(); expect(st.asked, 1); // the list has not changed: not asked again
+    st..all = demo(Stage.years).all..notifyListeners(); await t.pumpAndSettle();
+    expect(find.descendant(of: row, matching: find.byKey(const ValueKey('face-img'))), findsNWidgets(4)); expect(st.asked, 2);
+    st.notifyListeners(); await t.pumpAndSettle(); expect(st.asked, 2);
+  });
+
   testWidgets('years: the people toggle lines and the chosen people row', (t) async {
     phoneView(t); final st = demo(Stage.years); await t.pumpWidget(host(st, reduce: true)); await t.pumpAndSettle();
     expect(find.text('סינון לפי אנשים'), findsOneWidget);
@@ -982,6 +992,8 @@ class _Signin extends AppState {
 }
 
 /// Real personCovers over demo crops: the crop of a cover is one byte, the number of its photo (demo-N).
+/// Covers load only once the gallery list is there, as in the app (a cover is cut from a listed photo).
+class _LateCovers extends DemoState { int asked = 0; @override Future<Map<String, Uint8List>> personCovers(List<Person> ps) async { asked++; return all.isEmpty ? {} : {for (final p in ps) p.cover: demoPng(p.id + 3, w: 40, h: 40)}; } }
 class _Crops extends AppState { int crops = 0; @override Future<Uint8List?> coverCrop(Shot s, List<double> b) async { crops++; return Uint8List.fromList([int.parse(s.a.id.substring(5))]); } }
 
 /// The real skipPeople, with a toggle save that waits for [gate]; ranking recorded, never run.
