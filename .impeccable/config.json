@@ -1,0 +1,44 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "landing/index.html"
+        ],
+        "createdAt": "2026-12-09T09:42:14.524Z",
+        "reason": "agent: false positive, detector reads the HTML without css/style.css; every flagged container has padding there, verified in screenshots at 1440/390/360"
+      },
+      {
+        "rule": "marquee",
+        "value": "*",
+        "files": [
+          "landing/index.html"
+        ],
+        "createdAt": "2026-12-09T09:42:14.575Z",
+        "reason": "user confirmed: approved design doc lists the running strip (section 2); pauses on hover, off under reduced motion"
+      },
+      {
+        "rule": "cream-palette",
+        "value": "*",
+        "files": [
+          "landing/index.html"
+        ],
+        "createdAt": "2026-12-09T09:42:14.631Z",
+        "reason": "user confirmed: approved design doc specifies sun yellow on a cream ground"
+      },
+      {
+        "rule": "nested-cards",
+        "value": "*",
+        "files": [
+          "landing/index.html"
+        ],
+        "createdAt": "2026-12-09T09:46:58.654Z",
+        "reason": "user confirmed: asked to keep the demo frame inside the feature cards as designed"
+      }
+    ]
+  }
+}
