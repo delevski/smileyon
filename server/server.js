@@ -133,7 +133,7 @@ async function api(req, res, u) {
   return json(res, 404, {});
 }
 const DLTOK = process.env.DL_TOKEN || '';
-const P = require('./pay.js'); const PAY = P.routes({ pay: P.mkPay({ fetch, store: P.fsStore({ fetch, tok: mtok, fsb: FSB }), key: process.env.ZC_KEY || '', price: +process.env.PRICE_ILS, zcBase: process.env.ZC_BASE || 'https://pci.zcredit.co.il/webcheckout/api/WebCheckout', now: Date.now, rnd, log: console.log }), now: Date.now, readBody, json, ownsPhoto: (e, n) => typeof n === 'string' && n.startsWith('u/' + uidOf(e) + '/') && !n.includes('..') && n.length < 200, docIdOf: (e) => docUrl(e).split('/').pop(), audit });
+const P = require('./pay.js'); const PAY = P.routes({ pay: P.mkPay({ fetch, store: P.fsStore({ fetch, tok: mtok, fsb: FSB }), key: (process.env.ZC_KEY || '').trim(), price: +process.env.PRICE_ILS, zcBase: process.env.ZC_BASE || 'https://pci.zcredit.co.il/webcheckout/api/WebCheckout', now: Date.now, rnd, log: console.log }), now: Date.now, readBody, json, ownsPhoto: (e, n) => typeof n === 'string' && n.startsWith('u/' + uidOf(e) + '/') && !n.includes('..') && n.length < 200, docIdOf: (e) => docUrl(e).split('/').pop(), audit });
 http.createServer(async (req, res) => {
   const U = new URL(req.url, 'http://x');
   if (U.pathname.startsWith('/pay/') || U.pathname.startsWith('/api/pay/')) { try { if (await PAY(req, res, U, sess(req))) return; } catch (e) { console.log('pay error', String(e).slice(0, 120)); return json(res, 502, {}); } }

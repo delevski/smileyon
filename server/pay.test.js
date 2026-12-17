@@ -70,7 +70,7 @@ test('start refuses bad input and Z-Credit errors', async () => {
     assert.equal(k.store.docs.size, 0);
   }
   const k = mk({ CreateSession: { HasError: true, ReturnCode: 5 } }); await k.pay.start(a);
-  assert.deepEqual(k.logs[0], ['pay start', 5]);
+  assert.deepEqual(k.logs[0], ['pay start', 5, '']);
   const full = mk({ CreateSession: CREATE }); await full.pay.start(a);
   assert.deepEqual(await full.pay.start(a), { code: 502 }); // same id again: document exists
 });

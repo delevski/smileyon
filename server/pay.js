@@ -31,17 +31,17 @@ function mkPay({ fetch, store, key, price, zcBase, now, rnd, log }) {
   async function zpost(name, body) {
     try {
       const r = await fetch(zcBase + '/' + name, { method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify(body) });
-      if (!r.ok) return null;
+      if (!r.ok) { log('zc ' + name + ' http', r.status); return null; }
       const j = await r.json();
       return isObj(j) ? j : null;
-    } catch (e) { return null; }
+    } catch (e) { log('zc ' + name + ' err', String(e && e.message || e).slice(0, 80)); return null; }
   }
   async function start({ email, docId, photos, base }) {
     if (!on()) return { code: 503 };
     if (!Array.isArray(photos) || photos.length < 1 || photos.length > 400 || !photos.every((p) => typeof p === 'string')) return { code: 400 };
     const id = rnd().slice(0, 20);
     const j = await zpost('CreateSession', { Key: key, Local: 'He', UniqueId: id, SuccessUrl: base + '/pay/done?o=' + id, CancelUrl: base + '/pay/cancel?o=' + id, CallbackUrl: base + '/pay/cb', CartItems: lines().map((l) => ({ ...l, Currency: 'ILS' })) });
-    if (!j || j.HasError || !j.SessionId || typeof j.SessionUrl !== 'string' || !j.SessionUrl.startsWith('https://')) { log('pay start', j ? j.ReturnCode : undefined); return { code: 502 }; }
+    if (!j || j.HasError || !j.SessionId || typeof j.SessionUrl !== 'string' || !j.SessionUrl.startsWith('https://')) { log('pay start', j ? j.ReturnCode : undefined, j ? String(j.ReturnMessage || '').replace(/[A-Fa-f0-9]{16,}/g, '<hex>').slice(0, 120) : ''); return { code: 502 }; }
     let ok = false;
     try { ok = await store.put('/pay/' + id, { docId, email, amt: sum(), photos, sid: j.SessionId, st: 'pending', ts: now() }, null); } catch (e) { log('pay start store', String(e && e.message || e).slice(0, 80)); }
     return ok ? { code: 200, id, url: j.SessionUrl } : { code: 502 };
